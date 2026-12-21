@@ -1,40 +1,69 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::diagnostic::Diagnostic;
-use crate::model::{Change, Condition, Model, NamedCondition, Number, Rule, Scenario, Schema, Stage, State, Variable};
-use crate::parse::{Effect, EffectKind, Expression, Item, Name, Numeric, Operator, Parameter, Reference, Rule as WrittenRule, RuleKind, Term};
+use crate::model::{Assert, Change, Check, Checkpoint, Condition, Model, NamedCondition, Number, Rule, Schema, Stage, State, ValueKind, Variable};
+use crate::parse::{
+    Assertion, Assignment, ConstBody, ConstDeclaration, Expression, Item, Name, Numeric, Operator, Parameter, Reference, Rule as WrittenRule, RuleKind,
+    Span, Statement, Term, VariableDeclaration, VariableKind,
+};
 
-// Rule parameters bound to constant indices.
+// Grounded asserts plus the state conditions their `always` and `sometimes` refer to.
+#[derive(Default)]
+struct Assertions {
+    asserts: Vec<Assert>,
+    always: Vec<Condition>,
+    sometimes: Vec<Condition>,
+}
+
+// Rule and const parameters bound to enum constants.
 type Bindings = HashMap<String, usize>;
+
+// A grounded expression together with its type.
+enum Typed {
+    Bool(Condition),
+    Int(Number),
+    // The enum, and the position of its constant.
+    Enum(usize, Number),
+}
+
+impl Typed {
+    fn kind(&self) -> ValueKind {
+        match self {
+            Typed::Bool(_) => ValueKind::Bool,
+            Typed::Int(_) => ValueKind::Int,
+            Typed::Enum(enumeration, _) => ValueKind::Enum(*enumeration),
+        }
+    }
+}
 
 struct Constant {
     name: String,
-    type_index: usize,
+    enumeration: usize,
     position: usize,
 }
 
-struct TypeEntry {
+struct Enumeration {
     name: String,
     constants: Vec<usize>,
 }
 
-// One `flag` or `value` declaration; an indexed declaration owns a block of variables.
+// One variable declaration; an indexed declaration owns a block of variables.
 struct Declaration {
     base: usize,
-    types: Vec<usize>,
-    is_flag: bool,
+    indices: Vec<usize>,
+    kind: ValueKind,
 }
 
-struct Definition<'a> {
+struct ConstEntry<'a> {
     parameters: &'a [Parameter],
-    body: &'a Expression,
+    body: &'a ConstBody,
 }
 
 struct SchemaEntry<'a> {
     stage: usize,
     written: &'a WrittenRule,
     types: Vec<usize>,
-    // Times each grounded instance fired, for `max` and `fired`.
+    // Times each grounded instance fired, for `limit` and `times`.
     counters: HashMap<Vec<usize>, usize>,
     // Whether an offer instance was accepted or declined.
     decided: HashMap<Vec<usize>, usize>,
@@ -42,14 +71,13 @@ struct SchemaEntry<'a> {
 
 #[derive(Default)]
 struct Grounder<'a> {
-    types: Vec<TypeEntry>,
-    type_index: HashMap<String, usize>,
+    enumerations: Vec<Enumeration>,
+    enumeration_index: HashMap<String, usize>,
     constants: Vec<Constant>,
     constant_index: HashMap<String, usize>,
     declarations: HashMap<String, Declaration>,
-    definitions: HashMap<String, Definition<'a>>,
-    numbers: HashMap<String, &'a Numeric>,
-    number_values: HashMap<String, i64>,
+    consts: HashMap<String, ConstEntry<'a>>,
+    const_values: HashMap<String, i64>,
     variables: Vec<Variable>,
     stages: Vec<Stage>,
     stage_index: HashMap<String, usize>,
@@ -61,49 +89,25 @@ struct Grounder<'a> {
 pub fn ground(items: &[Item]) -> Result<Model, Vec<Diagnostic>> {
     let mut g = Grounder::default();
     for item in items {
-        if let Item::Type(name, constants) = item {
-            g.declare_type(name, constants);
+        if let Item::Enum(name, constants) = item {
+            g.declare_enum(name, constants);
+        }
+    }
+
+    for item in items {
+        if let Item::Const(declaration) = item
+            && !g.taken(&declaration.name)
+        {
+            g.consts.insert(declaration.name.text.clone(), ConstEntry { parameters: &declaration.parameters, body: &declaration.body });
         }
     }
 
     for item in items {
         match item {
-            Item::Define(name, parameters, body) if !g.taken(name) => {
-                g.definitions.insert(name.text.clone(), Definition { parameters, body });
-            }
-            Item::Number(name, numeric) if !g.taken(name) => {
-                g.numbers.insert(name.text.clone(), numeric);
-            }
-            _ => {}
-        }
-    }
-
-    for item in items {
-        match item {
-            Item::Flag(name, types, initial) => g.declare_variable(name, types, true, 0, 1, i64::from(*initial), false),
-            Item::Value(declaration) => {
-                let (Some(min), Some(max), Some(initial)) =
-                    (g.constant_value(&declaration.min), g.constant_value(&declaration.max), g.constant_value(&declaration.initial))
-                else {
-                    continue;
-                };
-
-                if min > max {
-                    g.errors.push(Diagnostic::error(format!("range of `{}` is empty", declaration.name.text), declaration.name.span.clone(), "min is above max"));
-                } else if initial < min || initial > max {
-                    g.errors.push(Diagnostic::error(
-                        format!("start value of `{}` is outside {min}..{max}", declaration.name.text),
-                        declaration.initial.span.clone(),
-                        "out of range",
-                    ));
-                }
-
-                g.declare_variable(&declaration.name, &declaration.types, false, min, max, initial, declaration.clamp);
-            }
-            Item::Number(name, _) => {
-                if let Some(numeric) = g.numbers.get(&name.text).copied() {
-                    g.constant_value(numeric);
-                }
+            Item::Variable(declaration) => g.declare_variable(declaration),
+            // A `const int` of integers and other such consts is evaluated now, so its errors point at it.
+            Item::Const(ConstDeclaration { name, parameters, body: ConstBody::Number(numeric) }) if parameters.is_empty() && is_plain_constant(numeric) => {
+                g.const_value(name);
             }
             Item::Stage(name, _) => {
                 if g.stage_index.contains_key(&name.text) {
@@ -130,28 +134,27 @@ pub fn ground(items: &[Item]) -> Result<Model, Vec<Diagnostic>> {
         }
     }
 
-    // Counters must exist before any condition can read them through `fired`.
+    // Counters must exist before any condition can read them through `times`.
     let schemas = g.declare_schemas(items);
     let rules = g.ground_rules();
-
-    let endings = g.named(items, |item| match item {
-        Item::Ending(name, condition, parts) => Some((name, condition.as_ref(), parts.as_slice())),
-        _ => None,
-    });
-    let invariants = g.named(items, |item| match item {
-        Item::Invariant(name, condition) => Some((name, Some(condition), &[][..])),
-        _ => None,
-    });
-
-    let mut scenario_changes = Vec::new();
+    let endings = g.endings(items);
+    let mut assertions = Assertions::default();
     for item in items {
-        if let Item::Scenario(name, effects) = item {
-            let mut changes = Vec::new();
-            for effect in effects {
-                g.effect(effect, &Bindings::new(), &mut changes);
+        if let Item::Assert(name, assertion) = item {
+            if assertions.asserts.iter().any(|a| a.name == name.text) {
+                g.errors.push(duplicate("assert", name));
+                continue;
             }
 
-            scenario_changes.push((name, changes));
+            let check = g.check(assertion, &endings, &mut assertions);
+            assertions.asserts.push(Assert { name: name.text.clone(), span: name.span.clone(), check });
+        }
+    }
+
+    let mut checkpoint_changes = Vec::new();
+    for item in items {
+        if let Item::Checkpoint(name, statements) = item {
+            checkpoint_changes.push((name, g.statements(statements, &Bindings::new())));
         }
     }
 
@@ -169,27 +172,31 @@ pub fn ground(items: &[Item]) -> Result<Model, Vec<Diagnostic>> {
 
     let mut state: State = vec![start as i64];
     state.extend(g.variables.iter().map(|v| v.initial));
-    let mut model = Model { variables: g.variables, stages: g.stages, schemas, rules, endings, invariants, scenarios: Vec::new() };
-    model.scenarios.push(Scenario { name: "start".to_string(), state: state.clone() });
+    let enums = g.enumerations.iter().map(|e| e.constants.iter().map(|&c| g.constants[c].name.clone()).collect()).collect();
+    let mut model = Model {
+        enums,
+        variables: g.variables,
+        stages: g.stages,
+        schemas,
+        rules,
+        endings,
+        asserts: assertions.asserts,
+        always: assertions.always,
+        sometimes: assertions.sometimes,
+        checkpoints: vec![Checkpoint { name: "start".to_string(), state: state.clone() }],
+    };
 
-    // A scenario starts from the `start` state and applies its effects once.
+    // A checkpoint starts from the `start` state and applies its effects once.
     let mut errors = Vec::new();
-    for (name, changes) in scenario_changes {
-        if model.scenarios.iter().any(|s| s.name == name.text) {
-            errors.push(duplicate("scenario", name));
+    for (name, changes) in checkpoint_changes {
+        if model.checkpoints.iter().any(|c| c.name == name.text) {
+            errors.push(duplicate("checkpoint", name));
             continue;
         }
 
         match model.apply(&changes, &state) {
-            Ok(scenario_state) => model.scenarios.push(Scenario { name: name.text.clone(), state: scenario_state }),
-            Err(error) => {
-                let declared = &model.variables[error.variable];
-                errors.push(Diagnostic::error(
-                    format!("`{}` goes out of range {}..{}", declared.name, declared.min, declared.max),
-                    error.span,
-                    format!("would become {}", error.value),
-                ));
-            }
+            Ok(checkpoint_state) => model.checkpoints.push(Checkpoint { name: name.text.clone(), state: checkpoint_state }),
+            Err(error) => errors.push(error.diagnostic(&model)),
         }
     }
 
@@ -208,22 +215,19 @@ fn unknown(what: &str, name: &Name) -> Diagnostic {
     Diagnostic::error(format!("unknown {what} `{}`", name.text), name.span.clone(), "not declared")
 }
 
-fn boolean_word(text: &str) -> Option<i64> {
-    match text {
-        "true" => Some(1),
-        "false" => Some(0),
-        _ => None,
-    }
+// Only integers and plain names: a `const int` that can be evaluated before any variable exists.
+fn is_plain_constant(numeric: &Numeric) -> bool {
+    numeric.terms.iter().all(|(_, term)| matches!(term, Term::Integer(_) | Term::Name(_)))
 }
 
 impl<'a> Grounder<'a> {
-    fn declare_type(&mut self, name: &Name, constants: &[Name]) {
-        if self.type_index.contains_key(&name.text) {
-            self.errors.push(duplicate("type", name));
+    fn declare_enum(&mut self, name: &Name, constants: &[Name]) {
+        if self.enumeration_index.contains_key(&name.text) {
+            self.errors.push(duplicate("enum", name));
             return;
         }
 
-        let type_index = self.types.len();
+        let enumeration = self.enumerations.len();
         let mut members = Vec::new();
         for constant in constants {
             if self.constant_index.contains_key(&constant.text) {
@@ -233,16 +237,16 @@ impl<'a> Grounder<'a> {
 
             self.constant_index.insert(constant.text.clone(), self.constants.len());
             members.push(self.constants.len());
-            self.constants.push(Constant { name: constant.text.clone(), type_index, position: members.len() - 1 });
+            self.constants.push(Constant { name: constant.text.clone(), enumeration, position: members.len() - 1 });
         }
 
-        self.type_index.insert(name.text.clone(), type_index);
-        self.types.push(TypeEntry { name: name.text.clone(), constants: members });
+        self.enumeration_index.insert(name.text.clone(), enumeration);
+        self.enumerations.push(Enumeration { name: name.text.clone(), constants: members });
     }
 
-    // Flags, values, numbers and definitions share one namespace.
+    // Variables and consts share one namespace.
     fn taken(&mut self, name: &Name) -> bool {
-        let hit = self.declarations.contains_key(&name.text) || self.definitions.contains_key(&name.text) || self.numbers.contains_key(&name.text);
+        let hit = self.declarations.contains_key(&name.text) || self.consts.contains_key(&name.text);
         if hit {
             self.errors.push(duplicate("name", name));
         }
@@ -250,31 +254,69 @@ impl<'a> Grounder<'a> {
         hit
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn declare_variable(&mut self, name: &Name, types: &[Name], is_flag: bool, min: i64, max: i64, initial: i64, clamp: bool) {
+    fn declare_variable(&mut self, declaration: &VariableDeclaration) {
+        let name = &declaration.name;
         if self.taken(name) {
             return;
         }
 
-        let types: Vec<usize> = types.iter().filter_map(|t| self.type_of(t)).collect();
-        self.declarations.insert(name.text.clone(), Declaration { base: self.variables.len(), types: types.clone(), is_flag });
-        for arguments in self.combinations(&types) {
-            let name = self.instance_name(&name.text, &arguments);
-            self.variables.push(Variable { name, is_flag, hidden: false, min, max, initial, clamp });
+        let indices: Vec<usize> = declaration.indices.iter().filter_map(|t| self.enumeration_of(t)).collect();
+        let (kind, min, max, initial, clamp) = match &declaration.kind {
+            VariableKind::Bool(on) => (ValueKind::Bool, 0, 1, i64::from(*on), false),
+            VariableKind::Int { min, max, initial, clamp } => {
+                let (Some(min), Some(max), Some(initial)) = (self.constant_number(min), self.constant_number(max), self.constant_number(initial)) else {
+                    return;
+                };
+
+                if min > max {
+                    self.errors.push(Diagnostic::error(format!("range of `{}` is empty", name.text), name.span.clone(), "min is above max"));
+                } else if initial < min || initial > max {
+                    self.errors.push(Diagnostic::error(format!("start value of `{}` is outside {min}..{max}", name.text), declaration.initial_span.clone(), "out of range"));
+                }
+
+                (ValueKind::Int, min, max, initial, *clamp)
+            }
+            VariableKind::Enum { type_name, initial } => {
+                let Some(enumeration) = self.enumeration_of(type_name) else {
+                    return;
+                };
+
+                // A wrong start value is reported, but the variable is still declared so its uses are not reported as unknown.
+                let position = match self.constant_index.get(&initial.text) {
+                    Some(&c) if self.constants[c].enumeration == enumeration => self.constants[c].position,
+                    Some(_) => {
+                        self.errors.push(self.not_a(initial, enumeration));
+                        0
+                    }
+                    None => {
+                        self.errors.push(unknown("constant", initial));
+                        0
+                    }
+                };
+
+                let size = self.enumerations[enumeration].constants.len();
+                (ValueKind::Enum(enumeration), 0, size as i64 - 1, position as i64, false)
+            }
+        };
+
+        self.declarations.insert(name.text.clone(), Declaration { base: self.variables.len(), indices: indices.clone(), kind });
+        for arguments in self.combinations(&indices) {
+            let instance = self.instance_name(&name.text, &arguments, "[]");
+            self.variables.push(Variable { name: instance, kind, hidden: false, min, max, initial, clamp, declaration: name.span.clone() });
         }
     }
 
-    fn type_of(&mut self, name: &Name) -> Option<usize> {
-        let index = self.type_index.get(&name.text).copied();
+    fn enumeration_of(&mut self, name: &Name) -> Option<usize> {
+        let index = self.enumeration_index.get(&name.text).copied();
         if index.is_none() {
-            self.errors.push(unknown("type", name));
+            self.errors.push(unknown("enum", name));
         }
 
         index
     }
 
     fn parameter_types(&mut self, parameters: &[Parameter]) -> Vec<usize> {
-        parameters.iter().filter_map(|p| self.type_of(&p.type_name)).collect()
+        parameters.iter().filter_map(|p| self.enumeration_of(&p.type_name)).collect()
     }
 
     fn stage(&mut self, name: &Name) -> Option<usize> {
@@ -286,42 +328,48 @@ impl<'a> Grounder<'a> {
         index
     }
 
-    // Every combination of constants for the given parameter types, first type slowest.
-    fn combinations(&self, types: &[usize]) -> Vec<Vec<usize>> {
+    // Every combination of constants for the given enums, first enum slowest.
+    fn combinations(&self, enumerations: &[usize]) -> Vec<Vec<usize>> {
         let mut out = vec![Vec::new()];
-        for &type_index in types {
+        for &enumeration in enumerations {
             out = out
                 .iter()
-                .flat_map(|prefix| self.types[type_index].constants.iter().map(move |&c| [prefix.clone(), vec![c]].concat()))
+                .flat_map(|prefix| self.enumerations[enumeration].constants.iter().map(move |&c| [prefix.clone(), vec![c]].concat()))
                 .collect();
         }
 
         out
     }
 
-    fn instance_name(&self, name: &str, arguments: &[usize]) -> String {
+    // `호감[도그미트]` for a variable, `다툼(도그미트)` for a rule, as each is written.
+    fn instance_name(&self, name: &str, arguments: &[usize], brackets: &str) -> String {
         if arguments.is_empty() {
             return name.to_string();
         }
 
         let arguments: Vec<&str> = arguments.iter().map(|&c| self.constants[c].name.as_str()).collect();
-        format!("{name}({})", arguments.join(", "))
+        let (open, close) = brackets.split_at(1);
+        format!("{name}{open}{}{close}", arguments.join(", "))
     }
 
-    fn variable_index(&self, declaration: &Declaration, arguments: &[usize]) -> usize {
-        let mut index = 0;
-        for (&type_index, &constant) in declaration.types.iter().zip(arguments) {
-            index = index * self.types[type_index].constants.len() + self.constants[constant].position;
+    // "a bool", "an int" or "a `동료`".
+    fn describe(&self, kind: ValueKind) -> String {
+        match kind {
+            ValueKind::Bool => "a bool".to_string(),
+            ValueKind::Int => "an int".to_string(),
+            ValueKind::Enum(enumeration) => format!("a `{}`", self.enumerations[enumeration].name),
         }
-
-        declaration.base + index
     }
 
-    // Arguments as constant indices, checked against the expected types.
-    fn arguments(&mut self, reference: &Reference, types: &[usize], bindings: &Bindings) -> Option<Vec<usize>> {
-        if reference.arguments.len() != types.len() {
+    fn not_a(&self, name: &Name, enumeration: usize) -> Diagnostic {
+        Diagnostic::error(format!("`{}` is not a `{}`", name.text, self.enumerations[enumeration].name), name.span.clone(), "wrong type")
+    }
+
+    // Arguments as constants, checked against the expected enums.
+    fn arguments(&mut self, reference: &Reference, enumerations: &[usize], bindings: &Bindings) -> Option<Vec<usize>> {
+        if reference.arguments.len() != enumerations.len() {
             self.errors.push(Diagnostic::error(
-                format!("`{}` takes {} argument(s), got {}", reference.name.text, types.len(), reference.arguments.len()),
+                format!("`{}` takes {} argument(s), got {}", reference.name.text, enumerations.len(), reference.arguments.len()),
                 reference.span.clone(),
                 "wrong number of arguments",
             ));
@@ -329,10 +377,14 @@ impl<'a> Grounder<'a> {
         }
 
         let mut out = Vec::new();
-        for (argument, &type_index) in reference.arguments.iter().zip(types) {
-            let constant = self.constant(argument, bindings)?;
-            if self.constants[constant].type_index != type_index {
-                self.errors.push(Diagnostic::error(format!("`{}` is not a `{}`", argument.text, self.types[type_index].name), argument.span.clone(), "wrong type"));
+        for (argument, &enumeration) in reference.arguments.iter().zip(enumerations) {
+            let Some(constant) = bindings.get(&argument.text).or_else(|| self.constant_index.get(&argument.text)).copied() else {
+                self.errors.push(unknown("name", argument));
+                return None;
+            };
+
+            if self.constants[constant].enumeration != enumeration {
+                self.errors.push(self.not_a(argument, enumeration));
                 return None;
             }
 
@@ -342,107 +394,191 @@ impl<'a> Grounder<'a> {
         Some(out)
     }
 
-    fn constant(&mut self, name: &Name, bindings: &Bindings) -> Option<usize> {
-        let constant = bindings.get(&name.text).or_else(|| self.constant_index.get(&name.text)).copied();
-        if constant.is_none() {
-            self.errors.push(unknown("name", name));
-        }
-
-        constant
-    }
-
     fn reject_stage_prefix(&mut self, reference: &Reference) -> bool {
         if let Some(stage) = &reference.stage {
-            self.errors.push(Diagnostic::error("a stage prefix is only allowed inside `fired(...)`", stage.span.clone(), "here"));
+            self.errors.push(Diagnostic::error("a stage prefix is only allowed inside `times(...)` and `fires(...)`", stage.span.clone(), "here"));
             return true;
         }
 
         false
     }
 
-    // A flag or value reference as a variable index.
-    fn variable(&mut self, reference: &Reference, bindings: &Bindings) -> Option<(usize, bool)> {
+    // A declared variable as its index and kind.
+    fn variable(&mut self, reference: &Reference, bindings: &Bindings) -> Option<(usize, ValueKind)> {
+        let declaration = self.declarations.get(&reference.name.text)?;
+        let (base, indices, kind) = (declaration.base, declaration.indices.clone(), declaration.kind);
+        let arguments = self.arguments(reference, &indices, bindings)?;
+        let mut offset = 0;
+        for (&enumeration, &constant) in indices.iter().zip(&arguments) {
+            offset = offset * self.enumerations[enumeration].constants.len() + self.constants[constant].position;
+        }
+
+        Some((base + offset, kind))
+    }
+
+    // What a name means where a value is expected: a variable, a const, an enum constant or parameter, or `true` and `false`.
+    // Variables and consts win over enum constants, and declared names over `true` and `false`.
+    fn named(&mut self, reference: &Reference, bindings: &Bindings) -> Option<Typed> {
         if self.reject_stage_prefix(reference) {
             return None;
         }
 
-        let n = &reference.name.text;
-        let declaration = self.declarations.get(n)?;
-        let (is_flag, types) = (declaration.is_flag, declaration.types.clone());
-        let arguments = self.arguments(reference, &types, bindings)?;
-        Some((self.variable_index(&self.declarations[n], &arguments), is_flag))
-    }
+        let n = reference.name.text.clone();
+        if self.declarations.contains_key(&n) {
+            if !reference.arguments.is_empty() && !reference.indexed {
+                self.errors.push(Diagnostic::error(format!("`{n}` is a variable; index it with `[ ]`"), reference.span.clone(), "use `[ ]`")
+                    .note(format!("write `{n}[{}]`", reference.arguments.iter().map(|a| a.text.as_str()).collect::<Vec<_>>().join(", "))));
+                return None;
+            }
 
-    // A numeric expression made only of integers and numbers, evaluated now.
-    fn constant_value(&mut self, numeric: &Numeric) -> Option<i64> {
-        let mut total = 0;
-        for (sign, term) in &numeric.terms {
-            let value = match term {
-                Term::Integer(n) => *n,
-                Term::Name(reference) if reference.arguments.is_empty() && reference.stage.is_none() => {
-                    let n = &reference.name.text;
-                    if let Some(&value) = self.number_values.get(n) {
-                        value
-                    } else if let Some(&inner) = self.numbers.get(n) {
-                        if self.expansion_stack.contains(n) {
-                            self.errors.push(Diagnostic::error(format!("number `{n}` refers to itself"), reference.span.clone(), "recursive use"));
-                            return None;
-                        }
-
-                        self.expansion_stack.push(n.clone());
-                        let value = self.constant_value(inner);
-                        self.expansion_stack.pop();
-                        let value = value?;
-                        self.number_values.insert(n.clone(), value);
-                        value
-                    } else if let Some(value) = boolean_word(n) {
-                        value
-                    } else {
-                        self.errors.push(Diagnostic::error(format!("`{n}` is not a constant number"), reference.span.clone(), "not a number")
-                            .note("only integers and `number` names can be used here"));
-                        return None;
-                    }
-                }
-                _ => {
-                    self.errors.push(Diagnostic::error("expected a constant number", numeric.span.clone(), "not constant")
-                        .note("only integers and `number` names can be used here"));
-                    return None;
-                }
-            };
-
-            total += sign * value;
+            let (variable, kind) = self.variable(reference, bindings)?;
+            let value = Number::Variable(variable);
+            return Some(match kind {
+                ValueKind::Bool => Typed::Bool(Condition::Compare(value, Operator::Equal, Number::Constant(1))),
+                ValueKind::Int => Typed::Int(value),
+                ValueKind::Enum(enumeration) => Typed::Enum(enumeration, value),
+            });
         }
 
-        Some(total)
+        if self.consts.contains_key(&n) {
+            if reference.indexed {
+                self.errors.push(Diagnostic::error(format!("`{n}` is a const; call it with `( )`"), reference.span.clone(), "use `( )`"));
+                return None;
+            }
+
+            return self.expand(reference, bindings);
+        }
+
+        let constant = bindings.get(&n).or_else(|| self.constant_index.get(&n)).copied();
+        if let Some(constant) = constant
+            && reference.arguments.is_empty()
+        {
+            let c = &self.constants[constant];
+            return Some(Typed::Enum(c.enumeration, Number::Constant(c.position as i64)));
+        }
+
+        if let ("true" | "false", true) = (n.as_str(), reference.arguments.is_empty()) {
+            return Some(Typed::Bool(Condition::Constant(n == "true")));
+        }
+
+        self.errors.push(unknown("name", &reference.name));
+        None
     }
 
-    fn number(&mut self, numeric: &Numeric, bindings: &Bindings) -> Number {
+    // A const with its parameters bound to the reference's arguments.
+    fn expand(&mut self, reference: &Reference, bindings: &Bindings) -> Option<Typed> {
+        let n = reference.name.text.clone();
+        if self.expansion_stack.contains(&n) {
+            self.errors.push(Diagnostic::error(format!("const `{n}` refers to itself"), reference.span.clone(), "recursive use"));
+            return None;
+        }
+
+        let (parameters, body) = (self.consts[&n].parameters, self.consts[&n].body);
+        let types = self.parameter_types(parameters);
+        if types.len() != parameters.len() {
+            return None;
+        }
+
+        let arguments = self.arguments(reference, &types, bindings)?;
+        let inner: Bindings = parameters.iter().map(|p| p.name.text.clone()).zip(arguments).collect();
+        self.expansion_stack.push(n);
+        let out = match body {
+            ConstBody::Condition(body) => self.condition(body, &inner).map(Typed::Bool),
+            ConstBody::Number(body) => self.number(body, &inner).map(Typed::Int),
+        };
+
+        self.expansion_stack.pop();
+        out
+    }
+
+    // A numeric expression with its type: a single name keeps its own type, anything longer must be all ints.
+    fn typed(&mut self, numeric: &Numeric, bindings: &Bindings) -> Option<Typed> {
+        match numeric.as_name() {
+            Some(reference) => self.named(reference, bindings),
+            None => self.number(numeric, bindings).map(Typed::Int),
+        }
+    }
+
+    // `name` is None for an expression longer than one name.
+    fn expect(&mut self, typed: Typed, wanted: ValueKind, span: &Span, name: Option<&str>) -> Option<Typed> {
+        let found = typed.kind();
+        if found == wanted {
+            return Some(typed);
+        }
+
+        let subject = name.map_or_else(|| "this expression".to_string(), |n| format!("`{n}`"));
+        let mut error = Diagnostic::error(format!("{subject} is {}, not {}", self.describe(found), self.describe(wanted)), span.clone(), "wrong type");
+        if let (ValueKind::Bool, Some(name)) = (wanted, name) {
+            let example = match found {
+                ValueKind::Enum(enumeration) => format!("{name} == {}", self.constants[self.enumerations[enumeration].constants[0]].name),
+                _ => format!("{name} >= 1"),
+            };
+
+            error = error.note(format!("compare it, for example `{example}`"));
+        }
+
+        self.errors.push(error);
+        None
+    }
+
+    // An `int` expression; every term must be an int.
+    fn number(&mut self, numeric: &Numeric, bindings: &Bindings) -> Option<Number> {
         let mut terms = Vec::new();
         for (sign, term) in &numeric.terms {
             let grounded = match term {
-                Term::Integer(n) => Some(Number::Constant(*n)),
-                Term::Name(reference) => self.named_number(reference, bindings),
-                Term::Fired(reference) => self.fired(reference, bindings),
-                Term::Count(parameter, body) => self.for_each(parameter, bindings, |g, inner| g.condition(body, inner)).map(Number::Count),
-                Term::Sum(parameter, reference) => self
-                    .for_each(parameter, bindings, |g, inner| g.named_number(reference, inner).unwrap_or(Number::Constant(0)))
-                    .map(|parts| Number::Sum(parts.into_iter().map(|p| (1, p)).collect())),
+                Term::Integer(n) => Number::Constant(*n),
+                Term::Name(reference) => self.int(reference, bindings)?,
+                Term::Times(reference) => self.times(reference, bindings)?,
+                Term::Count(parameter, body) => Number::Count(self.for_each(parameter, bindings, |g, inner| g.condition(body, inner))?.into_iter().collect::<Option<_>>()?),
+                Term::Sum(parameter, reference) => {
+                    let parts = self.for_each(parameter, bindings, |g, inner| g.int(reference, inner))?;
+                    Number::Sum(parts.into_iter().map(|p| p.map(|p| (1, p))).collect::<Option<_>>()?)
+                }
             };
 
-            terms.push((*sign, grounded.unwrap_or(Number::Constant(0))));
+            terms.push((*sign, grounded));
         }
 
-        match terms.as_slice() {
+        Some(match terms.as_slice() {
             [(1, single)] => single.clone(),
             _ => Number::Sum(terms),
+        })
+    }
+
+    fn int(&mut self, reference: &Reference, bindings: &Bindings) -> Option<Number> {
+        let typed = self.named(reference, bindings)?;
+        match self.expect(typed, ValueKind::Int, &reference.span, Some(&reference.name.text))? {
+            Typed::Int(number) => Some(number),
+            _ => None,
         }
     }
 
-    // Runs `body` once per constant of the parameter's type, with the parameter bound.
+    // `times(rule)` reads a rule counter, unless a variable called `times` exists: then it is that variable, indexed.
+    fn times(&mut self, reference: &Reference, bindings: &Bindings) -> Option<Number> {
+        if self.declarations.contains_key("times") && reference.stage.is_none() && reference.arguments.is_empty() {
+            let name = Name { text: "times".to_string(), span: reference.span.clone() };
+            let as_variable = Reference { stage: None, name, arguments: vec![reference.name.clone()], indexed: true, span: reference.span.clone() };
+            return self.int(&as_variable, bindings);
+        }
+
+        let n = &reference.name.text;
+        let schema = self.find_schema(reference, "times")?;
+        if self.schemas[schema].counters.is_empty() {
+            self.errors.push(Diagnostic::error(format!("rule `{n}` has no `limit`, so `times` cannot read it"), reference.span.clone(), "not counted")
+                .note(format!("write `rule {n} limit <N>: ...`, or make it an `offer rule`")));
+            return None;
+        }
+
+        let types = self.schemas[schema].types.clone();
+        let arguments = self.arguments(reference, &types, bindings)?;
+        self.schemas[schema].counters.get(&arguments).copied().map(Number::Variable)
+    }
+
+    // Runs `body` once per constant of the parameter's enum, with the parameter bound.
     fn for_each<T>(&mut self, parameter: &Parameter, bindings: &Bindings, mut body: impl FnMut(&mut Self, &Bindings) -> T) -> Option<Vec<T>> {
-        let type_index = self.type_of(&parameter.type_name)?;
+        let enumeration = self.enumeration_of(&parameter.type_name)?;
         let mut out = Vec::new();
-        for constant in self.types[type_index].constants.clone() {
+        for constant in self.enumerations[enumeration].constants.clone() {
             let mut inner = bindings.clone();
             inner.insert(parameter.name.text.clone(), constant);
             out.push(body(self, &inner));
@@ -451,166 +587,88 @@ impl<'a> Grounder<'a> {
         Some(out)
     }
 
-    fn named_number(&mut self, reference: &Reference, bindings: &Bindings) -> Option<Number> {
-        let n = reference.name.text.clone();
-        if self.declarations.contains_key(&n) {
-            return self.variable(reference, bindings).map(|(variable, _)| Number::Variable(variable));
-        }
-
-        if self.numbers.contains_key(&n) {
-            let numeric = Numeric { terms: vec![(1, Term::Name(reference.clone()))], span: reference.span.clone() };
-            return self.constant_value(&numeric).map(Number::Constant);
-        }
-
-        if let Some(value) = boolean_word(&n)
-            && !self.constant_index.contains_key(&n)
-            && !bindings.contains_key(&n)
-        {
-            return Some(Number::Constant(value));
-        }
-
-        let what = if self.definitions.contains_key(&n) {
-            "is a condition, not a number"
-        } else if bindings.contains_key(&n) || self.constant_index.contains_key(&n) {
-            "is a constant, not a number"
-        } else {
-            self.errors.push(unknown("name", &reference.name));
-            return None;
-        };
-
-        self.errors.push(Diagnostic::error(format!("`{n}` {what}"), reference.span.clone(), "here"));
-        None
-    }
-
-    fn fired(&mut self, reference: &Reference, bindings: &Bindings) -> Option<Number> {
-        // `fired` is a contextual keyword: a variable with that name wins, as `fired(argument)`.
-        if self.declarations.contains_key("fired") && reference.stage.is_none() && reference.arguments.is_empty() {
-            let name = Name { text: "fired".to_string(), span: reference.span.clone() };
-            let as_variable = Reference { stage: None, name, arguments: vec![reference.name.clone()], span: reference.span.clone() };
-            return self.named_number(&as_variable, bindings);
-        }
-
-        self.counter(reference, bindings).map(Number::Variable)
-    }
-
-    // True when both sides are constants or parameters, as in `x != y`.
-    fn is_constant_name(&self, numeric: &Numeric, bindings: &Bindings) -> bool {
-        numeric.as_name().is_some_and(|r| {
-            let n = &r.name.text;
-            r.arguments.is_empty() && r.stage.is_none() && !self.declarations.contains_key(n) && !self.numbers.contains_key(n) && (bindings.contains_key(n) || self.constant_index.contains_key(n))
-        })
-    }
-
-    fn condition(&mut self, expression: &Expression, bindings: &Bindings) -> Condition {
-        let fail = Condition::Constant(false);
+    // Any expression with its type: a name or a numeric keeps its own type, everything else is a bool.
+    fn value(&mut self, expression: &Expression, bindings: &Bindings) -> Option<Typed> {
         match expression {
-            Expression::Atom(reference) => {
-                let n = reference.name.text.clone();
-                if let Some(declaration) = self.declarations.get(&n) {
-                    if !declaration.is_flag {
-                        self.errors.push(Diagnostic::error(format!("`{n}` is a value and needs a comparison"), reference.span.clone(), "value")
-                            .note(format!("for example `{n} >= 1`")));
-                        return fail;
-                    }
-
-                    return match self.variable(reference, bindings) {
-                        Some((variable, _)) => Condition::Compare(Number::Variable(variable), Operator::Equal, Number::Constant(1)),
-                        None => fail,
-                    };
-                }
-
-                if self.definitions.contains_key(&n) {
-                    if self.reject_stage_prefix(reference) {
-                        return fail;
-                    }
-
-                    return self.expand_definition(reference, bindings);
-                }
-
-                if self.numbers.contains_key(&n) {
-                    self.errors.push(Diagnostic::error(format!("`{n}` is a number and needs a comparison"), reference.span.clone(), "number"));
-                    return fail;
-                }
-
-                self.errors.push(unknown("name", &reference.name));
-                fail
-            }
-            Expression::Compare(left, operator, right) => {
-                let (left_constant, right_constant) = (self.is_constant_name(left, bindings), self.is_constant_name(right, bindings));
-                if left_constant && right_constant {
-                    if !matches!(operator, Operator::Equal | Operator::NotEqual) {
-                        self.errors.push(Diagnostic::error("constants can only be compared with `==` or `!=`", left.span.start..right.span.end, "here"));
-                        return fail;
-                    }
-
-                    let (a, b) = (left.as_name().unwrap(), right.as_name().unwrap());
-                    return match (self.constant(&a.name, bindings), self.constant(&b.name, bindings)) {
-                        (Some(x), Some(y)) => Condition::Constant((x == y) == (*operator == Operator::Equal)),
-                        _ => fail,
-                    };
-                }
-
-                for side in [(left, left_constant), (right, right_constant)] {
-                    if let (numeric, true) = side {
-                        let n = &numeric.as_name().unwrap().name.text;
-                        self.errors.push(Diagnostic::error(format!("`{n}` is a constant and cannot be compared with a number"), numeric.span.clone(), "constant"));
-                        return fail;
-                    }
-                }
-
-                for numeric in [left, right] {
-                    if let Some(reference) = numeric.as_name()
-                        && self.declarations.get(&reference.name.text).is_some_and(|d| d.is_flag)
-                    {
-                        let n = &reference.name.text;
-                        self.errors.push(Diagnostic::error(format!("`{n}` is a flag and cannot be compared"), reference.span.clone(), "flag")
-                            .note(format!("write `{n}` or `not {n}`")));
-                        return fail;
-                    }
-                }
-
-                Condition::Compare(self.number(left, bindings), *operator, self.number(right, bindings))
-            }
-            Expression::Stage(equal, name) => match self.stage(name) {
-                Some(stage) => Condition::Stage(stage, *equal),
-                None => fail,
-            },
-            Expression::Not(inner) => Condition::Not(Box::new(self.condition(inner, bindings))),
-            Expression::And(parts) => Condition::And(parts.iter().map(|p| self.condition(p, bindings)).collect()),
-            Expression::Or(parts) => Condition::Or(parts.iter().map(|p| self.condition(p, bindings)).collect()),
-            Expression::Quantified(all, parameter, body) => match self.for_each(parameter, bindings, |g, inner| g.condition(body, inner)) {
-                Some(parts) if *all => Condition::And(parts),
-                Some(parts) => Condition::Or(parts),
-                None => fail,
-            },
+            Expression::Atom(reference) => self.named(reference, bindings),
+            Expression::Value(numeric) => self.number(numeric, bindings).map(Typed::Int),
+            _ => self.condition(expression, bindings).map(Typed::Bool),
         }
     }
 
-    fn expand_definition(&mut self, reference: &Reference, bindings: &Bindings) -> Condition {
-        let n = reference.name.text.clone();
-        if self.expansion_stack.contains(&n) {
-            self.errors.push(Diagnostic::error(format!("definition `{n}` refers to itself"), reference.span.clone(), "recursive use"));
-            return Condition::Constant(false);
-        }
-
-        let (parameters, body) = (self.definitions[&n].parameters, self.definitions[&n].body);
-        let types = self.parameter_types(parameters);
-        if types.len() != parameters.len() {
-            return Condition::Constant(false);
-        }
-
-        let Some(arguments) = self.arguments(reference, &types, bindings) else {
-            return Condition::Constant(false);
+    // `value`, checked to be of the wanted type; `around` is reported for an expression without a span of its own.
+    fn value_of(&mut self, expression: &Expression, wanted: ValueKind, around: &Span, bindings: &Bindings) -> Option<Typed> {
+        let typed = self.value(expression, bindings)?;
+        let (span, name) = match expression {
+            Expression::Atom(reference) => (reference.span.clone(), Some(reference.name.text.as_str())),
+            Expression::Value(numeric) => (numeric.span.clone(), None),
+            _ => (around.clone(), None),
         };
 
-        let inner: Bindings = parameters.iter().map(|p| p.name.text.clone()).zip(arguments).collect();
-        self.expansion_stack.push(n);
-        let out = self.condition(body, &inner);
-        self.expansion_stack.pop();
-        out
+        self.expect(typed, wanted, &span, name)
     }
 
-    fn counter(&mut self, reference: &Reference, bindings: &Bindings) -> Option<usize> {
+    fn condition(&mut self, expression: &Expression, bindings: &Bindings) -> Option<Condition> {
+        match expression {
+            Expression::Atom(_) | Expression::Value(_) => match self.value_of(expression, ValueKind::Bool, &(0..0), bindings)? {
+                Typed::Bool(condition) => Some(condition),
+                _ => None,
+            },
+            Expression::Compare(left, operator, right) => self.compare(left, *operator, right, bindings),
+            Expression::Stage(equal, name) => self.stage(name).map(|stage| Condition::Stage(stage, *equal)),
+            Expression::Not(inner) => self.condition(inner, bindings).map(|c| Condition::Not(Box::new(c))),
+            Expression::And(parts) => self.conditions(parts, bindings).map(Condition::And),
+            Expression::Or(parts) => self.conditions(parts, bindings).map(Condition::Or),
+            Expression::Quantified(all, parameter, body) => {
+                let parts = self.for_each(parameter, bindings, |g, inner| g.condition(body, inner))?.into_iter().collect::<Option<Vec<_>>>()?;
+                Some(if *all { Condition::And(parts) } else { Condition::Or(parts) })
+            }
+        }
+    }
+
+    // Grounds every part, so all their errors are reported, not only the first.
+    fn conditions(&mut self, parts: &[Expression], bindings: &Bindings) -> Option<Vec<Condition>> {
+        let grounded: Vec<Option<Condition>> = parts.iter().map(|p| self.condition(p, bindings)).collect();
+        grounded.into_iter().collect()
+    }
+
+    // `==` and `!=` compare two ints or two values of one enum; ordering compares only ints; bools are never compared.
+    fn compare(&mut self, left: &Numeric, operator: Operator, right: &Numeric, bindings: &Bindings) -> Option<Condition> {
+        let (a, b) = (self.typed(left, bindings), self.typed(right, bindings));
+        let (a, b) = (a?, b?);
+        let span = left.span.start..right.span.end;
+        for (side, numeric) in [(&a, left), (&b, right)] {
+            if let Typed::Bool(_) = side {
+                let name = numeric.as_name().map_or("this", |r| r.name.text.as_str());
+                self.errors.push(Diagnostic::error(format!("`{name}` is a bool and cannot be compared"), numeric.span.clone(), "bool").note(format!("use it as a condition: `{name}` or `!{name}`")));
+                return None;
+            }
+        }
+
+        match (a, b) {
+            (Typed::Int(a), Typed::Int(b)) => Some(Condition::Compare(a, operator, b)),
+            (Typed::Enum(x, a), Typed::Enum(y, b)) if x == y => {
+                if !matches!(operator, Operator::Equal | Operator::NotEqual) {
+                    self.errors.push(Diagnostic::error("enums can only be compared with `==` or `!=`", span, "here"));
+                    return None;
+                }
+
+                // Two constants, as in `x != y` between parameters, are decided now.
+                if let (Number::Constant(p), Number::Constant(q)) = (&a, &b) {
+                    return Some(Condition::Constant(operator.evaluate(*p, *q)));
+                }
+
+                Some(Condition::Compare(a, operator, b))
+            }
+            (a, b) => {
+                self.errors.push(Diagnostic::error(format!("cannot compare {} with {}", self.describe(a.kind()), self.describe(b.kind())), span, "different types"));
+                None
+            }
+        }
+    }
+
+    // The rule a reference names, by its name alone or with a `stage.` prefix.
+    fn find_schema(&mut self, reference: &Reference, form: &str) -> Option<usize> {
         let n = &reference.name.text;
         let stage = match &reference.stage {
             Some(name) => Some(self.stage(name)?),
@@ -621,32 +679,102 @@ impl<'a> Grounder<'a> {
             .filter(|&i| self.schemas[i].written.name.text == *n && stage.is_none_or(|s| self.schemas[i].stage == s))
             .collect();
 
-        let schema = match hits.as_slice() {
-            [schema] => *schema,
+        match hits.as_slice() {
+            [schema] => Some(*schema),
             [] => {
                 self.errors.push(unknown("rule", &reference.name));
-                return None;
+                None
             }
             _ => {
                 self.errors.push(Diagnostic::error(format!("rule name `{n}` is used in several stages"), reference.span.clone(), "ambiguous")
-                    .note(format!("write `fired(<stage>.{n})`")));
-                return None;
+                    .note(format!("write `{form}(<stage>.{n})`")));
+                None
             }
+        }
+    }
+
+    fn check(&mut self, assertion: &Assertion, endings: &[NamedCondition], out: &mut Assertions) -> Check {
+        match assertion {
+            Assertion::Always(condition) => {
+                let condition = self.condition(condition, &Bindings::new()).unwrap_or(Condition::Constant(true));
+                out.always.push(condition);
+                Check::Always(out.always.len() - 1)
+            }
+            Assertion::Sometimes(condition) => {
+                let condition = self.condition(condition, &Bindings::new()).unwrap_or(Condition::Constant(true));
+                out.sometimes.push(condition);
+                Check::Sometimes(out.sometimes.len() - 1)
+            }
+            Assertion::Reachable(reference) => {
+                let found = endings.iter().position(|e| e.name == reference.name.text);
+                if reference.stage.is_some() || !reference.arguments.is_empty() || found.is_none() {
+                    self.errors.push(unknown("ending", &reference.name));
+                }
+
+                Check::Reachable(found.unwrap_or(0))
+            }
+            Assertion::Fires(reference) => {
+                if !reference.arguments.is_empty() {
+                    self.errors.push(Diagnostic::error("`fires` names a rule, not one of its instances", reference.span.clone(), "drop the arguments"));
+                }
+
+                Check::Fires(self.find_schema(reference, "fires").unwrap_or(0))
+            }
+            Assertion::Not(inner) => Check::Not(Box::new(self.check(inner, endings, out))),
+            Assertion::And(parts) => Check::And(parts.iter().map(|p| self.check(p, endings, out)).collect()),
+            Assertion::Or(parts) => Check::Or(parts.iter().map(|p| self.check(p, endings, out)).collect()),
+        }
+    }
+
+    // A `const int` without parameters, evaluated now.
+    fn const_value(&mut self, name: &Name) -> Option<i64> {
+        let n = &name.text;
+        if let Some(&value) = self.const_values.get(n) {
+            return Some(value);
+        }
+
+        let (ConstBody::Number(body), true) = (self.consts[n].body, self.consts[n].parameters.is_empty()) else {
+            self.errors.push(Diagnostic::error(format!("`{n}` is not a constant number"), name.span.clone(), "not a number")
+                .note("only integers and `const int` names without parameters can be used here"));
+            return None;
         };
 
-        if self.schemas[schema].counters.is_empty() {
-            self.errors.push(Diagnostic::error(format!("rule `{n}` has no `max`, so `fired` cannot read it"), reference.span.clone(), "not counted")
-                .note(format!("write `rule {n} max <N>: ...`, or make it an `offer rule`")));
+        if self.expansion_stack.contains(n) {
+            self.errors.push(Diagnostic::error(format!("const `{n}` refers to itself"), name.span.clone(), "recursive use"));
             return None;
         }
 
-        let types = self.schemas[schema].types.clone();
-        let arguments = self.arguments(reference, &types, bindings)?;
-        self.schemas[schema].counters.get(&arguments).copied()
+        self.expansion_stack.push(n.clone());
+        let value = self.constant_number(body);
+        self.expansion_stack.pop();
+        self.const_values.insert(n.clone(), value?);
+        value
+    }
+
+    // A numeric expression made only of integers and `const int` names, evaluated now.
+    fn constant_number(&mut self, numeric: &Numeric) -> Option<i64> {
+        let mut total = 0;
+        for (sign, term) in &numeric.terms {
+            let value = match term {
+                Term::Integer(n) => *n,
+                Term::Name(reference) if reference.arguments.is_empty() && reference.stage.is_none() && self.consts.contains_key(&reference.name.text) => {
+                    self.const_value(&reference.name)?
+                }
+                _ => {
+                    self.errors.push(Diagnostic::error("expected a constant number", numeric.span.clone(), "not constant")
+                        .note("only integers and `const int` names can be used here"));
+                    return None;
+                }
+            };
+
+            total += sign * value;
+        }
+
+        Some(total)
     }
 
     fn hidden(&mut self, name: String, max: i64) -> usize {
-        self.variables.push(Variable { name, is_flag: false, hidden: true, min: 0, max, initial: 0, clamp: false });
+        self.variables.push(Variable { name, kind: ValueKind::Int, hidden: true, min: 0, max, initial: 0, clamp: false, declaration: 0..0 });
         self.variables.len() - 1
     }
 
@@ -658,6 +786,7 @@ impl<'a> Grounder<'a> {
                 continue;
             };
 
+            // A second stage with the same name was already reported.
             let Some(&stage) = self.stage_index.get(&stage_name.text) else {
                 continue;
             };
@@ -672,8 +801,8 @@ impl<'a> Grounder<'a> {
                     continue;
                 }
 
-                if written.kind == RuleKind::Offer && written.max.is_some() {
-                    self.errors.push(Diagnostic::error("an `offer rule` is decided once and takes no `max`", written.name.span.clone(), "offer"));
+                if written.kind == RuleKind::Offer && written.limit.is_some() {
+                    self.errors.push(Diagnostic::error("an `offer rule` is decided once and takes no `limit`", written.name.span.clone(), "offer"));
                 }
 
                 if written.weight == Some(0) {
@@ -681,12 +810,12 @@ impl<'a> Grounder<'a> {
                 }
 
                 let types = self.parameter_types(&written.parameters);
-                let max = if written.kind == RuleKind::Offer { Some(1) } else { written.max };
+                let limit = if written.kind == RuleKind::Offer { Some(1) } else { written.limit };
                 let (mut counters, mut decided) = (HashMap::new(), HashMap::new());
                 for arguments in self.combinations(&types) {
-                    let instance = format!("{}.{}", stage_name.text, self.instance_name(&written.name.text, &arguments));
-                    if let Some(max) = max {
-                        counters.insert(arguments.clone(), self.hidden(format!("fired({instance})"), max));
+                    let instance = format!("{}::{}", stage_name.text, self.instance_name(&written.name.text, &arguments, "()"));
+                    if let Some(limit) = limit {
+                        counters.insert(arguments.clone(), self.hidden(format!("times({instance})"), limit));
                     }
 
                     if written.kind == RuleKind::Offer {
@@ -694,7 +823,7 @@ impl<'a> Grounder<'a> {
                     }
                 }
 
-                schemas.push(Schema { name: format!("{}.{}", stage_name.text, written.name.text), span: written.name.span.clone() });
+                schemas.push(Schema { name: format!("{}::{}", stage_name.text, written.name.text), span: written.name.span.clone() });
                 self.schemas.push(SchemaEntry { stage, written, types, counters, decided });
             }
         }
@@ -707,21 +836,19 @@ impl<'a> Grounder<'a> {
         for schema in 0..self.schemas.len() {
             let (stage, written, types) = (self.schemas[schema].stage, self.schemas[schema].written, self.schemas[schema].types.clone());
             let weight = written.weight.unwrap_or(1).max(1) as u32;
-            let max = if written.kind == RuleKind::Offer { Some(1) } else { written.max };
             for arguments in self.combinations(&types) {
                 let bindings: Bindings = written.parameters.iter().map(|p| p.name.text.clone()).zip(arguments.iter().copied()).collect();
-                let mut condition = written.condition.as_ref().map_or(Condition::Constant(true), |c| self.condition(c, &bindings));
-                let mut changes = Vec::new();
-                for effect in &written.effects {
-                    self.effect(effect, &bindings, &mut changes);
-                }
+                let condition = written.condition.as_ref().map_or(Some(Condition::Constant(true)), |c| self.condition(c, &bindings));
+                let mut changes = self.statements(&written.statements, &bindings);
+                let mut condition = condition.unwrap_or(Condition::Constant(false));
 
-                if let (Some(&counter), Some(max)) = (self.schemas[schema].counters.get(&arguments), max) {
-                    condition = Condition::And(vec![condition, Condition::Compare(Number::Variable(counter), Operator::Less, Number::Constant(max))]);
+                if let Some(&counter) = self.schemas[schema].counters.get(&arguments) {
+                    let max = Number::Constant(self.variables[counter].max);
+                    condition = Condition::And(vec![condition, Condition::Compare(Number::Variable(counter), Operator::Less, max)]);
                     changes.push(Change::Add { variable: counter, amount: Number::Constant(1), span: written.name.span.clone() });
                 }
 
-                let name = self.instance_name(&written.name.text, &arguments);
+                let name = self.instance_name(&written.name.text, &arguments, "()");
                 if let Some(&decided) = self.schemas[schema].decided.get(&arguments) {
                     let open = Condition::Compare(Number::Variable(decided), Operator::Equal, Number::Constant(0));
                     let decide = Change::Set { variable: decided, value: Number::Constant(1), span: written.name.span.clone() };
@@ -735,7 +862,7 @@ impl<'a> Grounder<'a> {
                 }
 
                 let index = rules.len();
-                if written.kind == RuleKind::Fallback {
+                if written.kind == RuleKind::Default {
                     self.stages[stage].fallback.push(index);
                 } else {
                     self.stages[stage].rules.push(index);
@@ -748,106 +875,106 @@ impl<'a> Grounder<'a> {
         rules
     }
 
-    fn effect(&mut self, effect: &Effect, bindings: &Bindings, out: &mut Vec<Change>) {
-        match effect {
-            Effect::Goto(name) => {
+    fn statements(&mut self, statements: &[Statement], bindings: &Bindings) -> Vec<Change> {
+        let mut out = Vec::new();
+        for statement in statements {
+            self.statement(statement, bindings, &mut out);
+        }
+
+        out
+    }
+
+    fn statement(&mut self, statement: &Statement, bindings: &Bindings, out: &mut Vec<Change>) {
+        match statement {
+            Statement::Move(name) => {
                 if let Some(stage) = self.stage(name) {
-                    out.push(Change::Goto(stage));
+                    out.push(Change::Move(stage));
                 }
             }
-            Effect::All(parameter, inner) => {
-                if let Some(groups) = self.for_each(parameter, bindings, |g, inner_bindings| {
-                    let mut changes = Vec::new();
-                    g.effect(inner, inner_bindings, &mut changes);
-                    changes
-                }) {
+            Statement::All(parameter, body) => {
+                if let Some(groups) = self.for_each(parameter, bindings, |g, inner| g.statements(body, inner)) {
                     out.extend(groups.into_iter().flatten());
                 }
             }
-            Effect::If(condition, then, otherwise) => {
+            Statement::If(condition, then, otherwise) => {
                 let condition = self.condition(condition, bindings);
-                let (mut then_changes, mut otherwise_changes) = (Vec::new(), Vec::new());
-                for effect in then {
-                    self.effect(effect, bindings, &mut then_changes);
+                let (then, otherwise) = (self.statements(then, bindings), self.statements(otherwise, bindings));
+                if let Some(condition) = condition {
+                    out.push(Change::If(condition, then, otherwise));
                 }
-
-                for effect in otherwise {
-                    self.effect(effect, bindings, &mut otherwise_changes);
-                }
-
-                out.push(Change::If(condition, then_changes, otherwise_changes));
             }
-            Effect::Variable(reference, kind, span) => {
-                let n = reference.name.text.clone();
-                if !self.declarations.contains_key(&n) {
-                    let what = if self.definitions.contains_key(&n) {
-                        "is a condition and cannot be changed"
-                    } else if self.numbers.contains_key(&n) {
-                        "is a number and cannot be changed"
-                    } else {
-                        self.errors.push(unknown("name", &reference.name));
-                        return;
-                    };
-
-                    self.errors.push(Diagnostic::error(format!("`{n}` {what}"), reference.span.clone(), "here"));
-                    return;
-                }
-
-                let Some((variable, is_flag)) = self.variable(reference, bindings) else {
-                    return;
-                };
-
-                let span = span.clone();
-                let change = match (kind, is_flag) {
-                    (EffectKind::SetFlag(on), true) => Ok(Change::Set { variable, value: Number::Constant(i64::from(*on)), span }),
-                    (EffectKind::Set(value), true) => Ok(Change::Set { variable, value: self.number(value, bindings), span }),
-                    (EffectKind::Add(_) | EffectKind::Subtract(_), true) => Err(Diagnostic::error(format!("`{n}` is a flag and cannot be added to"), span, "flag")
-                        .note(format!("write `{n}` to set it or `not {n}` to clear it"))),
-                    (EffectKind::SetFlag(true), false) => Err(Diagnostic::error(format!("`{n}` is a value and needs a change"), span, "value")
-                        .note(format!("for example `{n} +1`, `{n} -1` or `{n} = 0`"))),
-                    (EffectKind::SetFlag(false), false) => Err(Diagnostic::error(format!("`not` works only on flags, but `{n}` is a value"), span, "value")),
-                    (EffectKind::Add(amount), false) => Ok(Change::Add { variable, amount: self.number(amount, bindings), span }),
-                    // `캡 - 월세 - 빚` subtracts both: only the first term flips its sign.
-                    (EffectKind::Subtract(amount), false) => {
-                        let mut negated = amount.clone();
-                        negated.terms[0].0 = -negated.terms[0].0;
-                        Ok(Change::Add { variable, amount: self.number(&negated, bindings), span })
-                    }
-                    (EffectKind::Set(value), false) => Ok(Change::Set { variable, value: self.number(value, bindings), span }),
-                };
-
-                match change {
-                    Ok(change) => out.push(change),
-                    Err(diagnostic) => self.errors.push(diagnostic),
+            Statement::Assign(reference, assignment, span) => {
+                if let Some(change) = self.assign(reference, assignment, span, bindings) {
+                    out.push(change);
                 }
             }
         }
     }
 
-    #[allow(clippy::type_complexity)]
-    fn named(
-        &mut self,
-        items: &[Item],
-        pick: impl Fn(&Item) -> Option<(&Name, Option<&Expression>, &[(crate::parse::Span, Expression)])>,
-    ) -> Vec<NamedCondition> {
+    // `x = value` for any variable, `x += n` and `x -= n` for an int.
+    fn assign(&mut self, reference: &Reference, assignment: &Assignment, span: &Span, bindings: &Bindings) -> Option<Change> {
+        let n = reference.name.text.clone();
+        if !self.declarations.contains_key(&n) {
+            let error = if self.consts.contains_key(&n) {
+                Diagnostic::error(format!("`{n}` is a const and cannot be changed"), reference.span.clone(), "const")
+            } else {
+                unknown("name", &reference.name)
+            };
+
+            self.errors.push(error);
+            return None;
+        }
+
+        if self.reject_stage_prefix(reference) {
+            return None;
+        }
+
+        // Reading the target checks its brackets and arguments the same way a read does.
+        self.named(reference, bindings)?;
+        let (variable, declared) = self.variable(reference, bindings)?;
+        let span = span.clone();
+        match assignment {
+            Assignment::Add(amount) if declared == ValueKind::Int => Some(Change::Add { variable, amount: self.number(amount, bindings)?, span }),
+            Assignment::Add(_) => {
+                self.errors.push(Diagnostic::error(format!("`{n}` is {}, so `+=` and `-=` do not apply", self.describe(declared)), span, "not an int")
+                    .note(format!("write `{n} = ...;`")));
+                None
+            }
+            Assignment::Set(value) => match self.value_of(value, declared, &span, bindings)? {
+                // A constant bool is a plain set; any other condition sets the bool to whether it holds.
+                Typed::Bool(Condition::Constant(on)) => Some(Change::Set { variable, value: Number::Constant(i64::from(on)), span }),
+                Typed::Bool(condition) => {
+                    let set = |on: bool| vec![Change::Set { variable, value: Number::Constant(i64::from(on)), span: span.clone() }];
+                    Some(Change::If(condition, set(true), set(false)))
+                }
+                Typed::Int(value) | Typed::Enum(_, value) => Some(Change::Set { variable, value, span }),
+            },
+        }
+    }
+    fn endings(&mut self, items: &[Item]) -> Vec<NamedCondition> {
         let mut out: Vec<NamedCondition> = Vec::new();
         for item in items {
-            let Some((name, expression, parts)) = pick(item) else {
+            let Item::Ending(name, expression, parts) = item else {
                 continue;
             };
 
             if out.iter().any(|n| n.name == name.text) {
-                self.errors.push(duplicate("name", name));
+                self.errors.push(duplicate("ending", name));
                 continue;
             }
 
-            let condition = expression.map_or(Condition::Constant(true), |e| self.condition(e, &Bindings::new()));
+            let condition = expression.as_ref().map_or(Some(Condition::Constant(true)), |e| self.condition(e, &Bindings::new()));
 
             // The parts repeat the whole condition, whose errors are already reported.
             let reported = self.errors.len();
-            let parts = if parts.len() > 1 { parts.iter().map(|(span, part)| (span.clone(), self.condition(part, &Bindings::new()))).collect() } else { Vec::new() };
+            let parts = if parts.len() > 1 {
+                parts.iter().filter_map(|(span, part)| Some((span.clone(), self.condition(part, &Bindings::new())?))).collect()
+            } else {
+                Vec::new()
+            };
+
             self.errors.truncate(reported);
-            out.push(NamedCondition { name: name.text.clone(), span: name.span.clone(), condition, parts });
+            out.push(NamedCondition { name: name.text.clone(), span: name.span.clone(), condition: condition.unwrap_or(Condition::Constant(false)), parts });
         }
 
         out

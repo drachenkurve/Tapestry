@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 
 use crate::check::explore;
-use crate::model::{Model, State};
+use crate::model::{Model, State, ValueKind};
 
 // A play that is still going after this many steps counts as endless.
 const STEP_LIMIT: usize = 100_000;
@@ -36,13 +36,13 @@ enum Outcome {
 }
 
 // Plays `runs` games picking among valid choices by rule weight and reports how they end.
-pub fn random(model: &Model, scenario: usize, runs: usize, random: &mut Random) -> String {
+pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random) -> String {
     let mut outcomes: BTreeMap<String, usize> = BTreeMap::new();
     let mut total_steps = 0;
-    let values: Vec<usize> = (0..model.variables.len()).filter(|&v| !model.variables[v].is_flag && !model.variables[v].hidden).collect();
+    let values: Vec<usize> = (0..model.variables.len()).filter(|&v| model.variables[v].kind == ValueKind::Int && !model.variables[v].hidden).collect();
     let mut finals: Vec<Vec<i64>> = vec![Vec::new(); values.len()];
     for _ in 0..runs {
-        let mut state = model.scenarios[scenario].state.clone();
+        let mut state = model.checkpoints[checkpoint].state.clone();
         let mut steps = 0;
         let outcome = loop {
             let choices = model.steps(&state);
@@ -86,7 +86,7 @@ pub fn random(model: &Model, scenario: usize, runs: usize, random: &mut Random) 
         }
     }
 
-    let mut out = format!("{runs} random plays from `{}`\n", model.scenarios[scenario].name);
+    let mut out = format!("{runs} random plays from `{}`\n", model.checkpoints[checkpoint].name);
     let mut sorted: Vec<_> = outcomes.into_iter().collect();
     sorted.sort_by_key(|entry| std::cmp::Reverse(entry.1));
     for (label, n) in sorted {
@@ -95,7 +95,7 @@ pub fn random(model: &Model, scenario: usize, runs: usize, random: &mut Random) 
 
     out += &format!("average length: {:.1} steps\n", total_steps as f64 / runs.max(1) as f64);
     if !values.is_empty() {
-        out += "final values (min / average / max):\n";
+        out += "final ints (min / average / max):\n";
     }
 
     for (i, &variable) in values.iter().enumerate() {
@@ -113,8 +113,8 @@ pub fn random(model: &Model, scenario: usize, runs: usize, random: &mut Random) 
 }
 
 // Step-by-step play on the terminal: pick a numbered choice, `u` undoes, 0 quits.
-pub fn play(model: &Model, scenario: usize, input: &mut impl BufRead, output: &mut impl Write) -> std::io::Result<()> {
-    let mut state = model.scenarios[scenario].state.clone();
+pub fn play(model: &Model, checkpoint: usize, input: &mut impl BufRead, output: &mut impl Write) -> std::io::Result<()> {
+    let mut state = model.checkpoints[checkpoint].state.clone();
     let mut history: Vec<State> = Vec::new();
     loop {
         writeln!(output, "\n{}", model.describe_state(&state))?;

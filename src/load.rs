@@ -24,7 +24,7 @@ pub fn read_disk(path: &Path) -> io::Result<String> {
     std::fs::read_to_string(path)
 }
 
-// Paths named by `include` in one file, resolved against that file; empty if it does not parse.
+// Paths named by `import` in one file, resolved against that file; empty if it does not parse.
 pub fn includes(path: &Path, text: &str) -> Vec<PathBuf> {
     let Ok(tokens) = lexer::tokenize(text, 0) else {
         return Vec::new();
@@ -38,13 +38,13 @@ pub fn includes(path: &Path, text: &str) -> Vec<PathBuf> {
     items
         .into_iter()
         .filter_map(|item| match item {
-            Item::Include(relative, _) => Some(directory.join(relative)),
+            Item::Import(relative, _) => Some(directory.join(relative)),
             _ => None,
         })
         .collect()
 }
 
-// Reads one file and splices its `include`s in place, so declaration order is kept.
+// Reads one file and splices its `import`s in place, so declaration order is kept.
 fn load_file(
     path: &Path,
     from: Option<Span>,
@@ -73,7 +73,7 @@ fn load_file(
     loaded.keywords.extend(keywords);
     stack.push(canonical);
     for item in items {
-        if let Item::Include(relative, span) = &item {
+        if let Item::Import(relative, span) = &item {
             let next = path.parent().unwrap_or(Path::new(".")).join(relative);
             load_file(&next, Some(span.clone()), map, read, stack, loaded)?;
         }

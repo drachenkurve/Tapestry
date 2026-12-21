@@ -16,9 +16,9 @@ use crate::lexer::{self, TokenKind};
 use crate::load;
 use crate::parse::Span;
 
-pub const KEYWORDS: [&str; 30] = [
-    "type", "flag", "value", "number", "define", "start", "stage", "rule", "fallback", "offer", "max", "weight", "clamp", "ending", "invariant", "scenario",
-    "include", "not", "and", "or", "all", "any", "count", "sum", "fired", "goto", "if", "else", "true", "false",
+pub const KEYWORDS: [&str; 31] = [
+    "import", "enum", "bool", "int", "const", "start", "stage", "rule", "default", "offer", "limit", "weight", "requires", "clamp", "ending", "assert",
+    "checkpoint", "all", "any", "count", "sum", "times", "move", "if", "else", "true", "false", "always", "sometimes", "reachable", "fires",
 ];
 
 const TOKEN_TYPES: [&str; 12] = ["keyword", "type", "enumMember", "variable", "property", "function", "namespace", "method", "event", "macro", "class", "parameter"];
@@ -29,49 +29,49 @@ const TOKEN_MODIFIERS: [&str; 2] = ["declaration", "readonly"];
 // Token type and extra modifier bits for a symbol kind.
 fn token_type(kind: SymbolKind) -> (u32, u32) {
     match kind {
-        SymbolKind::Type => (1, 0),
+        SymbolKind::Enum => (1, 0),
         SymbolKind::Constant => (2, 0),
-        SymbolKind::Flag => (3, 0),
-        SymbolKind::Value => (4, 0),
-        SymbolKind::Number => (4, 2),
-        SymbolKind::Definition => (5, 0),
+        SymbolKind::Bool => (3, 0),
+        SymbolKind::Variable => (4, 0),
+        SymbolKind::ConstInt => (4, 2),
+        SymbolKind::ConstBool => (5, 0),
         SymbolKind::Stage => (6, 0),
         SymbolKind::Rule => (7, 0),
         SymbolKind::Ending => (8, 0),
-        SymbolKind::Invariant => (9, 0),
-        SymbolKind::Scenario => (10, 0),
+        SymbolKind::Assertion => (9, 0),
+        SymbolKind::Checkpoint => (10, 0),
         SymbolKind::Parameter => (11, 0),
     }
 }
 
 fn outline_kind(kind: SymbolKind) -> lsp::SymbolKind {
     match kind {
-        SymbolKind::Type => lsp::SymbolKind::ENUM,
+        SymbolKind::Enum => lsp::SymbolKind::ENUM,
         SymbolKind::Constant => lsp::SymbolKind::ENUM_MEMBER,
-        SymbolKind::Flag => lsp::SymbolKind::BOOLEAN,
-        SymbolKind::Value => lsp::SymbolKind::NUMBER,
-        SymbolKind::Number => lsp::SymbolKind::CONSTANT,
-        SymbolKind::Definition => lsp::SymbolKind::FUNCTION,
+        SymbolKind::Bool => lsp::SymbolKind::BOOLEAN,
+        SymbolKind::Variable => lsp::SymbolKind::NUMBER,
+        SymbolKind::ConstInt => lsp::SymbolKind::CONSTANT,
+        SymbolKind::ConstBool => lsp::SymbolKind::FUNCTION,
         SymbolKind::Stage => lsp::SymbolKind::NAMESPACE,
         SymbolKind::Rule => lsp::SymbolKind::METHOD,
         SymbolKind::Ending => lsp::SymbolKind::EVENT,
-        SymbolKind::Invariant => lsp::SymbolKind::CONSTANT,
-        SymbolKind::Scenario => lsp::SymbolKind::OBJECT,
+        SymbolKind::Assertion => lsp::SymbolKind::CONSTANT,
+        SymbolKind::Checkpoint => lsp::SymbolKind::OBJECT,
         SymbolKind::Parameter => lsp::SymbolKind::VARIABLE,
     }
 }
 
 fn completion_kind(kind: SymbolKind) -> lsp::CompletionItemKind {
     match kind {
-        SymbolKind::Type => lsp::CompletionItemKind::ENUM,
+        SymbolKind::Enum => lsp::CompletionItemKind::ENUM,
         SymbolKind::Constant => lsp::CompletionItemKind::ENUM_MEMBER,
-        SymbolKind::Flag | SymbolKind::Parameter => lsp::CompletionItemKind::VARIABLE,
-        SymbolKind::Value => lsp::CompletionItemKind::FIELD,
-        SymbolKind::Number => lsp::CompletionItemKind::CONSTANT,
-        SymbolKind::Definition => lsp::CompletionItemKind::FUNCTION,
+        SymbolKind::Bool | SymbolKind::Parameter => lsp::CompletionItemKind::VARIABLE,
+        SymbolKind::Variable => lsp::CompletionItemKind::FIELD,
+        SymbolKind::ConstInt => lsp::CompletionItemKind::CONSTANT,
+        SymbolKind::ConstBool => lsp::CompletionItemKind::FUNCTION,
         SymbolKind::Stage => lsp::CompletionItemKind::MODULE,
         SymbolKind::Rule => lsp::CompletionItemKind::METHOD,
-        SymbolKind::Ending | SymbolKind::Invariant | SymbolKind::Scenario => lsp::CompletionItemKind::EVENT,
+        SymbolKind::Ending | SymbolKind::Assertion | SymbolKind::Checkpoint => lsp::CompletionItemKind::EVENT,
     }
 }
 
@@ -285,7 +285,7 @@ impl Server {
             }
 
             if let Some(cached) = self.checked.get(&root) {
-                diagnostics.extend(cached.iter().map(copy_diagnostic));
+                diagnostics.extend(cached.iter().cloned());
             }
 
             analyses.push(Analysis { root, map, index, diagnostics });
@@ -421,6 +421,7 @@ impl Server {
 
         Ok(value)
     }
+
     // The analysis that holds a file, preferring the one rooted at it, and the file's index in its source map.
     fn locate(&self, uri: &lsp::Uri) -> Option<(&Analysis, usize)> {
         let path = path_of(uri)?;
@@ -518,7 +519,7 @@ impl Server {
             let children = match declared.kind {
                 SymbolKind::Stage => Some(owned(SymbolKind::Rule, &|s| index.symbols[s].container == Some(i))),
                 // Constants follow their type directly in declaration order.
-                SymbolKind::Type => Some(owned(SymbolKind::Constant, &|s| {
+                SymbolKind::Enum => Some(owned(SymbolKind::Constant, &|s| {
                     s > i && (i + 1..s).all(|between| index.symbols[between].kind == SymbolKind::Constant)
                 })),
                 _ => None,
@@ -596,10 +597,6 @@ fn location(map: &SourceMap, span: &Span) -> lsp::Location {
     lsp::Location { uri: uri_of(&path), range: range_of(map, span) }
 }
 
-fn copy_diagnostic(d: &Diagnostic) -> Diagnostic {
-    Diagnostic { level: d.level, message: d.message.clone(), span: d.span.clone(), label: d.label.clone(), notes: d.notes.clone() }
-}
-
 fn collect_tap_files(directory: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
@@ -673,8 +670,8 @@ mod tests {
     fn server_answers_over_a_connection() {
         let directory = std::env::temp_dir().join(format!("tapestry-lsp-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(directory.join("flags.tap"), "flag 텐페니사망 = false, 타워완료 = false, 계약완료 = false\n").unwrap();
-        let main = "include \"flags.tap\"\nstart 텐페니타워\nstage 텐페니타워 {\n    rule 구울입주협상: not 텐페니사망, not 타워완료 -> 타워완료\n    rule 텐페니처형: not 텐페니사망, not 계약완료 -> 텐페니사망, 계약완료\n}\nending 둘다완료: 타워완료, 계약완료\n";
+        std::fs::write(directory.join("flags.tap"), "bool 텐페니_사망 = false;\nbool 타워_완료 = false;\nbool 계약_완료 = false;\n").unwrap();
+        let main = "import \"flags.tap\";\nstart 텐페니_타워;\nstage 텐페니_타워 {\n    rule 구울_입주_협상 requires !텐페니_사망 && !타워_완료 { 타워_완료 = true; }\n    rule 텐페니_처형 requires !텐페니_사망 && !계약_완료 { 텐페니_사망 = true; 계약_완료 = true; }\n}\nending 둘_다_완료 requires 타워_완료 && 계약_완료;\n";
         std::fs::write(directory.join("main.tap"), main).unwrap();
         let folder = uri_of(&normalize(&directory));
         let main_uri = uri_of(&normalize(&directory.join("main.tap")));
@@ -689,28 +686,28 @@ mod tests {
         let diagnostics = client.diagnostics_for(&main_uri);
         assert!(diagnostics.iter().any(|d| d.message.starts_with("dead end")), "{diagnostics:?}");
 
-        // `텐페니사망` on line 4, column 26, is declared in the included file.
-        let hover = client.request("textDocument/hover", position(&main_uri, 3, 26));
-        assert!(hover.response_result.unwrap().to_string().contains("flag `텐페니사망`"));
-        let definition: lsp::Location = serde_json::from_value(client.request("textDocument/definition", position(&main_uri, 3, 26)).response_result.unwrap()).unwrap();
+        // `텐페니_사망` on line 4, column 30, is declared in the included file.
+        let hover = client.request("textDocument/hover", position(&main_uri, 3, 30));
+        assert!(hover.response_result.unwrap().to_string().contains("bool `텐페니_사망`"));
+        let definition: lsp::Location = serde_json::from_value(client.request("textDocument/definition", position(&main_uri, 3, 30)).response_result.unwrap()).unwrap();
         assert!(definition.uri.as_str().ends_with("flags.tap"), "{}", definition.uri.as_str());
         assert_eq!(definition.range.start, lsp::Position { line: 0, character: 5 });
 
         let references: Vec<lsp::Location> = serde_json::from_value(
-            client.request("textDocument/references", json!({ "textDocument": { "uri": main_uri }, "position": { "line": 3, "character": 26 }, "context": { "includeDeclaration": true } })).response_result.unwrap(),
+            client.request("textDocument/references", json!({ "textDocument": { "uri": main_uri }, "position": { "line": 3, "character": 30 }, "context": { "includeDeclaration": true } })).response_result.unwrap(),
         )
         .unwrap();
         assert_eq!(references.len(), 4);
 
         let tokens: lsp::SemanticTokens = serde_json::from_value(client.request("textDocument/semanticTokens/full", json!({ "textDocument": { "uri": main_uri } })).response_result.unwrap()).unwrap();
         let first = &tokens.data[0];
-        assert_eq!((first.delta_line, first.delta_start, first.length, first.token_type), (0, 0, 7, 0));
+        assert_eq!((first.delta_line, first.delta_start, first.length, first.token_type), (0, 0, 6, 0));
 
-        let refused = client.request("textDocument/rename", json!({ "textDocument": { "uri": main_uri }, "position": { "line": 3, "character": 26 }, "newName": "두 단어" }));
+        let refused = client.request("textDocument/rename", json!({ "textDocument": { "uri": main_uri }, "position": { "line": 3, "character": 30 }, "newName": "두 단어" }));
         assert!(refused.response_result.is_err());
 
         // Typing an unknown name shows up before saving.
-        let broken = main.replace("not 타워완료 -> 타워완료", "not 모름 -> 타워완료");
+        let broken = main.replace("!타워_완료 {", "!모름 {");
         client.notify("textDocument/didChange", json!({ "textDocument": { "uri": main_uri, "version": 2 }, "contentChanges": [{ "text": broken }] }));
         let diagnostics = client.diagnostics_for(&main_uri);
         assert!(diagnostics.iter().any(|d| d.message == "unknown name `모름`"), "{diagnostics:?}");

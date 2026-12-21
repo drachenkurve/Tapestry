@@ -15,7 +15,7 @@ pub enum Level {
 }
 
 // One compiler-style message pointing at a span in the shared offset space of a SourceMap.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Diagnostic {
     pub level: Level,
     pub message: String,
@@ -83,20 +83,24 @@ impl SourceMap {
 }
 
 impl Diagnostic {
+    fn new(level: Level, message: impl Into<String>, span: Range<usize>, label: impl Into<String>) -> Self {
+        Self { level, message: message.into(), span, label: label.into(), notes: Vec::new() }
+    }
+
     pub fn error(message: impl Into<String>, span: Range<usize>, label: impl Into<String>) -> Self {
-        Self { level: Level::Error, message: message.into(), span, label: label.into(), notes: Vec::new() }
+        Self::new(Level::Error, message, span, label)
     }
 
     pub fn warning(message: impl Into<String>, span: Range<usize>, label: impl Into<String>) -> Self {
-        Self { level: Level::Warning, message: message.into(), span, label: label.into(), notes: Vec::new() }
+        Self::new(Level::Warning, message, span, label)
     }
 
     pub fn information(message: impl Into<String>, span: Range<usize>, label: impl Into<String>) -> Self {
-        Self { level: Level::Information, message: message.into(), span, label: label.into(), notes: Vec::new() }
+        Self::new(Level::Information, message, span, label)
     }
 
     pub fn hint(message: impl Into<String>, span: Range<usize>, label: impl Into<String>) -> Self {
-        Self { level: Level::Hint, message: message.into(), span, label: label.into(), notes: Vec::new() }
+        Self::new(Level::Hint, message, span, label)
     }
 
     pub fn note(mut self, note: impl Into<String>) -> Self {

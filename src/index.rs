@@ -1,37 +1,38 @@
 use std::collections::HashMap;
 
-use crate::parse::{Effect, EffectKind, Expression, Item, Name, Numeric, Parameter, Reference, Span, Term};
+use crate::parse::{Assertion, Assignment, ConstBody, Expression, Item, Name, Numeric, Parameter, Reference, Span, Statement, Term, VariableKind};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SymbolKind {
-    Type,
+    Enum,
     Constant,
-    Flag,
-    Value,
-    Number,
-    Definition,
+    Bool,
+    // An `int` or enum-typed variable.
+    Variable,
+    ConstInt,
+    ConstBool,
     Stage,
     Rule,
     Ending,
-    Invariant,
-    Scenario,
+    Assertion,
+    Checkpoint,
     Parameter,
 }
 
 impl SymbolKind {
     pub fn word(self) -> &'static str {
         match self {
-            SymbolKind::Type => "type",
+            SymbolKind::Enum => "enum",
             SymbolKind::Constant => "constant",
-            SymbolKind::Flag => "flag",
-            SymbolKind::Value => "value",
-            SymbolKind::Number => "number",
-            SymbolKind::Definition => "define",
+            SymbolKind::Bool => "bool",
+            SymbolKind::Variable => "variable",
+            SymbolKind::ConstInt => "const int",
+            SymbolKind::ConstBool => "const bool",
             SymbolKind::Stage => "stage",
             SymbolKind::Rule => "rule",
             SymbolKind::Ending => "ending",
-            SymbolKind::Invariant => "invariant",
-            SymbolKind::Scenario => "scenario",
+            SymbolKind::Assertion => "assert",
+            SymbolKind::Checkpoint => "checkpoint",
             SymbolKind::Parameter => "parameter",
         }
     }
@@ -63,8 +64,8 @@ pub struct Index {
     scope: Vec<usize>,
 }
 
-const CONDITIONS: [SymbolKind; 3] = [SymbolKind::Flag, SymbolKind::Value, SymbolKind::Definition];
-const NUMBERS: [SymbolKind; 5] = [SymbolKind::Value, SymbolKind::Flag, SymbolKind::Number, SymbolKind::Parameter, SymbolKind::Constant];
+// Everything a name can mean where a value is expected; the grounder checks the type.
+const VALUES: [SymbolKind; 6] = [SymbolKind::Bool, SymbolKind::Variable, SymbolKind::ConstBool, SymbolKind::ConstInt, SymbolKind::Parameter, SymbolKind::Constant];
 const ARGUMENTS: [SymbolKind; 2] = [SymbolKind::Parameter, SymbolKind::Constant];
 
 impl Index {
@@ -104,23 +105,19 @@ impl Index {
 
     fn declare_item(&mut self, item: &Item) {
         match item {
-            Item::Type(name, constants) => {
-                self.declare(name, SymbolKind::Type, None);
+            Item::Enum(name, constants) => {
+                self.declare(name, SymbolKind::Enum, None);
                 for constant in constants {
                     self.declare(constant, SymbolKind::Constant, None);
                 }
             }
-            Item::Flag(name, ..) => {
-                self.declare(name, SymbolKind::Flag, None);
+            Item::Variable(declaration) => {
+                let kind = if matches!(declaration.kind, VariableKind::Bool(_)) { SymbolKind::Bool } else { SymbolKind::Variable };
+                self.declare(&declaration.name, kind, None);
             }
-            Item::Value(declaration) => {
-                self.declare(&declaration.name, SymbolKind::Value, None);
-            }
-            Item::Number(name, _) => {
-                self.declare(name, SymbolKind::Number, None);
-            }
-            Item::Define(name, ..) => {
-                self.declare(name, SymbolKind::Definition, None);
+            Item::Const(declaration) => {
+                let kind = if matches!(declaration.body, ConstBody::Condition(_)) { SymbolKind::ConstBool } else { SymbolKind::ConstInt };
+                self.declare(&declaration.name, kind, None);
             }
             Item::Stage(name, rules) => {
                 let stage = self.declare(name, SymbolKind::Stage, None);
@@ -131,13 +128,13 @@ impl Index {
             Item::Ending(name, ..) => {
                 self.declare(name, SymbolKind::Ending, None);
             }
-            Item::Invariant(name, _) => {
-                self.declare(name, SymbolKind::Invariant, None);
+            Item::Assert(name, _) => {
+                self.declare(name, SymbolKind::Assertion, None);
             }
-            Item::Scenario(name, _) => {
-                self.declare(name, SymbolKind::Scenario, None);
+            Item::Checkpoint(name, _) => {
+                self.declare(name, SymbolKind::Checkpoint, None);
             }
-            Item::Start(_) | Item::Include(..) => {}
+            Item::Start(_) | Item::Import(..) => {}
         }
     }
 
@@ -164,7 +161,7 @@ impl Index {
         for parameter in parameters {
             let symbol = self.declare(&parameter.name, SymbolKind::Parameter, None);
             self.scope.push(symbol);
-            self.mention(&parameter.type_name, &[SymbolKind::Type]);
+            self.mention(&parameter.type_name, &[SymbolKind::Enum]);
         }
 
         body(self);
@@ -184,21 +181,29 @@ impl Index {
 
     fn use_item(&mut self, item: &Item) {
         match item {
-            Item::Flag(_, types, _) => {
-                for t in types {
-                    self.mention(t, &[SymbolKind::Type]);
-                }
-            }
-            Item::Value(declaration) => {
-                for t in &declaration.types {
-                    self.mention(t, &[SymbolKind::Type]);
+            Item::Variable(declaration) => {
+                if let VariableKind::Enum { type_name, .. } = &declaration.kind {
+                    self.mention(type_name, &[SymbolKind::Enum]);
                 }
 
-                for numeric in [&declaration.min, &declaration.max, &declaration.initial] {
-                    self.numeric(numeric);
+                for t in &declaration.indices {
+                    self.mention(t, &[SymbolKind::Enum]);
+                }
+
+                match &declaration.kind {
+                    VariableKind::Int { min, max, initial, .. } => {
+                        for numeric in [min, max, initial] {
+                            self.numeric(numeric);
+                        }
+                    }
+                    VariableKind::Enum { initial, .. } => self.mention(initial, &[SymbolKind::Constant]),
+                    VariableKind::Bool(_) => {}
                 }
             }
-            Item::Number(_, numeric) => self.numeric(numeric),
+            Item::Const(declaration) => self.scoped(&declaration.parameters, |index| match &declaration.body {
+                ConstBody::Condition(body) => index.expression(body),
+                ConstBody::Number(body) => index.numeric(body),
+            }),
             Item::Start(name) => self.mention(name, &[SymbolKind::Stage]),
             Item::Stage(_, rules) => {
                 for rule in rules {
@@ -207,20 +212,28 @@ impl Index {
                             index.expression(condition);
                         }
 
-                        for effect in &rule.effects {
-                            index.effect(effect);
-                        }
+                        index.statements(&rule.statements);
                     });
                 }
             }
-            Item::Define(_, parameters, body) => self.scoped(parameters, |index| index.expression(body)),
-            Item::Ending(_, Some(condition), _) | Item::Invariant(_, condition) => self.expression(condition),
-            Item::Scenario(_, effects) => {
-                for effect in effects {
-                    self.effect(effect);
+            Item::Ending(_, Some(condition), _) => self.expression(condition),
+            Item::Assert(_, assertion) => self.assertion(assertion),
+            Item::Checkpoint(_, statements) => self.statements(statements),
+            Item::Enum(..) | Item::Ending(_, None, _) | Item::Import(..) => {}
+        }
+    }
+
+    fn assertion(&mut self, assertion: &Assertion) {
+        match assertion {
+            Assertion::Always(condition) | Assertion::Sometimes(condition) => self.expression(condition),
+            Assertion::Reachable(reference) => self.mention(&reference.name, &[SymbolKind::Ending]),
+            Assertion::Fires(reference) => self.times(reference),
+            Assertion::Not(inner) => self.assertion(inner),
+            Assertion::And(parts) | Assertion::Or(parts) => {
+                for part in parts {
+                    self.assertion(part);
                 }
             }
-            Item::Type(..) | Item::Ending(_, None, _) | Item::Include(..) => {}
         }
     }
 
@@ -228,15 +241,15 @@ impl Index {
         for (_, term) in &numeric.terms {
             match term {
                 Term::Integer(_) => {}
-                Term::Name(reference) => self.reference(reference, &NUMBERS),
-                Term::Fired(reference) => self.fired(reference),
+                Term::Name(reference) => self.reference(reference, &VALUES),
+                Term::Times(reference) => self.times(reference),
                 Term::Count(parameter, body) => self.scoped(std::slice::from_ref(parameter), |index| index.expression(body)),
-                Term::Sum(parameter, reference) => self.scoped(std::slice::from_ref(parameter), |index| index.reference(reference, &NUMBERS)),
+                Term::Sum(parameter, reference) => self.scoped(std::slice::from_ref(parameter), |index| index.reference(reference, &VALUES)),
             }
         }
     }
 
-    fn fired(&mut self, reference: &Reference) {
+    fn times(&mut self, reference: &Reference) {
         let rule = reference
             .stage
             .as_ref()
@@ -249,7 +262,7 @@ impl Index {
 
         match rule {
             Some(symbol) => self.occurrences.push(Occurrence { span: reference.name.span.clone(), symbol, declaration: false }),
-            None => self.mention(&reference.name, &[SymbolKind::Rule, SymbolKind::Value, SymbolKind::Flag]),
+            None => self.mention(&reference.name, &[SymbolKind::Rule, SymbolKind::Variable, SymbolKind::Bool]),
         }
 
         for argument in &reference.arguments {
@@ -259,7 +272,8 @@ impl Index {
 
     fn expression(&mut self, expression: &Expression) {
         match expression {
-            Expression::Atom(reference) => self.reference(reference, &CONDITIONS),
+            Expression::Atom(reference) => self.reference(reference, &VALUES),
+            Expression::Value(numeric) => self.numeric(numeric),
             Expression::Compare(left, _, right) => {
                 self.numeric(left);
                 self.numeric(right);
@@ -275,22 +289,23 @@ impl Index {
         }
     }
 
-    fn effect(&mut self, effect: &Effect) {
-        match effect {
-            Effect::Goto(name) => self.mention(name, &[SymbolKind::Stage]),
-            Effect::Variable(reference, kind, _) => {
-                self.reference(reference, &CONDITIONS);
-                if let EffectKind::Add(numeric) | EffectKind::Subtract(numeric) | EffectKind::Set(numeric) = kind {
-                    self.numeric(numeric);
+    fn statements(&mut self, statements: &[Statement]) {
+        for statement in statements {
+            match statement {
+                Statement::Move(name) => self.mention(name, &[SymbolKind::Stage]),
+                Statement::Assign(reference, assignment, _) => {
+                    self.reference(reference, &VALUES);
+                    match assignment {
+                        Assignment::Set(value) => self.expression(value),
+                        Assignment::Add(amount) => self.numeric(amount),
+                    }
                 }
-            }
-            Effect::All(parameter, inner) => self.scoped(std::slice::from_ref(parameter), |index| index.effect(inner)),
-            Effect::If(condition, then, otherwise) => {
-                self.expression(condition);
-                for effect in then.iter().chain(otherwise) {
-                    self.effect(effect);
+                Statement::All(parameter, body) => self.scoped(std::slice::from_ref(parameter), |index| index.statements(body)),
+                Statement::If(condition, then, otherwise) => {
+                    self.expression(condition);
+                    self.statements(then);
+                    self.statements(otherwise);
                 }
             }
         }
-    }
-}
+    }}

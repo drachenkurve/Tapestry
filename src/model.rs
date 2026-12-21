@@ -1,3 +1,4 @@
+use crate::diagnostic::Diagnostic;
 use crate::parse::{Operator, Span};
 
 // A grounded integer expression: constants, variables, sums and counts of conditions.
@@ -20,7 +21,7 @@ impl Number {
     }
 }
 
-// A grounded condition; parameters and definitions are already expanded.
+// A grounded condition; parameters and consts are already expanded.
 #[derive(Debug, Clone)]
 pub enum Condition {
     Constant(bool),
@@ -49,21 +50,32 @@ impl Condition {
 pub enum Change {
     Add { variable: usize, amount: Number, span: Span },
     Set { variable: usize, value: Number, span: Span },
-    Goto(usize),
+    Move(usize),
     If(Condition, Vec<Change>, Vec<Change>),
 }
 
-// A flag is a variable with range 0..1.
+// The type of a value: a bool is stored as 0 or 1, an enum value as the position of its constant.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ValueKind {
+    Bool,
+    Int,
+    // Index into `Model::enums`.
+    Enum(usize),
+}
+
 #[derive(Debug)]
 pub struct Variable {
     pub name: String,
-    pub is_flag: bool,
+    pub kind: ValueKind,
+    // Rule counters and offer decisions the grounder adds; never shown.
     pub hidden: bool,
     pub min: i64,
     pub max: i64,
     pub initial: i64,
     // Out-of-range results stop at the bound instead of being an error.
     pub clamp: bool,
+    // The declared name; every instance of an indexed declaration shares it.
+    pub declaration: Span,
 }
 
 #[derive(Debug)]
@@ -96,26 +108,70 @@ pub struct NamedCondition {
     pub name: String,
     pub span: Span,
     pub condition: Condition,
-    // Top-level `and` pieces with their source spans, for explaining an unreachable ending.
+    // Top-level `&&` pieces with their source spans, for explaining an unreachable ending.
     pub parts: Vec<(Span, Condition)>,
 }
 
-// A starting state; the first one comes from `start`.
+// A starting state; the first one comes from `start`, the others from `checkpoint`.
 #[derive(Debug)]
-pub struct Scenario {
+pub struct Checkpoint {
     pub name: String,
     pub state: State,
 }
 
 #[derive(Debug)]
 pub struct Model {
+    // The constant names of each enum, in declaration order.
+    pub enums: Vec<Vec<String>>,
     pub variables: Vec<Variable>,
     pub stages: Vec<Stage>,
     pub schemas: Vec<Schema>,
     pub rules: Vec<Rule>,
     pub endings: Vec<NamedCondition>,
-    pub invariants: Vec<NamedCondition>,
-    pub scenarios: Vec<Scenario>,
+    pub asserts: Vec<Assert>,
+    // Conditions under `always(...)` and `sometimes(...)`, indexed by Check.
+    pub always: Vec<Condition>,
+    pub sometimes: Vec<Condition>,
+    pub checkpoints: Vec<Checkpoint>,
+}
+
+// A grounded `assert`: a claim about the search results.
+#[derive(Debug, Clone)]
+pub enum Check {
+    Always(usize),
+    Sometimes(usize),
+    Reachable(usize),
+    Fires(usize),
+    Not(Box<Check>),
+    And(Vec<Check>),
+    Or(Vec<Check>),
+}
+
+impl Check {
+    pub fn evaluate(&self, leaf: &impl Fn(&Check) -> bool) -> bool {
+        match self {
+            Check::Not(inner) => !inner.evaluate(leaf),
+            Check::And(parts) => parts.iter().all(|c| c.evaluate(leaf)),
+            Check::Or(parts) => parts.iter().any(|c| c.evaluate(leaf)),
+            _ => leaf(self),
+        }
+    }
+
+    // Every `always`, `sometimes`, `reachable` and `fires` inside, in order.
+    pub fn leaves(&self) -> Vec<&Check> {
+        match self {
+            Check::Not(inner) => inner.leaves(),
+            Check::And(parts) | Check::Or(parts) => parts.iter().flat_map(Check::leaves).collect(),
+            _ => vec![self],
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Assert {
+    pub name: String,
+    pub span: Span,
+    pub check: Check,
 }
 
 // State layout: [stage, variable 0, variable 1, ...].
@@ -127,6 +183,13 @@ pub struct RangeError {
     pub variable: usize,
     pub value: i64,
     pub span: Span,
+}
+
+impl RangeError {
+    pub fn diagnostic(&self, model: &Model) -> Diagnostic {
+        let variable = &model.variables[self.variable];
+        Diagnostic::error(format!("`{}` goes out of range {}..{}", variable.name, variable.min, variable.max), self.span.clone(), format!("would become {}", self.value))
+    }
 }
 
 pub struct Step {
@@ -163,7 +226,7 @@ impl Model {
     fn apply_into(&self, changes: &[Change], next: &mut State) -> Result<(), RangeError> {
         for change in changes {
             let (variable, value, span) = match change {
-                Change::Goto(stage) => {
+                Change::Move(stage) => {
                     next[0] = *stage as i64;
                     continue;
                 }
@@ -188,13 +251,21 @@ impl Model {
         Ok(())
     }
 
+    pub fn format(&self, kind: ValueKind, value: i64) -> String {
+        match kind {
+            ValueKind::Bool => (value == 1).to_string(),
+            ValueKind::Int => value.to_string(),
+            ValueKind::Enum(enumeration) => self.enums[enumeration][value as usize].clone(),
+        }
+    }
+
     pub fn ending(&self, state: &State) -> Option<usize> {
         self.endings.iter().position(|ending| ending.condition.evaluate(state))
     }
 
     pub fn rule_label(&self, rule: usize) -> String {
         let rule = &self.rules[rule];
-        format!("{}.{}", self.stages[rule.stage].name, rule.name)
+        format!("{}::{}", self.stages[rule.stage].name, rule.name)
     }
 
     pub fn describe_state(&self, state: &State) -> String {
@@ -204,11 +275,7 @@ impl Model {
                 continue;
             }
 
-            if variable.is_flag {
-                out += &format!(", {} = {}", variable.name, *value == 1);
-            } else {
-                out += &format!(", {} = {value}", variable.name);
-            }
+            out += &format!(", {} = {}", variable.name, self.format(variable.kind, *value));
         }
 
         out

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::diagnostic::Diagnostic;
-use crate::model::{Model, RangeError, State};
+use crate::model::{Change, Check, Condition, Model, Number, RangeError, State, ValueKind};
 
 // Stops the search before memory runs out on a model that is too loose.
 const STATE_LIMIT: usize = 2_000_000;
@@ -14,7 +14,7 @@ pub struct Summary {
 // What one visited state offers: the rule and either the next state's index or the range error it hits.
 pub type Choices = [(usize, Result<usize, RangeError>)];
 
-// Every state reachable from any scenario, with the shortest way it was first reached.
+// Every state reachable from any checkpoint, with the shortest way it was first reached.
 pub struct Graph {
     pub states: Vec<State>,
     pub parent: Vec<Option<(usize, usize)>>,
@@ -27,7 +27,11 @@ pub struct Graph {
 struct Findings {
     dead_end: Option<usize>,
     ending_at: Vec<Option<usize>>,
-    invariant_at: Vec<Option<usize>>,
+    // First state that breaks each `always`, and first state from `start` that satisfies each `sometimes`.
+    always_broken: Vec<Option<usize>>,
+    sometimes_at: Vec<Option<usize>>,
+    // First state from `start` where a rule schema fires, and the rule instance.
+    fired_from_start: Vec<Option<(usize, usize)>>,
     range_hits: Vec<Option<(usize, RangeError)>>,
     fired: Vec<bool>,
     terminal: Vec<bool>,
@@ -36,17 +40,17 @@ struct Findings {
 }
 
 // Breadth-first, so each reported trace is a shortest one.
-// The `start` scenario is explored first; only it decides whether an ending is reachable.
+// The `start` checkpoint is explored first; only it decides whether an ending is reachable.
 pub fn explore(model: &Model, limit: usize, mut visit: impl FnMut(usize, &State, &Choices, bool)) -> Graph {
     let mut graph = Graph { states: Vec::new(), parent: Vec::new(), root: Vec::new(), edges: Vec::new(), truncated: false };
     let mut index: HashMap<State, usize> = HashMap::new();
     let mut head = 0;
-    for (scenario_index, scenario) in model.scenarios.iter().enumerate() {
-        if !index.contains_key(&scenario.state) {
-            index.insert(scenario.state.clone(), graph.states.len());
-            graph.states.push(scenario.state.clone());
+    for (checkpoint_index, checkpoint) in model.checkpoints.iter().enumerate() {
+        if !index.contains_key(&checkpoint.state) {
+            index.insert(checkpoint.state.clone(), graph.states.len());
+            graph.states.push(checkpoint.state.clone());
             graph.parent.push(None);
-            graph.root.push(scenario_index);
+            graph.root.push(checkpoint_index);
         }
 
         while head < graph.states.len() {
@@ -80,7 +84,7 @@ pub fn explore(model: &Model, limit: usize, mut visit: impl FnMut(usize, &State,
                 choices.push((step.rule, Ok(next_index)));
             }
 
-            visit(at, &current, &choices, scenario_index == 0);
+            visit(at, &current, &choices, checkpoint_index == 0);
         }
     }
 
@@ -95,11 +99,11 @@ pub fn trace(model: &Model, graph: &Graph, mut at: usize) -> String {
     }
 
     steps.reverse();
-    let scenario = &model.scenarios[graph.root[at]];
+    let checkpoint = &model.checkpoints[graph.root[at]];
     let mut out = if graph.root[at] == 0 {
-        format!("trace: start `{}`", model.stages[scenario.state[0] as usize].name)
+        format!("trace: start `{}`", model.stages[checkpoint.state[0] as usize].name)
     } else {
-        format!("trace: scenario `{}`", scenario.name)
+        format!("trace: checkpoint `{}`", checkpoint.name)
     };
 
     for step in steps {
@@ -112,23 +116,36 @@ pub fn trace(model: &Model, graph: &Graph, mut at: usize) -> String {
 pub fn check(model: &Model) -> (Vec<Diagnostic>, Summary) {
     let mut findings = Findings {
         ending_at: vec![None; model.endings.len()],
-        invariant_at: vec![None; model.invariants.len()],
+        always_broken: vec![None; model.always.len()],
+        sometimes_at: vec![None; model.sometimes.len()],
         range_hits: vec![None; model.rules.len()],
         fired: vec![false; model.schemas.len()],
+        fired_from_start: vec![None; model.schemas.len()],
         ..Findings::default()
     };
 
     let graph = explore(model, STATE_LIMIT, |at, state, choices, from_start| {
         // A state whose every choice goes out of range is stuck, and that is reported as a range error.
         findings.terminal.push(choices.iter().all(|(_, next)| next.is_err()));
-        for (i, invariant) in model.invariants.iter().enumerate() {
-            if findings.invariant_at[i].is_none() && !invariant.condition.evaluate(state) {
-                findings.invariant_at[i] = Some(at);
+        for (i, condition) in model.always.iter().enumerate() {
+            if findings.always_broken[i].is_none() && !condition.evaluate(state) {
+                findings.always_broken[i] = Some(at);
+            }
+        }
+
+        for (i, condition) in model.sometimes.iter().enumerate() {
+            if from_start && findings.sometimes_at[i].is_none() && condition.evaluate(state) {
+                findings.sometimes_at[i] = Some(at);
             }
         }
 
         for (rule, next) in choices {
-            findings.fired[model.rules[*rule].schema] = true;
+            let schema = model.rules[*rule].schema;
+            findings.fired[schema] = true;
+            if from_start && next.is_ok() {
+                findings.fired_from_start[schema].get_or_insert((at, *rule));
+            }
+
             if let Err(error) = next {
                 findings.range_hits[*rule].get_or_insert((at, error.clone()));
             }
@@ -157,7 +174,7 @@ pub fn check(model: &Model) -> (Vec<Diagnostic>, Summary) {
     let mut diagnostics = Vec::new();
     if graph.truncated {
         diagnostics.push(Diagnostic::error(format!("state space is larger than {STATE_LIMIT} states"), 0..0, "search stopped")
-            .note("narrow value ranges or split the story into smaller files"));
+            .note("narrow int ranges or split the story into smaller files"));
     }
 
     let describe = |at: usize| format!("state: {}", model.describe_state(&graph.states[at]));
@@ -177,11 +194,62 @@ pub fn check(model: &Model) -> (Vec<Diagnostic>, Summary) {
             .note(describe(at)));
     }
 
-    for (invariant, at) in model.invariants.iter().zip(&findings.invariant_at) {
-        if let Some(at) = *at {
-            diagnostics.push(Diagnostic::error(format!("invariant `{}` is violated", invariant.name), invariant.span.clone(), "does not hold")
-                .note(trace(model, &graph, at))
-                .note(describe(at)));
+    // Rules and endings an assert talks about keep quiet about never firing or being unreachable; the assert decides.
+    let (mut asserted_rules, mut asserted_endings) = (HashSet::new(), HashSet::new());
+    for assert in &model.asserts {
+        for leaf in assert.check.leaves() {
+            match leaf {
+                Check::Fires(schema) => {
+                    asserted_rules.insert(*schema);
+                }
+                Check::Reachable(ending) => {
+                    asserted_endings.insert(*ending);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if !graph.truncated {
+        for assert in &model.asserts {
+            let holds = |leaf: &Check| match leaf {
+                Check::Always(i) => findings.always_broken[*i].is_none(),
+                Check::Sometimes(i) => findings.sometimes_at[*i].is_some(),
+                Check::Reachable(e) => findings.ending_at[*e].is_some(),
+                Check::Fires(s) => findings.fired_from_start[*s].is_some(),
+                _ => unreachable!(),
+            };
+
+            if assert.check.evaluate(&holds) {
+                continue;
+            }
+
+            let mut diagnostic = Diagnostic::error(format!("assert `{}` failed", assert.name), assert.span.clone(), "does not hold");
+            for leaf in assert.check.leaves() {
+                diagnostic = match leaf {
+                    Check::Always(i) => match findings.always_broken[*i] {
+                        Some(at) => diagnostic.note("`always` is broken").note(trace(model, &graph, at)).note(describe(at)),
+                        None => diagnostic.note("`always` holds in every state"),
+                    },
+                    Check::Sometimes(i) => match findings.sometimes_at[*i] {
+                        Some(at) => diagnostic.note("`sometimes` holds").note(trace(model, &graph, at)),
+                        None => diagnostic.note("`sometimes` never holds in a play from `start`"),
+                    },
+                    Check::Reachable(e) => match findings.ending_at[*e] {
+                        Some(at) => diagnostic.note(format!("ending `{}` is reached", model.endings[*e].name)).note(trace(model, &graph, at)),
+                        None => diagnostic.note(format!("ending `{}` is never reached", model.endings[*e].name)),
+                    },
+                    Check::Fires(s) => match findings.fired_from_start[*s] {
+                        Some((at, rule)) => diagnostic
+                            .note(format!("rule `{}` fires", model.schemas[*s].name))
+                            .note(format!("{} -> {}", trace(model, &graph, at), model.rule_label(rule))),
+                        None => diagnostic.note(format!("rule `{}` never fires in a play from `start`", model.schemas[*s].name)),
+                    },
+                    _ => diagnostic,
+                };
+            }
+
+            diagnostics.push(diagnostic);
         }
     }
 
@@ -196,31 +264,106 @@ pub fn check(model: &Model) -> (Vec<Diagnostic>, Summary) {
             continue;
         }
 
-        let variable = &model.variables[error.variable];
-        diagnostics.push(
-            Diagnostic::error(format!("`{}` goes out of range {}..{}", variable.name, variable.min, variable.max), error.span.clone(), format!("would become {}", error.value))
-                .note(format!("{} -> {}", trace(model, &graph, *at), model.rule_label(rule)))
-                .note(describe(*at)),
-        );
+        diagnostics.push(error.diagnostic(model).note(format!("{} -> {}", trace(model, &graph, *at), model.rule_label(rule))).note(describe(*at)));
     }
 
     if !graph.truncated {
         for (index, (ending, at)) in model.endings.iter().zip(&findings.ending_at).enumerate() {
-            if at.is_none() {
+            if at.is_none() && !asserted_endings.contains(&index) {
                 diagnostics.push(Diagnostic::error(format!("ending `{}` is unreachable", ending.name), ending.span.clone(), "no play from `start` reaches this ending"));
                 diagnostics.extend(explain_unreachable(model, &graph, &findings.ends_from_start, index));
             }
         }
 
-        for (schema, fired) in model.schemas.iter().zip(&findings.fired) {
-            if !fired {
+        for (index, (schema, fired)) in model.schemas.iter().zip(&findings.fired).enumerate() {
+            if !fired && !asserted_rules.contains(&index) {
                 diagnostics.push(Diagnostic::warning(format!("rule `{}` never fires", schema.name), schema.span.clone(), "its condition never holds"));
             }
         }
     }
 
+    diagnostics.extend(unread(model));
+
     let reached = model.endings.iter().zip(&findings.ending_at).filter(|(_, at)| at.is_some()).map(|(ending, _)| ending.name.clone()).collect();
     (diagnostics, Summary { states: graph.states.len(), reached })
+}
+
+// Variables that nothing reads: no condition, effect amount, ending or assert looks at them.
+fn unread(model: &Model) -> Vec<Diagnostic> {
+    fn number(n: &Number, read: &mut [bool]) {
+        match n {
+            Number::Constant(_) => {}
+            Number::Variable(v) => read[*v] = true,
+            Number::Sum(terms) => terms.iter().for_each(|(_, t)| number(t, read)),
+            Number::Count(conditions) => conditions.iter().for_each(|c| condition(c, read)),
+        }
+    }
+
+    fn condition(c: &Condition, read: &mut [bool]) {
+        match c {
+            Condition::Constant(_) | Condition::Stage(..) => {}
+            Condition::Compare(left, _, right) => {
+                number(left, read);
+                number(right, read);
+            }
+            Condition::Not(inner) => condition(inner, read),
+            Condition::And(parts) | Condition::Or(parts) => parts.iter().for_each(|p| condition(p, read)),
+        }
+    }
+
+    fn changes(list: &[Change], read: &mut [bool]) {
+        for change in list {
+            match change {
+                Change::Add { amount: n, .. } | Change::Set { value: n, .. } => number(n, read),
+                Change::Move(_) => {}
+                Change::If(c, then, otherwise) => {
+                    condition(c, read);
+                    changes(then, read);
+                    changes(otherwise, read);
+                }
+            }
+        }
+    }
+
+    let mut read = vec![false; model.variables.len()];
+    for rule in &model.rules {
+        condition(&rule.condition, &mut read);
+        changes(&rule.changes, &mut read);
+    }
+
+    for c in model.endings.iter().map(|e| &e.condition).chain(&model.always).chain(&model.sometimes) {
+        condition(c, &mut read);
+    }
+
+    // An indexed declaration counts as read if any of its instances is.
+    let mut read_declarations = HashSet::new();
+    for (variable, read) in model.variables.iter().zip(&read) {
+        if *read {
+            read_declarations.insert(variable.declaration.start);
+        }
+    }
+
+    let mut reported = HashSet::new();
+    let mut out = Vec::new();
+    for variable in model.variables.iter().filter(|v| !v.hidden) {
+        let span = variable.declaration.clone();
+        if read_declarations.contains(&span.start) || !reported.insert(span.start) {
+            continue;
+        }
+
+        // The example condition holds once the first instance leaves its start value, so it type checks for every kind.
+        let (name, instance) = (variable.name.split('[').next().unwrap_or(&variable.name), &variable.name);
+        let changed = match variable.kind {
+            ValueKind::Bool if variable.initial == 1 => format!("!{instance}"),
+            ValueKind::Bool => instance.clone(),
+            _ => format!("{instance} != {}", model.format(variable.kind, variable.initial)),
+        };
+
+        out.push(Diagnostic::warning(format!("`{name}` is never read"), span, "no condition, ending or assert reads it")
+            .note(format!("read it in an `assert`, for example `assert {name}_can_change: sometimes({changed})`, or remove it")));
+    }
+
+    out
 }
 
 // Why an ending is never reached: an earlier ending wins, a part never holds, or the parts never hold together.

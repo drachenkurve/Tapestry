@@ -1,8 +1,8 @@
 use crate::diagnostic::Diagnostic;
 use crate::parse::Span;
 
-// Two-character symbols come first so `->` wins over `-` and `..` over `.`.
-const SYMBOLS: [&str; 18] = ["->", "..", ">=", "<=", "==", "!=", "{", "}", "(", ")", ":", ",", ".", "+", "-", "=", ">", "<"];
+// Two-character symbols come first so `+=` wins over `+`, `::` over `:` and `!=` over `!`.
+const SYMBOLS: [&str; 25] = ["..", "::", ">=", "<=", "==", "!=", "&&", "||", "+=", "-=", "{", "}", "(", ")", "[", "]", ":", ";", ",", "+", "-", "=", ">", "<", "!"];
 
 // Keywords are contextual, so every word is a Word here and the parser decides by position.
 #[derive(Debug, Clone, PartialEq)]
@@ -18,7 +18,6 @@ pub enum TokenKind {
 pub struct Token {
     pub kind: TokenKind,
     pub span: Span,
-    pub starts_line: bool,
 }
 
 pub fn describe(kind: &TokenKind) -> String {
@@ -35,22 +34,26 @@ pub fn describe(kind: &TokenKind) -> String {
 pub fn tokenize(source: &str, base: usize) -> Result<Vec<Token>, Diagnostic> {
     let mut out = Vec::new();
     let mut i = 0;
-    let mut starts_line = true;
     while i < source.len() {
         let rest = &source[i..];
         let c = rest.chars().next().unwrap();
         let at = base + i;
-        if c == '\n' {
-            starts_line = true;
-        }
-
         if c.is_whitespace() {
             i += c.len_utf8();
             continue;
         }
 
-        if c == '#' {
+        if rest.starts_with("//") {
             i += rest.find('\n').unwrap_or(rest.len());
+            continue;
+        }
+
+        if let Some(body) = rest.strip_prefix("/*") {
+            let Some(end) = body.find("*/") else {
+                return Err(Diagnostic::error("unterminated comment", at..at + 2, "comment starts here"));
+            };
+
+            i += end + 4;
             continue;
         }
 
@@ -77,11 +80,10 @@ pub fn tokenize(source: &str, base: usize) -> Result<Vec<Token>, Diagnostic> {
             return Err(Diagnostic::error(format!("unexpected character `{c}`"), at..at + c.len_utf8(), "here"));
         };
 
-        out.push(Token { kind, span: at..at + length, starts_line });
-        starts_line = false;
+        out.push(Token { kind, span: at..at + length });
         i += length;
     }
 
-    out.push(Token { kind: TokenKind::End, span: base + source.len()..base + source.len(), starts_line: true });
+    out.push(Token { kind: TokenKind::End, span: base + source.len()..base + source.len() });
     Ok(out)
 }
