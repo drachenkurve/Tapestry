@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::diagnostic::Diagnostic;
 use crate::model::{Change, Check, Condition, Model, Number, RangeError, State, ValueKind};
@@ -17,13 +18,45 @@ pub struct Summary {
 pub type Choices = [(usize, Result<usize, RangeError>)];
 
 // Every state reachable from any checkpoint, with the shortest way it was first reached.
+// Edges are not kept: callers collect what they need from the choices they visit.
 pub struct Graph {
     pub states: Vec<State>,
     pub parent: Vec<Option<(usize, usize)>>,
     pub root: Vec<usize>,
-    pub edges: Vec<(usize, usize, usize)>,
     pub truncated: bool,
 }
+
+// FxHash: states are small integer vectors from our own model, so a fast non-keyed hash is enough.
+#[derive(Default, Clone, Copy)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+
+    fn write_i64(&mut self, value: i64) {
+        self.write_u64(value as u64);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FxBuild = BuildHasherDefault<FxHasher>;
 
 #[derive(Default)]
 struct Findings {
@@ -46,8 +79,8 @@ struct Findings {
 // Breadth-first, so each reported trace is a shortest one.
 // The `start` checkpoint is explored first; only it decides whether an ending is reachable.
 pub fn explore(model: &Model, limit: usize, mut visit: impl FnMut(usize, &State, &Choices, bool)) -> Graph {
-    let mut graph = Graph { states: Vec::new(), parent: Vec::new(), root: Vec::new(), edges: Vec::new(), truncated: false };
-    let mut index: HashMap<State, usize> = HashMap::new();
+    let mut graph = Graph { states: Vec::new(), parent: Vec::new(), root: Vec::new(), truncated: false };
+    let mut index: HashMap<State, usize, FxBuild> = HashMap::default();
     let mut head = 0;
     for (checkpoint_index, checkpoint) in model.checkpoints.iter().enumerate() {
         if !index.contains_key(&checkpoint.state) {
@@ -77,14 +110,17 @@ pub fn explore(model: &Model, limit: usize, mut visit: impl FnMut(usize, &State,
                     }
                 };
 
-                let next_index = *index.entry(next.clone()).or_insert_with(|| {
-                    graph.states.push(next);
-                    graph.parent.push(Some((at, step.rule)));
-                    graph.root.push(graph.root[at]);
-                    graph.states.len() - 1
-                });
+                let next_index = match index.get(&next) {
+                    Some(&known) => known,
+                    None => {
+                        index.insert(next.clone(), graph.states.len());
+                        graph.states.push(next);
+                        graph.parent.push(Some((at, step.rule)));
+                        graph.root.push(graph.root[at]);
+                        graph.states.len() - 1
+                    }
+                };
 
-                graph.edges.push((at, next_index, step.rule));
                 choices.push((step.rule, Ok(next_index)));
             }
 
@@ -129,6 +165,7 @@ pub fn check(model: &Model) -> (Vec<Diagnostic>, Summary) {
         ..Findings::default()
     };
 
+    let mut edges: Vec<(u32, u32)> = Vec::new();
     let graph = explore(model, STATE_LIMIT, |at, state, choices, from_start| {
         // A state whose every choice goes out of range is stuck, and that is reported as a range error.
         findings.terminal.push(choices.iter().all(|(_, next)| next.is_err()));
@@ -141,6 +178,16 @@ pub fn check(model: &Model) -> (Vec<Diagnostic>, Summary) {
         for (i, condition) in model.sometimes.iter().enumerate() {
             if from_start && findings.sometimes_at[i].is_none() && condition.evaluate(state) {
                 findings.sometimes_at[i] = Some(at);
+            }
+        }
+
+        // Many rules can lead to the same next state; the loop check needs each pair once.
+        let first_edge = edges.len();
+        for (_, next) in choices {
+            if let Ok(next) = next
+                && !edges[first_edge..].iter().any(|&(_, to)| to == *next as u32)
+            {
+                edges.push((at as u32, *next as u32));
             }
         }
 
@@ -192,7 +239,7 @@ pub fn check(model: &Model) -> (Vec<Diagnostic>, Summary) {
     }
 
     if !graph.truncated
-        && let Some(at) = endless(&graph, &findings.terminal)
+        && let Some(at) = endless(&edges, &findings.terminal)
     {
         let stage = &model.stages[graph.states[at][0] as usize];
         diagnostics.push(Diagnostic::error("endless loop: no ending can be reached from here", stage.span.clone(), "play loops forever in this stage")
@@ -418,16 +465,29 @@ fn explain_unreachable(model: &Model, graph: &Graph, ends: &[usize], ending: usi
 
 // First state, in search order, from which no terminal state (ending, dead end or stuck) can be reached.
 // Dead ends are reported on their own, so a state that can still fall into one is not counted here.
-fn endless(graph: &Graph, terminal: &[bool]) -> Option<usize> {
-    let mut back: Vec<Vec<usize>> = vec![Vec::new(); graph.states.len()];
-    for &(from, to, _) in &graph.edges {
-        back[to].push(from);
+fn endless(edges: &[(u32, u32)], terminal: &[bool]) -> Option<usize> {
+    // Edges grouped by target, as one flat list with offsets.
+    let mut start = vec![0usize; terminal.len() + 1];
+    for &(_, to) in edges {
+        start[to as usize + 1] += 1;
+    }
+
+    for i in 0..terminal.len() {
+        start[i + 1] += start[i];
+    }
+
+    let mut fill = start.clone();
+    let mut back = vec![0u32; edges.len()];
+    for &(from, to) in edges {
+        back[fill[to as usize]] = from;
+        fill[to as usize] += 1;
     }
 
     let mut can_stop = terminal.to_vec();
-    let mut queue: Vec<usize> = (0..graph.states.len()).filter(|&i| can_stop[i]).collect();
+    let mut queue: Vec<usize> = (0..terminal.len()).filter(|&i| can_stop[i]).collect();
     while let Some(state) = queue.pop() {
-        for &previous in &back[state] {
+        for &previous in &back[start[state]..start[state + 1]] {
+            let previous = previous as usize;
             if !can_stop[previous] {
                 can_stop[previous] = true;
                 queue.push(previous);

@@ -166,8 +166,11 @@ pub fn play(model: &Model, checkpoint: usize, input: &mut impl BufRead, output: 
 
 // The full state graph in GraphViz format; endings are double circles, dead ends red.
 pub fn dot(model: &Model, limit: usize) -> Result<String, String> {
-    let mut terminal = Vec::new();
-    let graph = explore(model, limit, |_, _, choices, _| terminal.push(choices.is_empty()));
+    let (mut terminal, mut edges) = (Vec::new(), Vec::new());
+    let graph = explore(model, limit, |at, _, choices, _| {
+        terminal.push(choices.is_empty());
+        edges.extend(choices.iter().filter_map(|(rule, next)| next.as_ref().ok().map(|&to| (at, to, *rule))));
+    });
     if graph.truncated {
         return Err(format!("more than {limit} states; narrow the model or raise --limit"));
     }
@@ -185,7 +188,7 @@ pub fn dot(model: &Model, limit: usize) -> Result<String, String> {
         out += &format!("  s{i} [label=\"{}\"{style}{root}];\n", escape(&model.describe_state(state)));
     }
 
-    for &(from, to, rule) in &graph.edges {
+    for &(from, to, rule) in &edges {
         out += &format!("  s{from} -> s{to} [label=\"{}\"];\n", escape(&model.rule_label(rule)));
     }
 
