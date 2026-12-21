@@ -9,11 +9,13 @@ use crate::{lexer, parse};
 pub struct Loaded {
     pub items: Vec<Item>,
     pub keywords: Vec<Span>,
+    // Files already spliced in, so a file two others include is read once.
+    files: Vec<PathBuf>,
 }
 
 // `read` returns file text; the language server passes unsaved editor text through it.
 pub fn load(root: &Path, map: &mut SourceMap, read: &dyn Fn(&Path) -> io::Result<String>) -> Result<Loaded, Diagnostic> {
-    let mut loaded = Loaded { items: Vec::new(), keywords: Vec::new() };
+    let mut loaded = Loaded { items: Vec::new(), keywords: Vec::new(), files: Vec::new() };
     load_file(root, None, map, read, &mut Vec::new(), &mut loaded)?;
     Ok(loaded)
 }
@@ -52,11 +54,17 @@ fn load_file(
     loaded: &mut Loaded,
 ) -> Result<(), Diagnostic> {
     let at = from.unwrap_or(0..0);
-    let raw = read(path).map_err(|error| Diagnostic::error(format!("cannot read `{}`: {error}", path.display()), at.clone(), "here"))?;
     let canonical = canonical(path);
     if stack.contains(&canonical) {
         return Err(Diagnostic::error(format!("`{}` includes itself", path.display()), at, "include cycle"));
     }
+
+    if loaded.files.contains(&canonical) {
+        return Ok(());
+    }
+
+    let raw = read(path).map_err(|error| Diagnostic::error(format!("cannot read `{}`: {error}", path.display()), at.clone(), "here"))?;
+    loaded.files.push(canonical.clone());
 
     // Notepad saves UTF-8 with a byte order mark.
     let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_string();

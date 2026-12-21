@@ -539,6 +539,19 @@ mod tests {
     }
 
     #[test]
+    fn a_file_included_twice_is_read_once() {
+        let directory = std::env::temp_dir().join(format!("tapestry-diamond-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("common.tap"), "value 캡 0..3 = 0\n").unwrap();
+        std::fs::write(directory.join("a.tap"), "include \"common.tap\"\n").unwrap();
+        std::fs::write(directory.join("b.tap"), "include \"common.tap\"\n").unwrap();
+        std::fs::write(directory.join("main.tap"), "include \"a.tap\"\ninclude \"b.tap\"\nstart 메가톤\nstage 메가톤 {\n rule 약탈: 캡 < 3 -> 캡 +1\n}\nending 끝: 캡 == 3\n").unwrap();
+        let mut map = SourceMap::default();
+        let model = load(&directory.join("main.tap"), &mut map).unwrap();
+        assert!(check::check(&model).0.is_empty());
+    }
+
+    #[test]
     fn missing_root_file_reports_without_panicking() {
         let mut map = SourceMap::default();
         let errors = load(Path::new("no-such-file.tap"), &mut map).unwrap_err();
