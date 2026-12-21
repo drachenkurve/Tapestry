@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::parse::{Effect, Expression, Item, Name, Parameter, Reference, Span};
+use crate::parse::{Effect, EffectKind, Expression, Item, Name, Numeric, Parameter, Reference, Span, Term};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SymbolKind {
@@ -8,6 +8,7 @@ pub enum SymbolKind {
     Constant,
     Flag,
     Value,
+    Number,
     Definition,
     Stage,
     Rule,
@@ -24,6 +25,7 @@ impl SymbolKind {
             SymbolKind::Constant => "constant",
             SymbolKind::Flag => "flag",
             SymbolKind::Value => "value",
+            SymbolKind::Number => "number",
             SymbolKind::Definition => "define",
             SymbolKind::Stage => "stage",
             SymbolKind::Rule => "rule",
@@ -61,7 +63,8 @@ pub struct Index {
     scope: Vec<usize>,
 }
 
-const NAMES: [SymbolKind; 3] = [SymbolKind::Flag, SymbolKind::Value, SymbolKind::Definition];
+const CONDITIONS: [SymbolKind; 3] = [SymbolKind::Flag, SymbolKind::Value, SymbolKind::Definition];
+const NUMBERS: [SymbolKind; 5] = [SymbolKind::Value, SymbolKind::Flag, SymbolKind::Number, SymbolKind::Parameter, SymbolKind::Constant];
 const ARGUMENTS: [SymbolKind; 2] = [SymbolKind::Parameter, SymbolKind::Constant];
 
 impl Index {
@@ -107,11 +110,14 @@ impl Index {
                     self.declare(constant, SymbolKind::Constant, None);
                 }
             }
-            Item::Flag(name, _) => {
+            Item::Flag(name, ..) => {
                 self.declare(name, SymbolKind::Flag, None);
             }
-            Item::Value(name, ..) => {
-                self.declare(name, SymbolKind::Value, None);
+            Item::Value(declaration) => {
+                self.declare(&declaration.name, SymbolKind::Value, None);
+            }
+            Item::Number(name, _) => {
+                self.declare(name, SymbolKind::Number, None);
             }
             Item::Define(name, ..) => {
                 self.declare(name, SymbolKind::Definition, None);
@@ -122,7 +128,7 @@ impl Index {
                     self.declare(&rule.name, SymbolKind::Rule, Some(stage));
                 }
             }
-            Item::Ending(name, _) => {
+            Item::Ending(name, ..) => {
                 self.declare(name, SymbolKind::Ending, None);
             }
             Item::Invariant(name, _) => {
@@ -152,10 +158,17 @@ impl Index {
         }
     }
 
-    fn enter(&mut self, parameter: &Parameter) {
-        let symbol = self.declare(&parameter.name, SymbolKind::Parameter, None);
-        self.scope.push(symbol);
-        self.mention(&parameter.type_name, &[SymbolKind::Type]);
+    // Declares a parameter for the duration of `body`.
+    fn scoped(&mut self, parameters: &[Parameter], body: impl FnOnce(&mut Self)) {
+        let depth = self.scope.len();
+        for parameter in parameters {
+            let symbol = self.declare(&parameter.name, SymbolKind::Parameter, None);
+            self.scope.push(symbol);
+            self.mention(&parameter.type_name, &[SymbolKind::Type]);
+        }
+
+        body(self);
+        self.scope.truncate(depth);
     }
 
     fn reference(&mut self, reference: &Reference, kinds: &[SymbolKind]) {
@@ -171,98 +184,112 @@ impl Index {
 
     fn use_item(&mut self, item: &Item) {
         match item {
-            Item::Flag(_, types) | Item::Value(_, types, ..) => {
+            Item::Flag(_, types, _) => {
                 for t in types {
                     self.mention(t, &[SymbolKind::Type]);
                 }
             }
+            Item::Value(declaration) => {
+                for t in &declaration.types {
+                    self.mention(t, &[SymbolKind::Type]);
+                }
+
+                for numeric in [&declaration.min, &declaration.max, &declaration.initial] {
+                    self.numeric(numeric);
+                }
+            }
+            Item::Number(_, numeric) => self.numeric(numeric),
             Item::Start(name) => self.mention(name, &[SymbolKind::Stage]),
             Item::Stage(_, rules) => {
                 for rule in rules {
-                    let depth = self.scope.len();
-                    for parameter in &rule.parameters {
-                        self.enter(parameter);
-                    }
+                    self.scoped(&rule.parameters, |index| {
+                        if let Some(condition) = &rule.condition {
+                            index.expression(condition);
+                        }
 
-                    if let Some(condition) = &rule.condition {
-                        self.expression(condition);
-                    }
-
-                    for effect in &rule.effects {
-                        self.effect(effect);
-                    }
-
-                    self.scope.truncate(depth);
+                        for effect in &rule.effects {
+                            index.effect(effect);
+                        }
+                    });
                 }
             }
-            Item::Define(_, parameters, body) => {
-                let depth = self.scope.len();
-                for parameter in parameters {
-                    self.enter(parameter);
-                }
-
-                self.expression(body);
-                self.scope.truncate(depth);
-            }
-            Item::Ending(_, Some(condition)) | Item::Invariant(_, condition) => self.expression(condition),
+            Item::Define(_, parameters, body) => self.scoped(parameters, |index| index.expression(body)),
+            Item::Ending(_, Some(condition), _) | Item::Invariant(_, condition) => self.expression(condition),
             Item::Scenario(_, effects) => {
                 for effect in effects {
                     self.effect(effect);
                 }
             }
-            Item::Type(..) | Item::Ending(_, None) | Item::Include(..) => {}
+            Item::Type(..) | Item::Ending(_, None, _) | Item::Include(..) => {}
+        }
+    }
+
+    fn numeric(&mut self, numeric: &Numeric) {
+        for (_, term) in &numeric.terms {
+            match term {
+                Term::Integer(_) => {}
+                Term::Name(reference) => self.reference(reference, &NUMBERS),
+                Term::Fired(reference) => self.fired(reference),
+                Term::Count(parameter, body) => self.scoped(std::slice::from_ref(parameter), |index| index.expression(body)),
+                Term::Sum(parameter, reference) => self.scoped(std::slice::from_ref(parameter), |index| index.reference(reference, &NUMBERS)),
+            }
+        }
+    }
+
+    fn fired(&mut self, reference: &Reference) {
+        let rule = reference
+            .stage
+            .as_ref()
+            .and_then(|stage| self.resolve(&stage.text, &[SymbolKind::Stage]))
+            .and_then(|stage| self.symbols.iter().position(|s| s.kind == SymbolKind::Rule && s.container == Some(stage) && s.name == reference.name.text));
+
+        if let Some(stage) = &reference.stage {
+            self.mention(stage, &[SymbolKind::Stage]);
+        }
+
+        match rule {
+            Some(symbol) => self.occurrences.push(Occurrence { span: reference.name.span.clone(), symbol, declaration: false }),
+            None => self.mention(&reference.name, &[SymbolKind::Rule, SymbolKind::Value, SymbolKind::Flag]),
+        }
+
+        for argument in &reference.arguments {
+            self.mention(argument, &ARGUMENTS);
         }
     }
 
     fn expression(&mut self, expression: &Expression) {
         match expression {
-            Expression::Atom(reference) | Expression::Compare(reference, ..) => self.reference(reference, &NAMES),
-            Expression::Fired(reference, ..) => {
-                let rule = reference.stage.as_ref().and_then(|stage| self.resolve(&stage.text, &[SymbolKind::Stage])).and_then(|stage| {
-                    self.symbols.iter().position(|s| s.kind == SymbolKind::Rule && s.container == Some(stage) && s.name == reference.name.text)
-                });
-
-                if let Some(stage) = &reference.stage {
-                    self.mention(stage, &[SymbolKind::Stage]);
-                }
-
-                match rule {
-                    Some(symbol) => self.occurrences.push(Occurrence { span: reference.name.span.clone(), symbol, declaration: false }),
-                    None => self.mention(&reference.name, &[SymbolKind::Rule, SymbolKind::Value, SymbolKind::Flag]),
-                }
-
-                for argument in &reference.arguments {
-                    self.mention(argument, &ARGUMENTS);
-                }
+            Expression::Atom(reference) => self.reference(reference, &CONDITIONS),
+            Expression::Compare(left, _, right) => {
+                self.numeric(left);
+                self.numeric(right);
             }
-            Expression::Same(a, _, b) => {
-                self.mention(a, &ARGUMENTS);
-                self.mention(b, &ARGUMENTS);
-            }
+            Expression::Stage(_, name) => self.mention(name, &[SymbolKind::Stage]),
             Expression::Not(inner) => self.expression(inner),
             Expression::And(parts) | Expression::Or(parts) => {
                 for part in parts {
                     self.expression(part);
                 }
             }
-            Expression::Quantified(_, parameter, body) => {
-                let depth = self.scope.len();
-                self.enter(parameter);
-                self.expression(body);
-                self.scope.truncate(depth);
-            }
+            Expression::Quantified(_, parameter, body) => self.scoped(std::slice::from_ref(parameter), |index| index.expression(body)),
         }
     }
 
     fn effect(&mut self, effect: &Effect) {
         match effect {
             Effect::Goto(name) => self.mention(name, &[SymbolKind::Stage]),
-            Effect::Variable(reference, ..) => self.reference(reference, &NAMES),
-            Effect::All(parameter, inner) => {
-                let depth = self.scope.len();
-                self.enter(parameter);
-                self.effect(inner);
-                self.scope.truncate(depth);
+            Effect::Variable(reference, kind, _) => {
+                self.reference(reference, &CONDITIONS);
+                if let EffectKind::Add(numeric) | EffectKind::Subtract(numeric) | EffectKind::Set(numeric) = kind {
+                    self.numeric(numeric);
+                }
+            }
+            Effect::All(parameter, inner) => self.scoped(std::slice::from_ref(parameter), |index| index.effect(inner)),
+            Effect::If(condition, then, otherwise) => {
+                self.expression(condition);
+                for effect in then.iter().chain(otherwise) {
+                    self.effect(effect);
+                }
             }
         }
     }

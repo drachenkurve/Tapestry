@@ -1,10 +1,31 @@
 use crate::parse::{Operator, Span};
 
-// A grounded condition over variable indices; parameters and definitions are already expanded.
+// A grounded integer expression: constants, variables, sums and counts of conditions.
+#[derive(Debug, Clone)]
+pub enum Number {
+    Constant(i64),
+    Variable(usize),
+    Sum(Vec<(i64, Number)>),
+    Count(Vec<Condition>),
+}
+
+impl Number {
+    pub fn evaluate(&self, state: &[i64]) -> i64 {
+        match self {
+            Number::Constant(n) => *n,
+            Number::Variable(variable) => state[variable + 1],
+            Number::Sum(terms) => terms.iter().map(|(sign, term)| sign * term.evaluate(state)).sum(),
+            Number::Count(conditions) => conditions.iter().filter(|c| c.evaluate(state)).count() as i64,
+        }
+    }
+}
+
+// A grounded condition; parameters and definitions are already expanded.
 #[derive(Debug, Clone)]
 pub enum Condition {
     Constant(bool),
-    Compare { variable: usize, operator: Operator, value: i64 },
+    Compare(Number, Operator, Number),
+    Stage(usize, bool),
     Not(Box<Condition>),
     And(Vec<Condition>),
     Or(Vec<Condition>),
@@ -14,7 +35,8 @@ impl Condition {
     pub fn evaluate(&self, state: &[i64]) -> bool {
         match self {
             Condition::Constant(b) => *b,
-            Condition::Compare { variable, operator, value } => operator.evaluate(state[variable + 1], *value),
+            Condition::Compare(left, operator, right) => operator.evaluate(left.evaluate(state), right.evaluate(state)),
+            Condition::Stage(stage, equal) => (state[0] == *stage as i64) == *equal,
             Condition::Not(inner) => !inner.evaluate(state),
             Condition::And(parts) => parts.iter().all(|c| c.evaluate(state)),
             Condition::Or(parts) => parts.iter().any(|c| c.evaluate(state)),
@@ -25,9 +47,10 @@ impl Condition {
 // A grounded effect.
 #[derive(Debug, Clone)]
 pub enum Change {
-    Add { variable: usize, delta: i64, span: Span },
-    Set { variable: usize, value: i64, span: Span },
+    Add { variable: usize, amount: Number, span: Span },
+    Set { variable: usize, value: Number, span: Span },
     Goto(usize),
+    If(Condition, Vec<Change>, Vec<Change>),
 }
 
 // A flag is a variable with range 0..1.
@@ -39,6 +62,8 @@ pub struct Variable {
     pub min: i64,
     pub max: i64,
     pub initial: i64,
+    // Out-of-range results stop at the bound instead of being an error.
+    pub clamp: bool,
 }
 
 #[derive(Debug)]
@@ -63,6 +88,7 @@ pub struct Rule {
     pub stage: usize,
     pub condition: Condition,
     pub changes: Vec<Change>,
+    pub weight: u32,
 }
 
 #[derive(Debug)]
@@ -70,6 +96,8 @@ pub struct NamedCondition {
     pub name: String,
     pub span: Span,
     pub condition: Condition,
+    // Top-level `and` pieces with their source spans, for explaining an unreachable ending.
+    pub parts: Vec<(Span, Condition)>,
 }
 
 // A starting state; the first one comes from `start`.
@@ -93,10 +121,17 @@ pub struct Model {
 // State layout: [stage, variable 0, variable 1, ...].
 pub type State = Vec<i64>;
 
+// A change that would push a variable outside its range.
+#[derive(Debug, Clone)]
+pub struct RangeError {
+    pub variable: usize,
+    pub value: i64,
+    pub span: Span,
+}
+
 pub struct Step {
     pub rule: usize,
-    // Err holds the change index and the out-of-range value it would produce.
-    pub next: Result<State, (usize, i64)>,
+    pub next: Result<State, RangeError>,
 }
 
 impl Model {
@@ -118,27 +153,39 @@ impl Model {
         Vec::new()
     }
 
-    pub fn apply(&self, changes: &[Change], state: &State) -> Result<State, (usize, i64)> {
+    // Changes run in order; each one sees the state left by the ones before it.
+    pub fn apply(&self, changes: &[Change], state: &State) -> Result<State, RangeError> {
         let mut next = state.clone();
-        for (i, change) in changes.iter().enumerate() {
-            let (variable, value) = match change {
+        self.apply_into(changes, &mut next)?;
+        Ok(next)
+    }
+
+    fn apply_into(&self, changes: &[Change], next: &mut State) -> Result<(), RangeError> {
+        for change in changes {
+            let (variable, value, span) = match change {
                 Change::Goto(stage) => {
                     next[0] = *stage as i64;
                     continue;
                 }
-                Change::Add { variable, delta, .. } => (*variable, next[variable + 1] + delta),
-                Change::Set { variable, value, .. } => (*variable, *value),
+                Change::If(condition, then, otherwise) => {
+                    let branch = if condition.evaluate(next) { then } else { otherwise };
+                    self.apply_into(branch, next)?;
+                    continue;
+                }
+                Change::Add { variable, amount, span } => (*variable, next[variable + 1] + amount.evaluate(next), span),
+                Change::Set { variable, value, span } => (*variable, value.evaluate(next), span),
             };
 
             let declared = &self.variables[variable];
+            let value = if declared.clamp { value.clamp(declared.min, declared.max) } else { value };
             if value < declared.min || value > declared.max {
-                return Err((i, value));
+                return Err(RangeError { variable, value, span: span.clone() });
             }
 
             next[variable + 1] = value;
         }
 
-        Ok(next)
+        Ok(())
     }
 
     pub fn ending(&self, state: &State) -> Option<usize> {

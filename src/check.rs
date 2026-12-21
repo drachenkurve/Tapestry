@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::diagnostic::Diagnostic;
-use crate::model::{Change, Model, State};
+use crate::model::{Model, RangeError, State};
 
 // Stops the search before memory runs out on a model that is too loose.
 const STATE_LIMIT: usize = 2_000_000;
@@ -11,8 +11,8 @@ pub struct Summary {
     pub reached: Vec<String>,
 }
 
-// What one visited state offers: (rule, index of the next state or the failed change and its value).
-pub type Choices = [(usize, Result<usize, (usize, i64)>)];
+// What one visited state offers: the rule and either the next state's index or the range error it hits.
+pub type Choices = [(usize, Result<usize, RangeError>)];
 
 // Every state reachable from any scenario, with the shortest way it was first reached.
 pub struct Graph {
@@ -28,9 +28,11 @@ struct Findings {
     dead_end: Option<usize>,
     ending_at: Vec<Option<usize>>,
     invariant_at: Vec<Option<usize>>,
-    range_hits: Vec<Option<(usize, usize, i64)>>,
+    range_hits: Vec<Option<(usize, RangeError)>>,
     fired: Vec<bool>,
     terminal: Vec<bool>,
+    // States from `start` where the play is over, whatever ending they reach.
+    ends_from_start: Vec<usize>,
 }
 
 // Breadth-first, so each reported trace is a shortest one.
@@ -61,8 +63,8 @@ pub fn explore(model: &Model, limit: usize, mut visit: impl FnMut(usize, &State,
             for step in model.steps(&current) {
                 let next = match step.next {
                     Ok(next) => next,
-                    Err(failure) => {
-                        choices.push((step.rule, Err(failure)));
+                    Err(error) => {
+                        choices.push((step.rule, Err(error)));
                         continue;
                     }
                 };
@@ -127,8 +129,8 @@ pub fn check(model: &Model) -> (Vec<Diagnostic>, Summary) {
 
         for (rule, next) in choices {
             findings.fired[model.rules[*rule].schema] = true;
-            if let Err((change, value)) = next {
-                findings.range_hits[*rule].get_or_insert((at, *change, *value));
+            if let Err(error) = next {
+                findings.range_hits[*rule].get_or_insert((at, error.clone()));
             }
         }
 
@@ -137,6 +139,10 @@ pub fn check(model: &Model) -> (Vec<Diagnostic>, Summary) {
         }
 
         // No rule applies: the play is over, so it must land on an ending.
+        if from_start {
+            findings.ends_from_start.push(at);
+        }
+
         match model.ending(state) {
             Some(ending) if from_start => {
                 findings.ending_at[ending].get_or_insert(at);
@@ -182,28 +188,27 @@ pub fn check(model: &Model) -> (Vec<Diagnostic>, Summary) {
     // One report per written effect, not per grounded rule instance.
     let mut reported = HashSet::new();
     for (rule, hit) in findings.range_hits.iter().enumerate() {
-        let Some((at, change, value)) = *hit else {
+        let Some((at, error)) = hit else {
             continue;
         };
 
-        if !reported.insert((model.rules[rule].schema, change)) {
+        if !reported.insert((model.rules[rule].schema, error.span.start)) {
             continue;
         }
 
-        let (variable, span) = match &model.rules[rule].changes[change] {
-            Change::Add { variable, span, .. } | Change::Set { variable, span, .. } => (&model.variables[*variable], span.clone()),
-            Change::Goto(_) => unreachable!(),
-        };
-
-        diagnostics.push(Diagnostic::error(format!("`{}` goes out of range {}..{}", variable.name, variable.min, variable.max), span, format!("would become {value}"))
-            .note(format!("{} -> {}", trace(model, &graph, at), model.rule_label(rule)))
-            .note(describe(at)));
+        let variable = &model.variables[error.variable];
+        diagnostics.push(
+            Diagnostic::error(format!("`{}` goes out of range {}..{}", variable.name, variable.min, variable.max), error.span.clone(), format!("would become {}", error.value))
+                .note(format!("{} -> {}", trace(model, &graph, *at), model.rule_label(rule)))
+                .note(describe(*at)),
+        );
     }
 
     if !graph.truncated {
-        for (ending, at) in model.endings.iter().zip(&findings.ending_at) {
+        for (index, (ending, at)) in model.endings.iter().zip(&findings.ending_at).enumerate() {
             if at.is_none() {
                 diagnostics.push(Diagnostic::error(format!("ending `{}` is unreachable", ending.name), ending.span.clone(), "no play from `start` reaches this ending"));
+                diagnostics.extend(explain_unreachable(model, &graph, &findings.ends_from_start, index));
             }
         }
 
@@ -216,6 +221,44 @@ pub fn check(model: &Model) -> (Vec<Diagnostic>, Summary) {
 
     let reached = model.endings.iter().zip(&findings.ending_at).filter(|(_, at)| at.is_some()).map(|(ending, _)| ending.name.clone()).collect();
     (diagnostics, Summary { states: graph.states.len(), reached })
+}
+
+// Why an ending is never reached: an earlier ending wins, a part never holds, or the parts never hold together.
+fn explain_unreachable(model: &Model, graph: &Graph, ends: &[usize], ending: usize) -> Vec<Diagnostic> {
+    let target = &model.endings[ending];
+    if ends.is_empty() {
+        return vec![Diagnostic::information("no play from `start` ever ends", target.span.clone(), "nothing to reach")];
+    }
+
+    let holds_at = |state: usize| target.condition.evaluate(&graph.states[state]);
+    if let Some(&shadowed) = ends.iter().find(|&&s| holds_at(s)) {
+        let winner = model.ending(&graph.states[shadowed]).unwrap_or(ending);
+        return vec![
+            Diagnostic::hint(format!("ending `{}` always matches first", model.endings[winner].name), model.endings[winner].span.clone(), "earlier ending")
+                .note(format!("move `{}` above it, or narrow its condition", target.name)),
+        ];
+    }
+
+    if target.parts.is_empty() {
+        return vec![Diagnostic::information("its condition never holds when a play from `start` ends", target.span.clone(), "never true at an end of play")];
+    }
+
+    let never: Vec<Diagnostic> = target
+        .parts
+        .iter()
+        .filter(|(_, part)| !ends.iter().any(|&s| part.evaluate(&graph.states[s])))
+        .map(|(span, _)| Diagnostic::information("this part never holds when a play from `start` ends", span.clone(), "never true at an end of play"))
+        .collect();
+
+    if !never.is_empty() {
+        return never;
+    }
+
+    vec![Diagnostic::information(
+        "every part holds at the end of some play, but never all at once",
+        target.span.clone(),
+        "parts never hold together",
+    )]
 }
 
 // First state, in search order, from which no terminal state (ending, dead end or stuck) can be reached.

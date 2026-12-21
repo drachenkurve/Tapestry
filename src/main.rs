@@ -143,9 +143,11 @@ fn load(path: &Path, map: &mut SourceMap) -> Result<Model, Vec<Diagnostic>> {
     let loaded = load::load(path, map, &load::read_disk).map_err(|d| vec![d])?;
     ground::ground(&loaded.items)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diagnostic::Level;
 
     fn model(source: &str) -> (SourceMap, Result<Model, Vec<Diagnostic>>) {
         let directory = std::env::temp_dir().join(format!("tapestry-test-{}-{:?}", std::process::id(), std::thread::current().id()));
@@ -200,7 +202,7 @@ mod tests {
     #[test]
     fn three_dog_stash_dead_end_is_found() {
         let source = "
-            flag 메모획득, 쓰리독사망, 질문함, 은닉처발견
+            flag 메모획득 = false, 쓰리독사망 = false, 질문함 = false, 은닉처발견 = false
             start 황무지
             stage 황무지 {
                 rule 메모줍기: not 메모획득 -> 메모획득
@@ -218,7 +220,7 @@ mod tests {
     #[test]
     fn tenpenny_shared_character_dead_end_is_found() {
         let source = "
-            flag 텐페니사망, 타워완료, 계약완료
+            flag 텐페니사망 = false, 타워완료 = false, 계약완료 = false
             start 수도황무지
             stage 수도황무지 {
                 rule 구울입주협상: not 텐페니사망, not 타워완료 -> 타워완료
@@ -233,7 +235,7 @@ mod tests {
     #[test]
     fn unreachable_ending_is_reported() {
         let source = "
-            value 캡 0..5
+            value 캡 0..5 = 0
             start 메가톤
             stage 메가톤 {
                 rule 약탈: 캡 < 2 -> 캡 +1
@@ -247,7 +249,7 @@ mod tests {
     #[test]
     fn out_of_range_effect_is_reported() {
         let source = "
-            value 방사능 0..3
+            value 방사능 0..3 = 0
             start 메가톤
             stage 메가톤 {
                 rule 오염수마시기: 방사능 >= 0 -> 방사능 +2
@@ -260,7 +262,7 @@ mod tests {
     #[test]
     fn never_firing_rule_is_a_warning() {
         let source = "
-            value 캡 0..3
+            value 캡 0..3 = 0
             start 황무지
             stage 황무지 {
                 rule 불가능: 캡 > 3 -> 캡 = 0
@@ -275,7 +277,7 @@ mod tests {
     #[test]
     fn name_errors_are_collected() {
         let source = "
-            flag 핍보이
+            flag 핍보이 = false
             start 없는장소
             stage 볼트101 {
                 rule 가: 핍보이 >= 1 -> 모름 +1
@@ -289,7 +291,7 @@ mod tests {
 
     #[test]
     fn parse_error_points_at_hangul_with_wide_carets() {
-        let (map, model) = model("value 캡 0..3\nstage 메가톤 { 규칙 }");
+        let (map, model) = model("value 캡 0..3 = 0\nstage 메가톤 { 규칙 }");
         let diagnostics = model.unwrap_err();
         assert_eq!(diagnostics.len(), 1);
         let out = diagnostics[0].render(&map);
@@ -301,9 +303,9 @@ mod tests {
     fn keywords_are_contextual() {
         let source = "
             type value = stage, rule
-            flag not, goto(value)
-            value max 0..2
-            value fired(value) 0..1
+            flag not = false, goto(value) = false
+            value max 0..2 = 0
+            value fired(value) 0..1 = 0
             define and: not not, max == 0
             start start
             stage start {
@@ -319,8 +321,16 @@ mod tests {
 
         // `ending all:` has no condition because the next line starts a declaration; both later endings are shadowed.
         let (diagnostics, summary) = run(source);
-        let found: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
-        assert_eq!(found, vec!["ending `all` is unreachable", "ending `or` is unreachable"]);
+        let found: Vec<(Level, &str)> = diagnostics.iter().map(|d| (d.level, d.message.as_str())).collect();
+        assert_eq!(
+            found,
+            vec![
+                (Level::Error, "ending `all` is unreachable"),
+                (Level::Hint, "ending `ending` always matches first"),
+                (Level::Error, "ending `or` is unreachable"),
+                (Level::Information, "its condition never holds when a play from `start` ends"),
+            ]
+        );
         assert_eq!(summary.unwrap().reached, vec!["ending"]);
     }
 
@@ -343,7 +353,7 @@ mod tests {
     fn grounded_instances_share_one_range_report() {
         let source = "
             type 동료 = 도그미트, 파우크스
-            value 호감(동료) 0..1
+            value 호감(동료) 0..1 = 0
             start 메가톤
             stage 메가톤 {
                 rule 선물(x: 동료): -> 호감(x) +2
@@ -357,7 +367,7 @@ mod tests {
     #[test]
     fn endless_loop_is_reported() {
         let source = "
-            flag 방송중
+            flag 방송중 = false
             start 갤럭시뉴스
             stage 갤럭시뉴스 {
                 rule 켜기: not 방송중 -> 방송중
@@ -373,7 +383,7 @@ mod tests {
     #[test]
     fn loop_with_an_exit_is_fine() {
         let source = "
-            flag 방송중, 떠남
+            flag 방송중 = false, 떠남 = false
             start 갤럭시뉴스
             stage 갤럭시뉴스 {
                 rule 켜기: not 방송중, not 떠남 -> 방송중
@@ -389,8 +399,8 @@ mod tests {
     #[test]
     fn invariant_violation_has_a_trace() {
         let source = "
-            value 캡 0..5
-            flag 노예상협력
+            value 캡 0..5 = 0
+            flag 노예상협력 = false
             start 파라다이스폴스
             stage 파라다이스폴스 {
                 rule 노예상과거래: not 노예상협력 -> 노예상협력, 캡 +3
@@ -425,8 +435,8 @@ mod tests {
     fn typed_rules_are_grounded_per_constant() {
         let source = "
             type 동료 = 도그미트, 파우크스
-            value 호감(동료) 0..2
-            flag 떠남(동료)
+            value 호감(동료) 0..2 = 0
+            flag 떠남(동료) = false
             value 남은날 0..4 = 4
             define 친함(x: 동료): 호감(x) >= 2
             start 황무지
@@ -447,7 +457,7 @@ mod tests {
         let source = "
             type 동료 = 도그미트
             type 무기 = 누카런처
-            flag 떠남(동료)
+            flag 떠남(동료) = false
             start 황무지
             stage 황무지 {
                 rule 가: not 떠남(누카런처) -> 떠남(도그미트, 도그미트)
@@ -474,7 +484,7 @@ mod tests {
     #[test]
     fn max_limits_a_rule_and_fired_reads_it() {
         let source = "
-            value 캡 0..9
+            value 캡 0..9 = 0
             start 메가톤
             stage 메가톤 {
                 rule 퀘스트보상 max 2: -> 캡 +1
@@ -501,7 +511,7 @@ mod tests {
     #[test]
     fn scenario_dead_end_names_the_scenario() {
         let source = "
-            value 캡 0..9
+            value 캡 0..9 = 0
             start 메가톤
             stage 메가톤 {
                 rule 약탈: 캡 < 3 -> 캡 +1
@@ -516,7 +526,7 @@ mod tests {
     fn include_splices_another_file() {
         let directory = std::env::temp_dir().join(format!("tapestry-include-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(directory.join("variables.tap"), "value 캡 0..3\n").unwrap();
+        std::fs::write(directory.join("variables.tap"), "value 캡 0..3 = 0\n").unwrap();
         std::fs::write(directory.join("loop.tap"), "include \"loop.tap\"\n").unwrap();
         std::fs::write(directory.join("main.tap"), "include \"variables.tap\"\nstart 메가톤\nstage 메가톤 {\n rule 약탈: 캡 < 3 -> 캡 +1\n}\nending 끝: 캡 == 3\n").unwrap();
         let mut map = SourceMap::default();
@@ -538,7 +548,7 @@ mod tests {
     #[test]
     fn random_runs_are_reproducible() {
         let source = "
-            flag 결정함
+            flag 결정함 = false
             start 메가톤
             stage 메가톤 {
                 rule 폭탄해체: not 결정함 -> 결정함, goto 메가톤보존
@@ -560,7 +570,7 @@ mod tests {
     #[test]
     fn play_follows_typed_choices() {
         let source = "
-            value 캡 0..2
+            value 캡 0..2 = 0
             start 메가톤
             stage 메가톤 {
                 rule 약탈: 캡 < 2 -> 캡 +1
@@ -585,6 +595,181 @@ mod tests {
         let text = run::dot(&model(source).1.unwrap(), 100).unwrap();
         assert!(text.starts_with("digraph"), "{text}");
         assert!(text.contains("doublecircle"), "{text}");
+    }
+
+    #[test]
+    fn declarations_need_a_start_value() {
+        let found = messages("flag 핍보이\nstart 볼트101\nstage 볼트101 {\n}\n");
+        assert!(has(&found, "start value of `핍보이` is required"), "{found:?}");
+    }
+
+    #[test]
+    fn flags_can_start_true() {
+        let source = "
+            flag 텐페니생존 = true, 타워완료 = false
+            start 텐페니타워
+            stage 텐페니타워 {
+                rule 구울입주협상: 텐페니생존, not 타워완료 -> 타워완료
+            }
+            ending 평화: 타워완료
+        ";
+        let (diagnostics, summary) = run(source);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(summary.unwrap().reached, vec!["평화"]);
+    }
+
+    #[test]
+    fn values_compare_with_values_and_numbers() {
+        let source = "
+            number 월세 = 2
+            number 최대 = 월세 * 0 + 9
+            value 캡 0..9 = 5
+            value 빚 0..9 = 1
+            start 메가톤
+            stage 메가톤 {
+                rule 집세내기 max 1: 캡 >= 월세 + 빚 -> 캡 - 월세 - 빚, 빚 = 0
+            }
+            ending 끝: 캡 == 2, 빚 < 캡
+        ";
+        assert!(has(&messages(source), "expected a declaration, found `*`") || has(&messages(source), "unexpected character `*`"));
+
+        let source = source.replace("number 최대 = 월세 * 0 + 9\n", "number 최대 = 월세 + 7\n").replace("value 캡 0..9 = 5", "value 캡 0..최대 = 5");
+        let (diagnostics, summary) = run(&source);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(summary.unwrap().reached, vec!["끝"]);
+    }
+
+    #[test]
+    fn count_and_sum_aggregate_over_a_type() {
+        let source = "
+            type 동료 = 도그미트, 파우크스, 찰리
+            flag 떠남(동료) = false
+            value 호감(동료) 0..2 = 0
+            start 황무지
+            stage 황무지 {
+                rule 돕기(x: 동료): not 떠남(x), 호감(x) < 2, sum(y: 동료) 호감(y) < 3 -> 호감(x) + 1
+                rule 다툼(x: 동료) max 1: count(y: 동료) 떠남(y) < 2 -> 떠남(x)
+            }
+            ending 둘이떠남: count(x: 동료) 떠남(x) == 2, sum(x: 동료) 호감(x) >= 3
+            ending 그외: 1 == 1
+        ";
+        let (diagnostics, summary) = run(source);
+        assert!(diagnostics.iter().all(|d| !d.is_error()), "{diagnostics:?}");
+        assert!(summary.unwrap().reached.contains(&"둘이떠남".to_string()));
+    }
+
+    #[test]
+    fn clamp_stops_at_the_bound() {
+        let source = "
+            value 방사능 0..3 = 2 clamp
+            start 메가톤
+            stage 메가톤 {
+                rule 노출 max 1: -> 방사능 + 5
+            }
+            ending 끝: 방사능 == 3
+        ";
+        let (diagnostics, summary) = run(source);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(summary.unwrap().reached, vec!["끝"]);
+    }
+
+    #[test]
+    fn stage_conditions_test_the_current_stage() {
+        let source = "
+            value 캡 0..9 = 0
+            start 볼트101
+            stage 볼트101 {
+                fallback rule 탈출: -> goto 황무지
+            }
+            stage 황무지 {
+                rule 약탈 max 1: -> 캡 + 3
+            }
+            invariant 볼트에서는_빈손: stage != 볼트101 or 캡 == 0
+            invariant 황무지에서는_부자: stage == 볼트101 or 캡 > 0
+            ending 끝: 캡 == 3
+        ";
+        let (diagnostics, _) = run(source);
+        let found: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
+        assert_eq!(found, vec!["invariant `황무지에서는_부자` is violated"]);
+    }
+
+    #[test]
+    fn conditional_effects_pick_a_branch() {
+        let source = "
+            value 캡 0..9 = 0
+            flag 빚짐 = false, 정산 = false
+            start 메가톤
+            stage 메가톤 {
+                offer rule 약탈: -> 캡 + 5
+                fallback rule 집세: not 정산 -> 정산, if 캡 >= 3 { 캡 - 3 } else { 빚짐 }
+            }
+            ending 갚음: 정산, not 빚짐, 캡 == 2
+            ending 못갚음: 정산, 빚짐, 캡 == 0
+        ";
+        let (diagnostics, summary) = run(source);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(summary.unwrap().reached, vec!["갚음", "못갚음"]);
+    }
+
+    #[test]
+    fn offers_can_be_accepted_or_declined_once() {
+        let source = "
+            value 캡 0..9 = 0
+            start 파라다이스폴스
+            stage 파라다이스폴스 {
+                offer rule 노예상과거래: -> 캡 + 5
+            }
+            ending 거래함: fired(노예상과거래) == 1, 캡 == 5
+            ending 거절함: 캡 == 0
+        ";
+        let (diagnostics, summary) = run(source);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(summary.unwrap().reached, vec!["거래함", "거절함"]);
+    }
+
+    #[test]
+    fn weights_bias_random_plays() {
+        let source = "
+            flag 결정함 = false
+            start 메가톤
+            stage 메가톤 {
+                rule 폭탄해체 weight 3: not 결정함 -> 결정함, goto 메가톤보존
+                rule 폭탄폭파: not 결정함 -> 결정함, goto 텐페니타워
+            }
+            stage 메가톤보존 {
+            }
+            stage 텐페니타워 {
+            }
+            ending 보존: stage == 메가톤보존
+            ending 폭파: stage == 텐페니타워
+        ";
+        let model = model(source).1.unwrap();
+        let report = run::random(&model, 0, 4000, &mut run::Random::new(11));
+        let share = |name: &str| -> f64 {
+            let line = report.lines().find(|l| l.contains(&format!("`{name}`"))).unwrap();
+            line.trim().split('%').next().unwrap().trim().parse().unwrap()
+        };
+
+        assert!((share("보존") - 75.0).abs() < 3.0, "{report}");
+    }
+
+    #[test]
+    fn unreachable_ending_parts_are_explained() {
+        let source = "
+            value 캡 0..9 = 0
+            flag 방사능 = false
+            start 메가톤
+            stage 메가톤 {
+                rule 약탈 max 2: -> 캡 + 3
+            }
+            ending 부자: 캡 >= 9, not 방사능
+            ending 평범:
+        ";
+        let (diagnostics, _) = run(source);
+        let information = diagnostics.iter().find(|d| d.level == Level::Information).expect("no explanation");
+        assert_eq!(information.message, "this part never holds when a play from `start` ends");
+        let (map, _) = model(source);
+        assert!(information.render(&map).contains("ending 부자: 캡 >= 9"), "{}", information.render(&map));
     }
 
     #[test]

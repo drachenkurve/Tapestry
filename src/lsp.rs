@@ -16,26 +16,31 @@ use crate::lexer::{self, TokenKind};
 use crate::load;
 use crate::parse::Span;
 
-const KEYWORDS: [&str; 20] = [
-    "type", "flag", "value", "define", "start", "stage", "rule", "fallback", "max", "ending", "invariant", "scenario", "include", "not", "and", "or",
-    "all", "any", "fired", "goto",
+pub const KEYWORDS: [&str; 30] = [
+    "type", "flag", "value", "number", "define", "start", "stage", "rule", "fallback", "offer", "max", "weight", "clamp", "ending", "invariant", "scenario",
+    "include", "not", "and", "or", "all", "any", "count", "sum", "fired", "goto", "if", "else", "true", "false",
 ];
 
 const TOKEN_TYPES: [&str; 12] = ["keyword", "type", "enumMember", "variable", "property", "function", "namespace", "method", "event", "macro", "class", "parameter"];
 
-fn token_type(kind: SymbolKind) -> u32 {
+// Bit 0: declaration, bit 1: read only.
+const TOKEN_MODIFIERS: [&str; 2] = ["declaration", "readonly"];
+
+// Token type and extra modifier bits for a symbol kind.
+fn token_type(kind: SymbolKind) -> (u32, u32) {
     match kind {
-        SymbolKind::Type => 1,
-        SymbolKind::Constant => 2,
-        SymbolKind::Flag => 3,
-        SymbolKind::Value => 4,
-        SymbolKind::Definition => 5,
-        SymbolKind::Stage => 6,
-        SymbolKind::Rule => 7,
-        SymbolKind::Ending => 8,
-        SymbolKind::Invariant => 9,
-        SymbolKind::Scenario => 10,
-        SymbolKind::Parameter => 11,
+        SymbolKind::Type => (1, 0),
+        SymbolKind::Constant => (2, 0),
+        SymbolKind::Flag => (3, 0),
+        SymbolKind::Value => (4, 0),
+        SymbolKind::Number => (4, 2),
+        SymbolKind::Definition => (5, 0),
+        SymbolKind::Stage => (6, 0),
+        SymbolKind::Rule => (7, 0),
+        SymbolKind::Ending => (8, 0),
+        SymbolKind::Invariant => (9, 0),
+        SymbolKind::Scenario => (10, 0),
+        SymbolKind::Parameter => (11, 0),
     }
 }
 
@@ -45,6 +50,7 @@ fn outline_kind(kind: SymbolKind) -> lsp::SymbolKind {
         SymbolKind::Constant => lsp::SymbolKind::ENUM_MEMBER,
         SymbolKind::Flag => lsp::SymbolKind::BOOLEAN,
         SymbolKind::Value => lsp::SymbolKind::NUMBER,
+        SymbolKind::Number => lsp::SymbolKind::CONSTANT,
         SymbolKind::Definition => lsp::SymbolKind::FUNCTION,
         SymbolKind::Stage => lsp::SymbolKind::NAMESPACE,
         SymbolKind::Rule => lsp::SymbolKind::METHOD,
@@ -61,6 +67,7 @@ fn completion_kind(kind: SymbolKind) -> lsp::CompletionItemKind {
         SymbolKind::Constant => lsp::CompletionItemKind::ENUM_MEMBER,
         SymbolKind::Flag | SymbolKind::Parameter => lsp::CompletionItemKind::VARIABLE,
         SymbolKind::Value => lsp::CompletionItemKind::FIELD,
+        SymbolKind::Number => lsp::CompletionItemKind::CONSTANT,
         SymbolKind::Definition => lsp::CompletionItemKind::FUNCTION,
         SymbolKind::Stage => lsp::CompletionItemKind::MODULE,
         SymbolKind::Rule => lsp::CompletionItemKind::METHOD,
@@ -96,7 +103,7 @@ pub fn serve() -> Result<(), Box<dyn Error + Sync + Send>> {
 pub fn run(connection: &Connection) -> Result<(), Box<dyn Error + Sync + Send>> {
     let legend = lsp::SemanticTokensLegend {
         token_types: TOKEN_TYPES.iter().map(|t| lsp::SemanticTokenType::new(t)).collect(),
-        token_modifiers: vec![lsp::SemanticTokenModifier::DECLARATION],
+        token_modifiers: TOKEN_MODIFIERS.iter().map(|m| lsp::SemanticTokenModifier::new(m)).collect(),
     };
 
     let capabilities = lsp::ServerCapabilities {
@@ -305,6 +312,8 @@ impl Server {
                 let severity = match diagnostic.level {
                     Level::Error => lsp::DiagnosticSeverity::ERROR,
                     Level::Warning => lsp::DiagnosticSeverity::WARNING,
+                    Level::Information => lsp::DiagnosticSeverity::INFORMATION,
+                    Level::Hint => lsp::DiagnosticSeverity::HINT,
                 };
 
                 let entry = by_file.entry(path).or_default();
@@ -547,7 +556,10 @@ impl Server {
         let (analysis, file) = self.locate(uri)?;
         let index = analysis.index.as_ref()?;
         let mut spans: Vec<(Span, u32, u32)> = index.keywords.iter().map(|span| (span.clone(), 0, 0)).collect();
-        spans.extend(index.occurrences.iter().map(|o| (o.span.clone(), token_type(index.symbols[o.symbol].kind), u32::from(o.declaration))));
+        spans.extend(index.occurrences.iter().map(|o| {
+            let (token, modifiers) = token_type(index.symbols[o.symbol].kind);
+            (o.span.clone(), token, modifiers | u32::from(o.declaration))
+        }));
         spans.retain(|(span, ..)| analysis.map.file_of(span.start) == Some(file));
         spans.sort_by_key(|(span, ..)| span.start);
         spans.dedup_by_key(|(span, ..)| span.start);
@@ -658,7 +670,7 @@ mod tests {
     fn server_answers_over_a_connection() {
         let directory = std::env::temp_dir().join(format!("tapestry-lsp-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(directory.join("flags.tap"), "flag 텐페니사망, 타워완료, 계약완료\n").unwrap();
+        std::fs::write(directory.join("flags.tap"), "flag 텐페니사망 = false, 타워완료 = false, 계약완료 = false\n").unwrap();
         let main = "include \"flags.tap\"\nstart 텐페니타워\nstage 텐페니타워 {\n    rule 구울입주협상: not 텐페니사망, not 타워완료 -> 타워완료\n    rule 텐페니처형: not 텐페니사망, not 계약완료 -> 텐페니사망, 계약완료\n}\nending 둘다완료: 타워완료, 계약완료\n";
         std::fs::write(directory.join("main.tap"), main).unwrap();
         let folder = uri_of(&normalize(&directory));

@@ -35,7 +35,7 @@ enum Outcome {
     TooLong,
 }
 
-// Plays `runs` games picking uniformly among valid choices and reports how they end.
+// Plays `runs` games picking among valid choices by rule weight and reports how they end.
 pub fn random(model: &Model, scenario: usize, runs: usize, random: &mut Random) -> String {
     let mut outcomes: BTreeMap<String, usize> = BTreeMap::new();
     let mut total_steps = 0;
@@ -50,7 +50,7 @@ pub fn random(model: &Model, scenario: usize, runs: usize, random: &mut Random) 
                 break model.ending(&state).map_or(Outcome::DeadEnd, Outcome::Ending);
             }
 
-            let valid: Vec<State> = choices.into_iter().filter_map(|choice| choice.next.ok()).collect();
+            let valid: Vec<(u32, State)> = choices.into_iter().filter_map(|choice| choice.next.ok().map(|next| (model.rules[choice.rule].weight, next))).collect();
             if valid.is_empty() {
                 break Outcome::OutOfRange;
             }
@@ -59,7 +59,16 @@ pub fn random(model: &Model, scenario: usize, runs: usize, random: &mut Random) 
                 break Outcome::TooLong;
             }
 
-            state = valid[random.below(valid.len())].clone();
+            // Weighted pick: a rule with `weight 3` is three times as likely as one with the default 1.
+            let total: u32 = valid.iter().map(|(weight, _)| weight).sum();
+            let mut pick = random.below(total as usize) as u32;
+            let chosen = valid.iter().find(|(weight, _)| {
+                let hit = pick < *weight;
+                pick = pick.saturating_sub(*weight);
+                hit
+            });
+
+            state = chosen.map_or_else(|| valid[0].1.clone(), |(_, next)| next.clone());
             steps += 1;
         };
 

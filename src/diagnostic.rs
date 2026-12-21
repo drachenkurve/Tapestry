@@ -3,10 +3,15 @@ use std::path::{Path, PathBuf};
 
 use unicode_width::UnicodeWidthChar;
 
+// The four severities of the Language Server Protocol.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Level {
     Error,
     Warning,
+    // Explains another diagnostic at a different place.
+    Information,
+    // Suggests a fix.
+    Hint,
 }
 
 // One compiler-style message pointing at a span in the shared offset space of a SourceMap.
@@ -86,6 +91,14 @@ impl Diagnostic {
         Self { level: Level::Warning, message: message.into(), span, label: label.into(), notes: Vec::new() }
     }
 
+    pub fn information(message: impl Into<String>, span: Range<usize>, label: impl Into<String>) -> Self {
+        Self { level: Level::Information, message: message.into(), span, label: label.into(), notes: Vec::new() }
+    }
+
+    pub fn hint(message: impl Into<String>, span: Range<usize>, label: impl Into<String>) -> Self {
+        Self { level: Level::Hint, message: message.into(), span, label: label.into(), notes: Vec::new() }
+    }
+
     pub fn note(mut self, note: impl Into<String>) -> Self {
         self.notes.push(note.into());
         self
@@ -99,6 +112,8 @@ impl Diagnostic {
         let level = match self.level {
             Level::Error => "error",
             Level::Warning => "warning",
+            Level::Information => "information",
+            Level::Hint => "hint",
         };
 
         // Nothing was loaded yet, for example when the root file cannot be read.
