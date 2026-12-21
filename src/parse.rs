@@ -713,7 +713,7 @@ impl Parser {
         match left.as_name() {
             Some(reference) => Ok(Expression::Atom(reference.clone())),
             None => Err(Diagnostic::error("a number is not a condition", left.span.clone(), "expected a comparison after this")
-                .note("for example `돈 + 2 >= 월세`")),
+                .note("for example `caps + 2 >= rent`")),
         }
     }
 
