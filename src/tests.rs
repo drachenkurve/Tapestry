@@ -971,6 +971,24 @@ fn end_states_are_counted_per_ending() {
     assert_eq!(summary.end_states, vec![1, 2]);
 }
 #[test]
+fn end_states_ignore_rule_counters() {
+    let source = "
+        bool 떠남 = false;
+        start 메가톤;
+        stage 메가톤 {
+            rule 정문 limit 1 requires !떠남 { 떠남 = true; }
+            rule 하수구 limit 1 requires !떠남 { 떠남 = true; }
+        }
+
+        ending 떠났다 requires 떠남;
+    ";
+    let (diagnostics, summary) = run(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let summary = summary.unwrap();
+    assert_eq!(summary.states, 3);
+    assert_eq!(summary.end_states, vec![1]);
+}
+#[test]
 fn command_line_arguments_parse() {
     let raw: Vec<String> = ["run", "a.tap", "--runs", "5", "--seed", "3", "--checkpoint", "c"].iter().map(|s| s.to_string()).collect();
     let a = parse_arguments(&raw).unwrap();

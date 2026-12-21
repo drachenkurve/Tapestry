@@ -259,6 +259,12 @@ impl Model {
         }
     }
 
+    // The stage and the declared variables, without the hidden rule counters and offer decisions.
+    pub fn visible(&self, state: &State) -> State {
+        let hidden = self.variables.iter().map(|v| v.hidden);
+        std::iter::once(state[0]).chain(state[1..].iter().zip(hidden).filter(|(_, hidden)| !hidden).map(|(value, _)| *value)).collect()
+    }
+
     pub fn ending(&self, state: &State) -> Option<usize> {
         self.endings.iter().position(|ending| ending.condition.evaluate(state))
     }
