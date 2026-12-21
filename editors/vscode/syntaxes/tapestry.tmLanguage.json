@@ -20,7 +20,7 @@
       "match": "\"[^\"\\n]*\""
     },
     "declaration": {
-      "match": "^\\s*(type|flag|value|define|start|stage|ending|invariant|scenario|include)(?=\\s)",
+      "match": "^\\s*(type|flag|value|number|define|start|stage|ending|invariant|scenario|include)(?=\\s)",
       "captures": {
         "1": { "name": "keyword.control.tapestry" }
       }
