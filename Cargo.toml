@@ -1,0 +1,9 @@
+[package]
+name = "tapestry"
+version = "0.1.0"
+edition = "2024"
+license = "PolyForm-Shield-1.0.0"
+
+[dependencies]
+unicode-ident = "1"
+unicode-width = "0.2"
