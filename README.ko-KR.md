@@ -18,7 +18,7 @@ tapestry dot story.tap [--limit STATES] > graph.dot
 tapestry lsp
 ```
 
-- `check`: 모든 플레이를 빠짐없이 탐색합니다. 명령을 생략하면 이 명령이 실행됩니다.
+- `check`: 모든 플레이를 빠짐없이 탐색합니다. 명령을 생략하면 이 명령이 실행됩니다. 도달한 엔딩마다, `start`에서 시작한 플레이가 그 엔딩으로 끝나는 서로 다른 끝 상태가 몇 개인지 함께 출력합니다.
 - `run`: 규칙의 `weight`에 따라 선택지를 골라 무작위로 플레이합니다. 플레이가 어떻게 끝났는지와 각 `int`의 마지막 값 범위를 출력합니다.
 - `play`: 직접 한 단계씩 진행합니다. 선택지 번호를 입력하고, `u`로 되돌리고, `0`으로 끝냅니다.
 - `dot`: 전체 상태 그래프를 GraphViz 형식으로 출력합니다. 엔딩은 이중 원으로, 막다른 길은 빨간색으로 표시합니다.
@@ -56,7 +56,7 @@ error: dead end: no rule applies and no ending matches
   = trace: start `텐페니_타워` -> 텐페니_타워::텐페니_처형
   = state: stage `텐페니_타워`, 텐페니_사망 = true, 타워_완료 = false, 계약_완료 = true
 
-4 states, endings reached: 둘_다_완료
+4 states, endings reached: 둘_다_완료 (1)
 ```
 
 텐페니를 먼저 처형하면 타워 퀘스트의 평화로운 분기가 닫힙니다.

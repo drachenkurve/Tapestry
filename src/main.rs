@@ -93,7 +93,8 @@ fn main() -> ExitCode {
     if arguments.command == "check" {
         let (diagnostics, summary) = check::check(&model);
         report(&diagnostics, &map);
-        let reached = if summary.reached.is_empty() { "none".to_string() } else { summary.reached.join(", ") };
+        let counted: Vec<String> = summary.reached.iter().zip(&summary.end_states).map(|(name, count)| format!("{name} ({count})")).collect();
+        let reached = if counted.is_empty() { "none".to_string() } else { counted.join(", ") };
         println!("{} states, endings reached: {reached}", summary.states);
         return if diagnostics.iter().any(Diagnostic::is_error) { ExitCode::FAILURE } else { ExitCode::SUCCESS };
     }

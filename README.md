@@ -18,7 +18,7 @@ tapestry dot story.tap [--limit STATES] > graph.dot
 tapestry lsp
 ```
 
-- `check`: exhaustive search over every play (default command).
+- `check`: exhaustive search over every play (default command); for each ending reached, prints how many distinct end states from `start` land on it.
 - `run`: random plays, picking among the choices by rule `weight`; prints how plays end and the final range of each `int`.
 - `play`: step through by hand; type a choice number, `u` to undo, `0` to quit.
 - `dot`: the whole state graph for GraphViz; endings are double circles, dead ends red.
@@ -56,7 +56,7 @@ error: dead end: no rule applies and no ending matches
   = trace: start `tenpenny_tower` -> tenpenny_tower::shoot_tenpenny
   = state: stage `tenpenny_tower`, tenpenny_dead = true, tower_done = false, contract_done = true
 
-4 states, endings reached: both_done
+4 states, endings reached: both_done (1)
 ```
 
 Shooting Tenpenny first closes the peaceful branch of the tower quest.

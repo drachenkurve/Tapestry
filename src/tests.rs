@@ -951,6 +951,26 @@ fn const_int_can_read_variables() {
     assert_eq!(summary.unwrap().reached, vec!["끝"]);
 }
 #[test]
+fn end_states_are_counted_per_ending() {
+    let source = "
+        int(0..2) 캡 = 0;
+        start 메가톤;
+        stage 메가톤 {
+            rule 약탈 requires 캡 < 2 { 캡 += 1; }
+            rule 떠나기 { move 끝; }
+        }
+
+        stage 끝 { }
+        ending 부자 requires 캡 == 2;
+        ending 그_외;
+    ";
+    let (diagnostics, summary) = run(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let summary = summary.unwrap();
+    assert_eq!(summary.reached, vec!["부자", "그_외"]);
+    assert_eq!(summary.end_states, vec![1, 2]);
+}
+#[test]
 fn command_line_arguments_parse() {
     let raw: Vec<String> = ["run", "a.tap", "--runs", "5", "--seed", "3", "--checkpoint", "c"].iter().map(|s| s.to_string()).collect();
     let a = parse_arguments(&raw).unwrap();

@@ -9,6 +9,8 @@ const STATE_LIMIT: usize = 2_000_000;
 pub struct Summary {
     pub states: usize,
     pub reached: Vec<String>,
+    // For each reached ending, how many distinct end states from `start` land on it.
+    pub end_states: Vec<usize>,
 }
 
 // What one visited state offers: the rule and either the next state's index or the range error it hits.
@@ -27,6 +29,8 @@ pub struct Graph {
 struct Findings {
     dead_end: Option<usize>,
     ending_at: Vec<Option<usize>>,
+    // Distinct end states from `start` per ending.
+    end_states: Vec<usize>,
     // First state that breaks each `always`, and first state from `start` that satisfies each `sometimes`.
     always_broken: Vec<Option<usize>>,
     sometimes_at: Vec<Option<usize>>,
@@ -116,6 +120,7 @@ pub fn trace(model: &Model, graph: &Graph, mut at: usize) -> String {
 pub fn check(model: &Model) -> (Vec<Diagnostic>, Summary) {
     let mut findings = Findings {
         ending_at: vec![None; model.endings.len()],
+        end_states: vec![0; model.endings.len()],
         always_broken: vec![None; model.always.len()],
         sometimes_at: vec![None; model.sometimes.len()],
         range_hits: vec![None; model.rules.len()],
@@ -163,6 +168,7 @@ pub fn check(model: &Model) -> (Vec<Diagnostic>, Summary) {
         match model.ending(state) {
             Some(ending) if from_start => {
                 findings.ending_at[ending].get_or_insert(at);
+                findings.end_states[ending] += 1;
             }
             Some(_) => {}
             None => {
@@ -284,8 +290,14 @@ pub fn check(model: &Model) -> (Vec<Diagnostic>, Summary) {
 
     diagnostics.extend(unread(model));
 
-    let reached = model.endings.iter().zip(&findings.ending_at).filter(|(_, at)| at.is_some()).map(|(ending, _)| ending.name.clone()).collect();
-    (diagnostics, Summary { states: graph.states.len(), reached })
+    let reached: Vec<usize> = (0..model.endings.len()).filter(|&e| findings.ending_at[e].is_some()).collect();
+    let summary = Summary {
+        states: graph.states.len(),
+        reached: reached.iter().map(|&e| model.endings[e].name.clone()).collect(),
+        end_states: reached.iter().map(|&e| findings.end_states[e]).collect(),
+    };
+
+    (diagnostics, summary)
 }
 
 // Variables that nothing reads: no condition, effect amount, ending or assert looks at them.
