@@ -934,6 +934,23 @@ fn comments_are_skipped() {
     assert!(has(&messages("/* never closed"), "unterminated comment"));
 }
 #[test]
+fn const_int_can_read_variables() {
+    let source = "
+        int(0..3) 캡 = 1;
+        int(0..3) 빚 = 1;
+        const int 남는_캡 = 캡 - 빚;
+        start 메가톤;
+        stage 메가톤 {
+            rule 약탈 requires 남는_캡 < 2 { 캡 += 1; }
+        }
+
+        ending 끝 requires 남는_캡 == 2;
+    ";
+    let (diagnostics, summary) = run(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(summary.unwrap().reached, vec!["끝"]);
+}
+#[test]
 fn command_line_arguments_parse() {
     let raw: Vec<String> = ["run", "a.tap", "--runs", "5", "--seed", "3", "--checkpoint", "c"].iter().map(|s| s.to_string()).collect();
     let a = parse_arguments(&raw).unwrap();

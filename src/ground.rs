@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::diagnostic::Diagnostic;
 use crate::model::{Assert, Change, Check, Checkpoint, Condition, Model, NamedCondition, Number, Rule, Schema, Stage, State, ValueKind, Variable};
 use crate::parse::{
-    Assertion, Assignment, ConstBody, ConstDeclaration, Expression, Item, Name, Numeric, Operator, Parameter, Reference, Rule as WrittenRule, RuleKind,
+    Assertion, Assignment, ConstBody, Expression, Item, Name, Numeric, Operator, Parameter, Reference, Rule as WrittenRule, RuleKind,
     Span, Statement, Term, VariableDeclaration, VariableKind,
 };
 
@@ -105,10 +105,6 @@ pub fn ground(items: &[Item]) -> Result<Model, Vec<Diagnostic>> {
     for item in items {
         match item {
             Item::Variable(declaration) => g.declare_variable(declaration),
-            // A `const int` of integers and other such consts is evaluated now, so its errors point at it.
-            Item::Const(ConstDeclaration { name, parameters, body: ConstBody::Number(numeric) }) if parameters.is_empty() && is_plain_constant(numeric) => {
-                g.const_value(name);
-            }
             Item::Stage(name, _) => {
                 if g.stage_index.contains_key(&name.text) {
                     g.errors.push(duplicate("stage", name));
@@ -213,11 +209,6 @@ fn duplicate(what: &str, name: &Name) -> Diagnostic {
 
 fn unknown(what: &str, name: &Name) -> Diagnostic {
     Diagnostic::error(format!("unknown {what} `{}`", name.text), name.span.clone(), "not declared")
-}
-
-// Only integers and plain names: a `const int` that can be evaluated before any variable exists.
-fn is_plain_constant(numeric: &Numeric) -> bool {
-    numeric.terms.iter().all(|(_, term)| matches!(term, Term::Integer(_) | Term::Name(_)))
 }
 
 impl<'a> Grounder<'a> {
