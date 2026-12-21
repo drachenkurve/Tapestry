@@ -96,6 +96,9 @@ struct Server {
 pub fn serve() -> Result<(), Box<dyn Error + Sync + Send>> {
     let (connection, io_threads) = Connection::stdio();
     run(&connection)?;
+
+    // The writer thread ends only when its channel closes, so the connection must go before the join.
+    drop(connection);
     io_threads.join()?;
     Ok(())
 }
