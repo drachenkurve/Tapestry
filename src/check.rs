@@ -3,6 +3,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::diagnostic::Diagnostic;
 use crate::model::{Change, Check, Condition, Model, Number, RangeError, State, ValueKind};
+use crate::parse::Span;
 
 // Stops the search before memory runs out on a model that is too loose.
 const STATE_LIMIT: usize = 2_000_000;
@@ -336,6 +337,9 @@ pub fn check(model: &Model) -> (Vec<Diagnostic>, Summary) {
     }
 
     diagnostics.extend(unread(model));
+    if !graph.truncated {
+        diagnostics.extend(counter_cost(model, &graph));
+    }
 
     let reached: Vec<usize> = (0..model.endings.len()).filter(|&e| findings.ending_at[e].is_some()).collect();
     let summary = Summary {
@@ -345,6 +349,62 @@ pub fn check(model: &Model) -> (Vec<Diagnostic>, Summary) {
     };
 
     (diagnostics, summary)
+}
+
+// Below this many states a search is fast whatever splits it.
+const COSTLY_STATES: usize = 100_000;
+// Hidden counters that multiply the states by at least this much are worth a hint.
+const COSTLY_FACTOR: f64 = 4.0;
+
+// Rule counters (`limit`, `offer`) that split one declared state into many.
+// Worth knowing, because a model that does not need how often a rule fired can drop the `limit` and check far faster.
+fn counter_cost(model: &Model, graph: &Graph) -> Option<Diagnostic> {
+    let distinct_without = |skip: &dyn Fn(usize) -> bool| {
+        let mut seen: HashSet<u64, FxBuild> = HashSet::default();
+        for state in &graph.states {
+            let mut hasher = FxHasher::default();
+            for (variable, value) in state[1..].iter().enumerate() {
+                if !skip(variable) {
+                    hasher.write_i64(*value);
+                }
+            }
+
+            hasher.write_i64(state[0]);
+            seen.insert(hasher.finish());
+        }
+
+        seen.len()
+    };
+
+    let states = graph.states.len();
+    let visible = distinct_without(&|v| model.variables[v].hidden);
+    let factor = states as f64 / visible as f64;
+    if states < COSTLY_STATES || factor < COSTLY_FACTOR {
+        return None;
+    }
+
+    // How much each rule's counters alone split the states, worst first; a hidden counter's declaration is its rule.
+    let mut rules: Vec<&Span> = model.variables.iter().filter(|v| v.hidden).map(|v| &v.declaration).collect();
+    rules.dedup();
+    let mut costs: Vec<(f64, &Span)> = rules
+        .into_iter()
+        .map(|rule| (states as f64 / distinct_without(&|v| model.variables[v].declaration == *rule) as f64, rule))
+        .filter(|(cost, _)| *cost > 1.0)
+        .collect();
+    costs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let (_, worst) = *costs.first()?;
+
+    let mut diagnostic = Diagnostic::hint(
+        format!("rule counters multiply the states by {factor:.0}x ({visible} declared states, {states} in all)"),
+        worst.clone(),
+        "its `limit` splits the states the most",
+    );
+    for (cost, rule) in costs.iter().take(5) {
+        let name = model.schemas.iter().find(|s| s.span == **rule).map_or("?", |s| s.name.as_str());
+        diagnostic = diagnostic.note(format!("`{name}` alone: x{cost:.1}"));
+    }
+
+    Some(diagnostic.note("states that differ only in how often a rule fired are searched apart; if no check needs that, drop the `limit`"))
 }
 
 // Variables that nothing reads: no condition, effect amount, ending or assert looks at them.

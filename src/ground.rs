@@ -764,8 +764,9 @@ impl<'a> Grounder<'a> {
         Some(total)
     }
 
-    fn hidden(&mut self, name: String, max: i64) -> usize {
-        self.variables.push(Variable { name, kind: ValueKind::Int, hidden: true, min: 0, max, initial: 0, clamp: false, declaration: 0..0 });
+    // A counter the grounder adds for a rule; its declaration is the rule's name.
+    fn hidden(&mut self, name: String, max: i64, rule: &Span) -> usize {
+        self.variables.push(Variable { name, kind: ValueKind::Int, hidden: true, min: 0, max, initial: 0, clamp: false, declaration: rule.clone() });
         self.variables.len() - 1
     }
 
@@ -806,11 +807,11 @@ impl<'a> Grounder<'a> {
                 for arguments in self.combinations(&types) {
                     let instance = format!("{}::{}", stage_name.text, self.instance_name(&written.name.text, &arguments, "()"));
                     if let Some(limit) = limit {
-                        counters.insert(arguments.clone(), self.hidden(format!("times({instance})"), limit));
+                        counters.insert(arguments.clone(), self.hidden(format!("times({instance})"), limit, &written.name.span));
                     }
 
                     if written.kind == RuleKind::Offer {
-                        decided.insert(arguments.clone(), self.hidden(format!("decided({instance})"), 1));
+                        decided.insert(arguments.clone(), self.hidden(format!("decided({instance})"), 1, &written.name.span));
                     }
                 }
 

@@ -989,6 +989,23 @@ fn end_states_ignore_rule_counters() {
     assert_eq!(summary.end_states, vec![1]);
 }
 #[test]
+fn costly_rule_counters_get_a_hint() {
+    let source = "
+        enum 상점 { a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q }
+        start 메가톤;
+        stage 메가톤 {
+            rule 거래(상점 x) limit 1 { }
+        }
+
+        ending 끝;
+    ";
+    let (diagnostics, summary) = run(source);
+    assert_eq!(summary.unwrap().states, 1 << 17);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].level, Level::Hint);
+    assert!(diagnostics[0].message.starts_with("rule counters multiply the states by 131072x"), "{}", diagnostics[0].message);
+}
+#[test]
 fn command_line_arguments_parse() {
     let raw: Vec<String> = ["run", "a.tap", "--runs", "5", "--seed", "3", "--checkpoint", "c"].iter().map(|s| s.to_string()).collect();
     let a = parse_arguments(&raw).unwrap();

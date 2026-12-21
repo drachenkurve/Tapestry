@@ -75,6 +75,7 @@ pub struct Variable {
     // Out-of-range results stop at the bound instead of being an error.
     pub clamp: bool,
     // The declared name; every instance of an indexed declaration shares it.
+    // A hidden counter points at the name of its rule.
     pub declaration: Span,
 }
 
