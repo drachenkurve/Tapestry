@@ -13,12 +13,14 @@ tapestry [check] story.tap
 tapestry run story.tap [--runs N] [--seed SEED] [--scenario NAME]
 tapestry play story.tap [--scenario NAME]
 tapestry dot story.tap [--limit STATES] > graph.dot
+tapestry lsp
 ```
 
 - `check`: 모든 플레이를 빠짐없이 탐색합니다. 명령을 생략하면 이 명령이 실행됩니다.
 - `run`: 선택지를 균등한 확률로 골라 무작위로 플레이합니다. 플레이가 어떻게 끝났는지와 마지막 값의 범위를 출력합니다.
 - `play`: 직접 한 단계씩 진행합니다. 선택지 번호를 입력하고, `u`로 되돌리고, `0`으로 끝냅니다.
 - `dot`: 전체 상태 그래프를 GraphViz 형식으로 출력합니다. 엔딩은 이중 원으로, 막다른 길은 빨간색으로 표시합니다.
+- `lsp`: 표준 입출력으로 통신하는 언어 서버입니다. 편집기 확장이 이 명령을 실행합니다.
 
 ## 예시
 
@@ -131,6 +133,24 @@ ending 그외:                               # 조건 없음: 항상 맞습니�
 
 시나리오도 함께 탐색합니다. 시나리오에서 나온 막다른 길, 순환, 불변식 위반, 범위 오류에는 `trace: scenario <이름>`이 붙습니다. 다만 엔딩에 도달할 수 있는지는 `start`에서 시작한 플레이로만 판단합니다.
 
+## 편집기 지원
+
+`editors/vscode`에는 `tapestry lsp`를 실행하는 VS Code 확장이 있습니다.
+
+- 입력하는 동안에는 이름과 타입 오류를 보여 주고, 저장하면 전체 탐색을 돌립니다.
+- 정의로 이동, 참조 찾기, 이름 바꾸기가 `include`로 나뉜 파일 사이에서도 됩니다.
+- 개요, 자동 완성, 호버를 지원합니다.
+- 문맥 키워드를 따르는 강조를 지원합니다.
+
+```
+cargo build --release
+cd editors/vscode
+npm install
+npm run package
+code --install-extension tapestry-0.1.0.vsix
+```
+
+`target/release/tapestry`를 PATH에 두거나, 설정의 `tapestry.serverPath`에 경로를 지정하세요. 폴더 안에서 다른 파일이 `include`하지 않는 `.tap` 파일은 각각 하나의 이야기로 검사합니다.
 ## 라이선스
 
 [PolyForm Shield 1.0.0](LICENSE.md): 상업 게임 개발을 포함해 자유롭게 사용하고, 고치고, 공유할 수 있습니다. 다만 Tapestry 자체와 경쟁하는 제품은 제공할 수 없습니다.

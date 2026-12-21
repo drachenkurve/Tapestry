@@ -99,15 +99,21 @@ pub enum Item {
     Include(String, Span),
 }
 
-pub fn parse(tokens: Vec<Token>) -> Result<Vec<Item>, Diagnostic> {
-    Parser { tokens, position: 0 }.file()
+// Items plus the spans of every word that was read as a keyword, for highlighting.
+pub fn parse(tokens: Vec<Token>) -> Result<(Vec<Item>, Vec<Span>), Diagnostic> {
+    let mut parser = Parser { tokens, position: 0, keywords: Vec::new() };
+    let items = parser.file()?;
+    Ok((items, parser.keywords))
 }
+
+const DECLARATION_WORDS: [&str; 10] = ["type", "flag", "value", "define", "start", "stage", "ending", "invariant", "scenario", "include"];
 
 const DECLARATIONS: &str = "`type`, `flag`, `value`, `define`, `start`, `stage`, `ending`, `invariant`, `scenario` or `include`";
 
 struct Parser {
     tokens: Vec<Token>,
     position: usize,
+    keywords: Vec<Span>,
 }
 
 impl Parser {
@@ -165,13 +171,19 @@ impl Parser {
         hit
     }
 
+    // Only used for keywords, so a hit is recorded as one.
     fn eat_word(&mut self, word: &str) -> bool {
         let hit = self.is_word(word);
         if hit {
-            self.advance();
+            self.keyword();
         }
 
         hit
+    }
+
+    fn keyword(&mut self) {
+        let span = self.advance().span;
+        self.keywords.push(span);
     }
 
     // `all(x: T)` or `any(x: T)` starts here, as opposed to an indexed name called `all`.
@@ -265,7 +277,7 @@ impl Parser {
         Ok(Reference { stage, name, arguments, span: start..self.previous_end() })
     }
 
-    fn file(mut self) -> Result<Vec<Item>, Diagnostic> {
+    fn file(&mut self) -> Result<Vec<Item>, Diagnostic> {
         let mut items = Vec::new();
         loop {
             let token = self.advance();
@@ -274,6 +286,10 @@ impl Parser {
                 TokenKind::Word(word) => word.as_str(),
                 _ => "",
             };
+
+            if DECLARATION_WORDS.contains(&word) {
+                self.keywords.push(token.span.clone());
+            }
 
             let item = match word {
                 "type" => {
@@ -322,7 +338,7 @@ impl Parser {
                     while !self.eat_symbol("}") {
                         let fallback = self.is_word("fallback") && self.is_word_at(1, "rule");
                         if fallback {
-                            self.advance();
+                            self.keyword();
                         }
 
                         if !self.eat_word("rule") {
@@ -381,7 +397,7 @@ impl Parser {
         let name = self.name()?;
         let parameters = self.optional_parameters()?;
         let max = if self.is_word("max") && matches!(self.peek_ahead(1), TokenKind::Integer(_)) {
-            self.advance();
+            self.keyword();
             Some(self.unsigned_integer()?)
         } else {
             None
@@ -406,12 +422,12 @@ impl Parser {
     fn effect(&mut self) -> Result<Effect, Diagnostic> {
         let start = self.span().start;
         if self.is_word("goto") && self.is_name_at(1) {
-            self.advance();
+            self.keyword();
             return Ok(Effect::Goto(self.name()?));
         }
 
         if self.is_quantifier("all") {
-            self.advance();
+            self.keyword();
             self.advance();
             let parameter = self.parameter()?;
             self.expect_symbol(")")?;
@@ -420,7 +436,7 @@ impl Parser {
 
         let negated = self.is_word("not") && self.is_name_at(1);
         if negated {
-            self.advance();
+            self.keyword();
         }
 
         let target = self.reference()?;
@@ -469,13 +485,13 @@ impl Parser {
 
     fn unary(&mut self) -> Result<Expression, Diagnostic> {
         if self.is_word("not") && (self.is_name_at(1) || self.is_symbol_at(1, "(")) {
-            self.advance();
+            self.keyword();
             return Ok(Expression::Not(Box::new(self.unary()?)));
         }
 
         for (word, all) in [("all", true), ("any", false)] {
             if self.is_quantifier(word) {
-                self.advance();
+                self.keyword();
                 self.advance();
                 let parameter = self.parameter()?;
                 self.expect_symbol(")")?;
@@ -496,7 +512,7 @@ impl Parser {
         // `fired(rule) OP n` reads a rule counter, unless a variable called `fired` exists; grounding decides.
         let is_fired = self.is_word("fired") && self.is_symbol_at(1, "(");
         if is_fired {
-            self.advance();
+            self.keyword();
             self.advance();
             let target = self.reference()?;
             self.expect_symbol(")")?;

@@ -1,0 +1,91 @@
+{
+  "name": "tapestry",
+  "displayName": "Tapestry",
+  "description": "Story flow checker: diagnostics, navigation and highlighting for .tap files",
+  "version": "0.1.0",
+  "publisher": "drachenkurve",
+  "license": "SEE LICENSE IN LICENSE.md",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/drachenkurve/Tapestry"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "tapestry",
+        "aliases": [
+          "Tapestry"
+        ],
+        "extensions": [
+          ".tap"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "tapestry",
+        "scopeName": "source.tapestry",
+        "path": "./syntaxes/tapestry.tmLanguage.json"
+      }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "tapestry",
+        "scopes": {
+          "keyword": [
+            "keyword.control.tapestry"
+          ],
+          "enumMember": [
+            "variable.other.enummember.tapestry"
+          ],
+          "property": [
+            "variable.other.property.tapestry"
+          ],
+          "event": [
+            "entity.name.function.ending.tapestry"
+          ],
+          "macro": [
+            "entity.name.function.macro.tapestry"
+          ],
+          "class": [
+            "entity.name.type.class.tapestry"
+          ]
+        }
+      }
+    ],
+    "configuration": {
+      "title": "Tapestry",
+      "properties": {
+        "tapestry.serverPath": {
+          "type": "string",
+          "default": "tapestry",
+          "description": "Path to the tapestry executable; it is started as `tapestry lsp`."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "tapestry.restartServer",
+        "title": "Tapestry: Restart Language Server"
+      }
+    ]
+  },
+  "scripts": {
+    "package": "node -e \"require('fs').copyFileSync('../../LICENSE.md', 'LICENSE.md')\" && vsce package"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "^3.2.1"
+  }
+}

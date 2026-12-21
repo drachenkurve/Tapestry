@@ -13,12 +13,14 @@ tapestry [check] story.tap
 tapestry run story.tap [--runs N] [--seed SEED] [--scenario NAME]
 tapestry play story.tap [--scenario NAME]
 tapestry dot story.tap [--limit STATES] > graph.dot
+tapestry lsp
 ```
 
 - `check`: exhaustive search over every play (default command).
 - `run`: random plays, picking uniformly among the choices; prints how plays end and final value ranges.
 - `play`: step through by hand; type a choice number, `u` to undo, `0` to quit.
 - `dot`: the whole state graph for GraphViz; endings are double circles, dead ends red.
+- `lsp`: language server over standard input and output, used by the editor extension.
 
 ## Example
 
@@ -131,6 +133,24 @@ Rules:
 
 Scenarios are explored too: their dead ends, loops, invariant and range errors are reported with `trace: scenario <name>`, but only plays from `start` decide whether an ending is reachable.
 
+## Editor support
+
+`editors/vscode` holds a VS Code extension that runs `tapestry lsp`:
+
+- name and type errors while typing; the full search on save
+- go to definition, find references and rename across `include`d files
+- outline, completion, hover
+- highlighting that follows the contextual keywords
+
+```
+cargo build --release
+cd editors/vscode
+npm install
+npm run package
+code --install-extension tapestry-0.1.0.vsix
+```
+
+Put `target/release/tapestry` on `PATH`, or set `tapestry.serverPath`. In a folder, every `.tap` file that no other file includes is checked as its own story.
 ## License
 
 [PolyForm Shield 1.0.0](LICENSE.md): free to use, change and share, including for commercial games; you may not offer a product that competes with Tapestry itself.

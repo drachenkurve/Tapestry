@@ -1,23 +1,26 @@
 mod check;
 mod diagnostic;
 mod ground;
+mod index;
 mod lexer;
+mod load;
+mod lsp;
 mod model;
 mod parse;
 mod run;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use diagnostic::{Diagnostic, SourceMap};
 use model::Model;
-use parse::{Item, Span};
 
 const USAGE: &str = "usage:
   tapestry [check] <file.tap>
   tapestry run <file.tap> [--runs N] [--seed SEED] [--scenario NAME]
   tapestry play <file.tap> [--scenario NAME]
-  tapestry dot <file.tap> [--limit STATES]";
+  tapestry dot <file.tap> [--limit STATES]
+  tapestry lsp";
 
 struct Arguments {
     command: String,
@@ -31,6 +34,10 @@ struct Arguments {
 fn parse_arguments(raw: &[String]) -> Result<Arguments, String> {
     let mut words = raw.iter();
     let first = words.next().ok_or(USAGE)?;
+    if first == "lsp" {
+        return Ok(Arguments { command: first.clone(), file: String::new(), runs: 0, seed: None, scenario: None, limit: 0 });
+    }
+
     let (command, file) = if ["check", "run", "play", "dot"].contains(&first.as_str()) {
         (first.clone(), words.next().ok_or(USAGE)?.clone())
     } else {
@@ -62,6 +69,15 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    if arguments.command == "lsp" {
+        if let Err(error) = lsp::serve() {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+
+        return ExitCode::SUCCESS;
+    }
 
     let mut map = SourceMap::default();
     let model = match load(Path::new(&arguments.file), &mut map) {
@@ -124,39 +140,9 @@ fn report(diagnostics: &[Diagnostic], map: &SourceMap) {
 }
 
 fn load(path: &Path, map: &mut SourceMap) -> Result<Model, Vec<Diagnostic>> {
-    let mut items = Vec::new();
-    load_file(path, None, map, &mut Vec::new(), &mut items).map_err(|d| vec![d])?;
-    ground::ground(&items)
+    let loaded = load::load(path, map, &load::read_disk).map_err(|d| vec![d])?;
+    ground::ground(&loaded.items)
 }
-
-// Reads one file and splices its `include`s in place, so declaration order is kept.
-fn load_file(path: &Path, from: Option<Span>, map: &mut SourceMap, stack: &mut Vec<PathBuf>, items: &mut Vec<Item>) -> Result<(), Diagnostic> {
-    let at = from.unwrap_or(0..0);
-    let raw = std::fs::read_to_string(path).map_err(|error| Diagnostic::error(format!("cannot read `{}`: {error}", path.display()), at.clone(), "here"))?;
-    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if stack.contains(&canonical) {
-        return Err(Diagnostic::error(format!("`{}` includes itself", path.display()), at, "include cycle"));
-    }
-
-    // Notepad saves UTF-8 with a byte order mark.
-    let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_string();
-    let base = map.add(path.display().to_string(), text.clone());
-    let parsed = parse::parse(lexer::tokenize(&text, base)?)?;
-    stack.push(canonical);
-    for item in parsed {
-        if let Item::Include(relative, span) = item {
-            let next = path.parent().unwrap_or(Path::new(".")).join(relative);
-            load_file(&next, Some(span), map, stack, items)?;
-            continue;
-        }
-
-        items.push(item);
-    }
-
-    stack.pop();
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

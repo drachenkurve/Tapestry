@@ -1,0 +1,37 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Tapestry",
+  "scopeName": "source.tapestry",
+  "comment": "Keywords are contextual, so only comments, strings, numbers, operators and declaration words at the start of a line are colored here; the language server colors the rest.",
+  "patterns": [
+    { "include": "#comment" },
+    { "include": "#string" },
+    { "include": "#declaration" },
+    { "include": "#number" },
+    { "include": "#operator" }
+  ],
+  "repository": {
+    "comment": {
+      "name": "comment.line.number-sign.tapestry",
+      "match": "#.*$"
+    },
+    "string": {
+      "name": "string.quoted.double.tapestry",
+      "match": "\"[^\"\\n]*\""
+    },
+    "declaration": {
+      "match": "^\\s*(type|flag|value|define|start|stage|ending|invariant|scenario|include)(?=\\s)",
+      "captures": {
+        "1": { "name": "keyword.control.tapestry" }
+      }
+    },
+    "number": {
+      "name": "constant.numeric.tapestry",
+      "match": "\\b\\d+\\b"
+    },
+    "operator": {
+      "name": "keyword.operator.tapestry",
+      "match": "->|\\.\\.|==|!=|>=|<=|[+\\-=<>]"
+    }
+  }
+}

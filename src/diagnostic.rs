@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 use unicode_width::UnicodeWidthChar;
 
@@ -19,7 +20,7 @@ pub struct Diagnostic {
 }
 
 pub struct Source {
-    pub path: String,
+    pub path: PathBuf,
     pub text: String,
     pub base: usize,
 }
@@ -31,14 +32,48 @@ pub struct SourceMap {
 }
 
 impl SourceMap {
-    pub fn add(&mut self, path: impl Into<String>, text: impl Into<String>) -> usize {
+    pub fn add(&mut self, path: &Path, text: impl Into<String>) -> usize {
         let base = self.files.last().map_or(0, |file| file.base + file.text.len() + 1);
-        self.files.push(Source { path: path.into(), text: text.into(), base });
+        self.files.push(Source { path: path.to_path_buf(), text: text.into(), base });
         base
     }
 
-    fn locate(&self, position: usize) -> Option<&Source> {
-        self.files.iter().rev().find(|file| file.base <= position).or(self.files.first())
+    pub fn file_of(&self, offset: usize) -> Option<usize> {
+        self.files.iter().rposition(|file| file.base <= offset).or(if self.files.is_empty() { None } else { Some(0) })
+    }
+
+    fn locate(&self, offset: usize) -> Option<&Source> {
+        self.file_of(offset).map(|i| &self.files[i])
+    }
+
+    // File index, zero-based line and UTF-16 column, as the Language Server Protocol counts them.
+    pub fn position(&self, offset: usize) -> Option<(usize, u32, u32)> {
+        let index = self.file_of(offset)?;
+        let file = &self.files[index];
+        let local = offset.saturating_sub(file.base).min(file.text.len());
+        let line_start = file.text[..local].rfind('\n').map_or(0, |i| i + 1);
+        let line = file.text[..local].matches('\n').count();
+        let column = file.text[line_start..local].encode_utf16().count();
+        Some((index, line as u32, column as u32))
+    }
+
+    // Inverse of `position`; past the end of a line it clamps to the line end.
+    pub fn offset(&self, file: usize, line: u32, character: u32) -> usize {
+        let source = &self.files[file];
+        let text = source.text.as_str();
+        let line_start = if line == 0 { 0 } else { text.match_indices('\n').nth(line as usize - 1).map_or(text.len(), |(i, _)| i + 1) };
+        let mut units = 0;
+        let mut local = line_start;
+        for c in text[line_start..].chars() {
+            if c == '\n' || units >= character as usize {
+                break;
+            }
+
+            units += c.len_utf16();
+            local += c.len_utf8();
+        }
+
+        source.base + local
     }
 }
 
@@ -83,7 +118,7 @@ impl Diagnostic {
         let carets = display_width(&text[start..end]).max(1);
         let gutter = " ".repeat(line_number.to_string().len());
 
-        let mut out = format!("{level}: {}\n{gutter}--> {}:{line_number}:{column}\n{gutter} |\n", self.message, file.path);
+        let mut out = format!("{level}: {}\n{gutter}--> {}:{line_number}:{column}\n{gutter} |\n", self.message, file.path.display());
         out += &format!("{line_number} | {}\n", line.replace('\t', "    "));
         out += &format!("{gutter} | {}{} {}\n", " ".repeat(padding), "^".repeat(carets), self.label);
         for note in &self.notes {
