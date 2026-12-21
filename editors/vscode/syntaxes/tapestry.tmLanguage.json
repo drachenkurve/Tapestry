@@ -12,15 +12,17 @@
   ],
   "repository": {
     "comment": {
-      "name": "comment.line.number-sign.tapestry",
-      "match": "#.*$"
+      "patterns": [
+        { "name": "comment.line.double-slash.tapestry", "match": "//.*$" },
+        { "name": "comment.block.tapestry", "begin": "/\\*", "end": "\\*/" }
+      ]
     },
     "string": {
       "name": "string.quoted.double.tapestry",
       "match": "\"[^\"\\n]*\""
     },
     "declaration": {
-      "match": "^\\s*(type|flag|value|number|define|start|stage|ending|invariant|scenario|include)(?=\\s)",
+      "match": "^\\s*(import|enum|bool|int|const|start|stage|ending|assert|checkpoint)(?=\\s|\\()",
       "captures": {
         "1": { "name": "keyword.control.tapestry" }
       }
@@ -31,7 +33,7 @@
     },
     "operator": {
       "name": "keyword.operator.tapestry",
-      "match": "->|\\.\\.|==|!=|>=|<=|[+\\-=<>]"
+      "match": "\\.\\.|::|==|!=|>=|<=|\\+=|-=|&&|\\|\\||[!+\\-=<>]"
     }
   }
 }
