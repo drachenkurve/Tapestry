@@ -268,6 +268,11 @@ Diagnostics use the four levels of the Language Server Protocol.
 - warning: variable is never read (read it in an `assert` if it is only a marker)
 - information: why an ending is unreachable (a part that never holds when a play ends, or parts that never hold together)
 - hint: an earlier ending always matches first
+- hint: rule counters multiply the states (at least 4 times, in a search of 100,000 states or more), with the rules that cost the most
+
+A `limit` that nothing else reads often changes nothing but the number of states.
+So the search first leaves those counters out, and brings back the ones that turn out to matter (counterexample-guided abstraction refinement).
+The results are the same as with every counter kept; only the printed number of states is smaller.
 
 Checkpoints are explored too: their dead ends, loops, `always` and range errors are reported with `trace: checkpoint <name>`, but only plays from `start` decide whether an ending is reachable.
 
