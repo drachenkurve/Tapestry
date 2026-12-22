@@ -287,6 +287,24 @@ It also forgets a variable once nothing later can read it, so plays that differ 
 
 Checkpoints are explored too, for what breaks a play: their dead ends, loops and range errors are reported with `trace: checkpoint <name>`.
 
+## Performance
+
+Measured with `tapestry check` on Windows 11, on a Ryzen 7 5800H (8 cores, 16 threads) with 32 GB of memory.
+Each story has 5, 6 or 7 independent `int(0..9)` variables, each raised by a rule of its own, so it has 10^5, 10^6 or 10^7 states.
+Times are the median of five runs, start of the program included.
+
+| Threads \ states | 100,000 | 1,000,000 | 10,000,000 |
+| ---: | ---: | ---: | ---: |
+| 1 | 0.07 s | 0.90 s | 13.27 s |
+| 2 | 0.07 s | 0.63 s | 9.37 s |
+| 4 | 0.07 s | 0.48 s | 6.00 s |
+| 8 | 0.08 s | 0.38 s | 4.39 s |
+| 16 | 0.09 s | 0.42 s | 4.36 s |
+| Peak memory, any number of threads | 16 MB | 83 MB | 599 MB |
+
+A search stops with an error above 10,000,000 states.
+Every independent flag doubles the states, so 24 of them (2^24 states) are already too many.
+
 ## Editor support
 
 `editors/vscode` holds a VS Code extension that runs `tapestry lsp`:
