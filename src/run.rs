@@ -167,9 +167,9 @@ pub fn play(model: &Model, checkpoint: usize, input: &mut impl BufRead, output: 
 // The full state graph in GraphViz format; endings are double circles, dead ends red.
 pub fn dot(model: &Model, limit: usize) -> Result<String, String> {
     let (mut terminal, mut edges) = (Vec::new(), Vec::new());
-    let graph = explore(model, limit, |at, _, choices, _| {
+    let graph = explore(model, &vec![false; model.variables.len()], limit, |at, _, choices, _, _| {
         terminal.push(choices.is_empty());
-        edges.extend(choices.iter().filter_map(|(rule, next)| next.as_ref().ok().map(|&to| (at, to, *rule))));
+        edges.extend(choices.iter().filter_map(|(rule, _, next)| next.as_ref().ok().map(|&to| (at, to, *rule))));
     });
     if graph.truncated {
         return Err(format!("more than {limit} states; narrow the model or raise --limit"));

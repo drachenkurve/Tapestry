@@ -19,6 +19,17 @@ impl Number {
             Number::Count(conditions) => conditions.iter().filter(|c| c.evaluate(state)).count() as i64,
         }
     }
+
+    // The value, or None when it reads a masked variable, whose value the abstract state does not know.
+    pub fn evaluate_masked(&self, state: &[i64], mask: &[bool]) -> Option<i64> {
+        match self {
+            Number::Constant(n) => Some(*n),
+            Number::Variable(variable) if mask[*variable] => None,
+            Number::Variable(variable) => Some(state[variable + 1]),
+            Number::Sum(terms) => terms.iter().map(|(sign, term)| term.evaluate_masked(state, mask).map(|v| sign * v)).sum(),
+            Number::Count(conditions) => conditions.iter().map(|c| c.evaluate_masked(state, mask)).try_fold(0, |n, c| c.map(|c| n + i64::from(c))),
+        }
+    }
 }
 
 // A grounded condition; parameters and consts are already expanded.
@@ -41,6 +52,31 @@ impl Condition {
             Condition::Not(inner) => !inner.evaluate(state),
             Condition::And(parts) => parts.iter().all(|c| c.evaluate(state)),
             Condition::Or(parts) => parts.iter().any(|c| c.evaluate(state)),
+        }
+    }
+
+    fn decide(parts: &[Condition], state: &[i64], mask: &[bool], deciding: bool) -> Option<bool> {
+        let mut unknown = false;
+        for part in parts {
+            match part.evaluate_masked(state, mask) {
+                Some(value) if value == deciding => return Some(deciding),
+                Some(_) => {}
+                None => unknown = true,
+            }
+        }
+
+        if unknown { None } else { Some(!deciding) }
+    }
+
+    // Three-valued: None when the answer depends on a masked variable.
+    pub fn evaluate_masked(&self, state: &[i64], mask: &[bool]) -> Option<bool> {
+        match self {
+            Condition::Compare(left, operator, right) => Some(operator.evaluate(left.evaluate_masked(state, mask)?, right.evaluate_masked(state, mask)?)),
+            Condition::Not(inner) => inner.evaluate_masked(state, mask).map(|b| !b),
+            // `&&`: one false part decides; otherwise an unknown part leaves it unknown. `||` the same with true.
+            Condition::And(parts) => Self::decide(parts, state, mask, false),
+            Condition::Or(parts) => Self::decide(parts, state, mask, true),
+            _ => Some(self.evaluate(state)),
         }
     }
 }
@@ -198,7 +234,68 @@ pub struct Step {
     pub next: Result<State, RangeError>,
 }
 
+// A choice in an abstract state, where masked counters are unknown.
+pub struct MaskedStep {
+    pub rule: usize,
+    // Taken in every real state behind this abstract one; otherwise only in some.
+    pub sure: bool,
+    pub next: Result<State, RangeError>,
+}
+
 impl Model {
+    // What `rule` does in a real state if it is one of `steps`' choices there; None when it is not.
+    pub fn step(&self, state: &State, rule: usize) -> Option<Result<State, RangeError>> {
+        let stage = &self.stages[state[0] as usize];
+        let holds = |r: &usize| self.rules[*r].condition.evaluate(state);
+        let applies = holds(&rule) && (stage.rules.contains(&rule) || (stage.fallback.contains(&rule) && !stage.rules.iter().any(holds)));
+        applies.then(|| self.apply(&self.rules[rule].changes, state))
+    }
+
+    // `steps` over an abstract state: masked variables are unknown and stay at their start value.
+    // The flag is true when a real state behind this one may have no choice that stays in range, so may stop, while this one cannot tell.
+    pub fn masked_steps(&self, state: &State, mask: &[bool]) -> (Vec<MaskedStep>, bool) {
+        let stage = &self.stages[state[0] as usize];
+        let judge = |rules: &[usize]| -> Vec<(usize, Option<bool>)> {
+            rules.iter().map(|&rule| (rule, self.rules[rule].condition.evaluate_masked(state, mask))).filter(|(_, holds)| *holds != Some(false)).collect()
+        };
+
+        // A masked variable keeps its value: the abstract state does not track it.
+        let step = |&(rule, holds): &(usize, Option<bool>), sure: bool| {
+            let next = self.apply(&self.rules[rule].changes, state).map(|mut next| {
+                mask.iter().enumerate().filter(|(_, masked)| **masked).for_each(|(v, _)| next[v + 1] = state[v + 1]);
+                next
+            });
+            MaskedStep { rule, sure: sure && holds == Some(true), next }
+        };
+
+        // A real state takes the sure choices and some of the unsure ones; it stops when none of those stays in range.
+        // So it may stop exactly when the sure choices all go out of range and some unsure choice could be what is left.
+        let may_stop = |steps: &[MaskedStep]| steps.iter().any(|s| !s.sure) && !steps.iter().any(|s| s.sure && s.next.is_ok());
+
+        let main = judge(&stage.rules);
+        if main.iter().any(|(_, holds)| *holds == Some(true)) {
+            let steps: Vec<MaskedStep> = main.iter().map(|c| step(c, true)).collect();
+            let maybe_stop = may_stop(&steps);
+            return (steps, maybe_stop);
+        }
+
+        // No main rule surely applies: fallback rules surely apply only when every main rule surely does not.
+        let fallback = judge(&stage.fallback);
+        let fallback_steps: Vec<MaskedStep> = fallback.iter().map(|c| step(c, main.is_empty())).collect();
+        if main.is_empty() {
+            let maybe_stop = may_stop(&fallback_steps);
+            return (fallback_steps, maybe_stop);
+        }
+
+        // Some main rules may apply. A real state stops if those that do all go out of range,
+        // or if none does and no fallback rule surely holds and stays in range.
+        let mut out: Vec<MaskedStep> = main.iter().map(|c| step(c, true)).collect();
+        let fallback_holds = fallback.iter().zip(&fallback_steps).any(|((_, holds), s)| *holds == Some(true) && s.next.is_ok());
+        let maybe_stop = out.iter().any(|s| s.next.is_err()) || !fallback_holds;
+        out.extend(fallback_steps);
+        (out, maybe_stop)
+    }
+
     // Choices from a state: the stage's rules that apply, or its fallback rules when none do.
     pub fn steps(&self, state: &State) -> Vec<Step> {
         let stage = &self.stages[state[0] as usize];

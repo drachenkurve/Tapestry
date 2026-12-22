@@ -15,6 +15,12 @@ fn run(source: &str) -> (Vec<Diagnostic>, Option<check::Summary>) {
     match model(source).1 {
         Ok(model) => {
             let (diagnostics, summary) = check::check(&model);
+
+            // Every test also checks that the abstraction changes nothing but the number of states searched.
+            let (plain, plain_summary) = check::check_unmasked(&model);
+            let headline = |list: &[Diagnostic]| list.iter().filter(|d| !d.message.starts_with("rule counters multiply")).map(|d| (d.level, d.message.clone())).collect::<Vec<_>>();
+            assert_eq!(headline(&diagnostics), headline(&plain), "abstraction changed the diagnostics");
+            assert_eq!((&summary.reached, &summary.end_states), (&plain_summary.reached, &plain_summary.end_states), "abstraction changed the endings");
             (diagnostics, Some(summary))
         }
         Err(diagnostics) => (diagnostics, None),
@@ -1004,6 +1010,160 @@ fn costly_rule_counters_get_a_hint() {
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     assert_eq!(diagnostics[0].level, Level::Hint);
     assert!(diagnostics[0].message.starts_with("rule counters multiply the states by 131072x"), "{}", diagnostics[0].message);
+}
+#[test]
+fn abstraction_drops_counters_that_change_nothing() {
+    let source = "
+        enum 상점 { a, b, c, d, e }
+        int(0..3) 시간 = 0;
+        start 낮;
+        stage 낮 {
+            rule 고물 requires 시간 < 3 { 시간 += 1; }
+            rule 거래(상점 x) limit 1 requires 시간 < 3 { 시간 += 1; }
+            default rule 저녁 { move 밤; }
+        }
+
+        stage 밤 { }
+        ending 끝;
+    ";
+    let (diagnostics, summary) = run(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(summary.unwrap().states, 5);
+    assert!(check::check_unmasked(&model(source).1.unwrap()).1.states > 5);
+}
+#[test]
+fn abstraction_keeps_a_limit_that_bounds_a_value() {
+    let source = "
+        int(0..10) 캡 = 0;
+        start 메가톤;
+        stage 메가톤 {
+            rule 약탈 limit 3 { 캡 += 1; }
+            rule 떠나기 { move 끝; }
+        }
+
+        stage 끝 { }
+        ending 부자 requires 캡 == 3;
+        ending 그_외;
+    ";
+    let (diagnostics, summary) = run(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let summary = summary.unwrap();
+    assert_eq!(summary.reached, vec!["부자", "그_외"]);
+    assert_eq!(summary.states, check::check_unmasked(&model(source).1.unwrap()).1.states);
+}
+// A small random story: limits, defaults, offers, a parameterized rule, `times` reads, `if`, a checkpoint and asserts.
+fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
+    let mut pick = |n: u64| random(n) as usize;
+    let numbers = ["a", "b"];
+    let condition = |pick: &mut dyn FnMut(u64) -> usize, limited: &[String]| -> String {
+        match pick(7) {
+            0 | 1 => format!("{} < {}", numbers[pick(2)], pick(4) + 1),
+            2 => format!("{} >= {}", numbers[pick(2)], pick(3) + 1),
+            3 => "f".to_string(),
+            4 => "!f".to_string(),
+            5 if !limited.is_empty() => format!("times({}) {} {}", limited[pick(limited.len() as u64)], ["==", "<", ">="][pick(3)], pick(2)),
+            _ => format!("a + b <= {}", pick(5) + 1),
+        }
+    };
+
+    let mut out = String::from("enum 상점 { p, q, r }\nint(0..4) a = 0;\nint(0..4) b = 0 clamp;\nbool f = false;\nstart s0;\n");
+    let mut limited: Vec<String> = Vec::new();
+    let mut names = Vec::new();
+    for stage in 0..2 {
+        out += &format!("stage s{stage} {{\n");
+        for rule in 0..pick(4) + 2 {
+            let name = format!("r{stage}_{rule}");
+            let kind = match pick(8) {
+                0 => "default ",
+                1 => "offer ",
+                _ => "",
+            };
+
+            let parameter = kind.is_empty() && pick(5) == 0;
+            let limit = kind != "offer " && pick(2) == 0;
+            let mut head = format!("    {kind}rule {name}{}", if parameter { "(상점 x)" } else { "" });
+            if limit {
+                head += &format!(" limit {}", pick(3) + 1);
+            }
+
+            if pick(3) > 0 {
+                head += &format!(" requires {}", condition(&mut pick, &limited));
+            }
+
+            let mut body = Vec::new();
+            for _ in 0..pick(3) + 1 {
+                body.push(match pick(6) {
+                    0 => format!("{} += 1;", numbers[pick(2)]),
+                    1 => format!("{} -= 1;", numbers[pick(2)]),
+                    2 => "f = !f;".to_string(),
+                    3 => format!("if ({}) {{ a += 1; }} else {{ b += 1; }}", condition(&mut pick, &limited)),
+                    _ => format!("{} += 1;", numbers[pick(2)]),
+                });
+            }
+
+            if pick(3) == 0 {
+                body.push(format!("move s{};", stage + 1 + pick(2 - stage as u64)));
+            }
+
+            out += &format!("{head} {{ {} }}\n", body.join(" "));
+            if limit && !parameter {
+                limited.push(name.clone());
+            }
+
+            names.push(format!("s{stage}::{name}"));
+        }
+
+        out += "}\n";
+    }
+
+    out += "stage s2 { }\n";
+    if pick(3) == 0 {
+        out += "checkpoint c { a = 2; move s1; }\n";
+    }
+
+    out += &format!("ending e1 requires {};\nending e2 requires {};\n", condition(&mut pick, &[]), condition(&mut pick, &[]));
+    if pick(2) == 0 {
+        out += "ending e3;\n";
+    }
+
+    out += &format!("assert x1: always({});\n", condition(&mut pick, &limited));
+    out += &format!("assert x2: sometimes({});\n", condition(&mut pick, &limited));
+    out += &format!("assert x3: fires({}) || !reachable(e1);\n", names[pick(names.len() as u64)]);
+    out
+}
+
+// Run with `cargo test --release -- --ignored` after changing the abstraction; `TAPESTRY_SEED` picks other stories.
+#[test]
+#[ignore]
+fn abstraction_matches_the_plain_search_on_random_stories() {
+    let mut seed: u64 = std::env::var("TAPESTRY_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0x9E37_79B9_7F4A_7C15);
+    let mut random = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+
+    let (mut checked, mut smaller) = (0, 0);
+    for case in 0..3000 {
+        let source = random_story(&mut random);
+        let Ok(model) = model(&source).1 else {
+            continue;
+        };
+
+        let (diagnostics, summary) = check::check(&model);
+        let (plain, plain_summary) = check::check_unmasked(&model);
+        // The state count hint differs by design: the abstraction searches fewer states.
+        let headline = |list: &[Diagnostic]| list.iter().filter(|d| !d.message.starts_with("rule counters multiply")).map(|d| (d.level, d.message.clone())).collect::<Vec<_>>();
+        assert_eq!(headline(&diagnostics), headline(&plain), "case {case}:\n{source}");
+        assert_eq!((&summary.reached, &summary.end_states), (&plain_summary.reached, &plain_summary.end_states), "case {case}:\n{source}");
+        checked += 1;
+        smaller += usize::from(summary.states < plain_summary.states);
+    }
+
+    println!("{checked} stories checked, {smaller} searched fewer states");
+    assert!(checked > 1000, "only {checked} stories were valid");
+    assert!(smaller > 50, "the abstraction helped in only {smaller} stories");
 }
 #[test]
 fn command_line_arguments_parse() {
