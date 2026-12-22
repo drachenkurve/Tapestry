@@ -639,7 +639,7 @@ impl Parser {
         } else {
             let n = &target.name.text;
             let hint = match self.peek() {
-                TokenKind::Symbol("+" | "-") => format!("write `{n} += ...` or `{n} -= ...`"),
+                TokenKind::Symbol("+" | "-" | "++" | "--") => format!("write `{n} += ...` or `{n} -= ...`"),
                 _ => format!("write `{n} = true;` or `{n} = ...;`"),
             };
 
@@ -651,23 +651,17 @@ impl Parser {
         Ok(Statement::Assign(target, assignment, span))
     }
 
-    fn starts_numeric(&self) -> bool {
-        self.starts_term(0) || (self.is_symbol("-") && self.starts_term(1))
-    }
-
     fn starts_term(&self, n: usize) -> bool {
-        self.is_symbol_at(n, "(") || matches!(self.peek_ahead(n), TokenKind::Word(_) | TokenKind::Integer(_))
+        match self.peek_ahead(n) {
+            TokenKind::Word(_) | TokenKind::Integer(_) | TokenKind::Symbol("(") => true,
+            TokenKind::Symbol("-") => self.starts_term(n + 1),
+            _ => false,
+        }
     }
 
-    // `a + b - 3`; a leading `-` negates the first term.
+    // `a + b - 3`.
     fn numeric(&mut self) -> Result<Numeric, Diagnostic> {
         let start = self.span().start;
-        if self.is_symbol("-") && self.starts_term(1) {
-            self.advance();
-            let terms = self.term(-1)?;
-            return self.addends(start, terms);
-        }
-
         let terms = self.term(1)?;
         self.addends(start, terms)
     }
@@ -696,8 +690,12 @@ impl Parser {
         Ok(Numeric { terms, span: start..self.previous_end() })
     }
 
-    // `sign` times one term; a parenthesized numeric gives all of its terms.
+    // `sign` times one term, which may have a `-` in front; a parenthesized numeric gives all of its terms.
     fn term(&mut self, sign: i64) -> Result<Vec<(i64, Term)>, Diagnostic> {
+        if self.eat_symbol("-") {
+            return self.term(-sign);
+        }
+
         if self.eat_symbol("(") {
             let inner = self.numeric()?;
             self.expect_symbol(")")?;
@@ -798,7 +796,7 @@ impl Parser {
             };
 
             self.addends(start, terms)?
-        } else if self.starts_numeric() {
+        } else if self.starts_term(0) {
             self.numeric()?
         } else {
             return Err(self.unexpected("a condition"));

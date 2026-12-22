@@ -70,7 +70,7 @@ error: dead end: no rule applies and no ending matches
 타입은 암묵적으로 변환되지 않습니다. 조건은 `bool`이어야 하고, 산술에는 `int`만 쓸 수 있으며, enum은 같은 enum끼리만 비교합니다.
 연산자도 C 스타일입니다. 논리 연산은 `!`, `&&`, `||`, 비교는 `==`, `!=`, `<`, `<=`, `>`, `>=`, 산술은 `+`, `-`를 씁니다.
 묶이는 순서도 C++과 같습니다. 먼저 묶이는 것부터 `!`, `+`와 `-`, 비교, `&&`, `||` 순서이고, 어디서든 `( )`로 묶을 수 있습니다.
-`int`는 32비트 C++ `int`와 같은 범위의 정수이고, 평범한 십진수로 씁니다.
+`int`는 32비트 C++ `int`와 같은 범위의 정수이고, 평범한 십진수로 씁니다. `++`, `--`, `*`, `/`는 없습니다.
 `float`는 없습니다. 비율은 `int(0..100) 확률 = 50;`처럼 정수로 씁니다.
 
 모든 기능을 한 번씩 쓰는 예시입니다.
@@ -209,8 +209,9 @@ comparison  = "stage" ( "==" | "!=" ) name
             | numeric ;
 operator    = "==" | "!=" | ">=" | "<=" | ">" | "<" ;
 
-numeric     = [ "-" ] term { ( "+" | "-" ) term } ;
-term        = integer
+numeric     = term { ( "+" | "-" ) term } ;
+term        = "-" term
+            | integer
             | reference
             | "times" "(" reference ")"
             | "count" "(" name name ")" operand

@@ -1102,6 +1102,8 @@ fn parentheses_group_numbers_anywhere() {
         "-(캡 - 4) == 1",
         "((캡)) == (셋)",
         "sum(동료 x) (호감[x] - 1) == 2",
+        "sum(동료 x) -호감[x] == -4",
+        "캡 - -1 == 4 && 캡 + -1 == 2 && - -캡 == 3 && 5 - (-캡) == 8",
         "((캡 + 1) >= 4 && (캡 >= 3))",
     ] {
         assert!(holds(condition), "{condition}");

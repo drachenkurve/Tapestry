@@ -2,7 +2,8 @@ use crate::diagnostic::Diagnostic;
 use crate::parse::Span;
 
 // Two-character symbols come first so `+=` wins over `+`, `::` over `:` and `!=` over `!`.
-const SYMBOLS: [&str; 25] = ["..", "::", ">=", "<=", "==", "!=", "&&", "||", "+=", "-=", "{", "}", "(", ")", "[", "]", ":", ";", ",", "+", "-", "=", ">", "<", "!"];
+// `++` and `--` are in no grammar; as symbols of their own they are errors, as a C++ reader expects, not two signs.
+const SYMBOLS: [&str; 27] = ["..", "::", "++", "--", ">=", "<=", "==", "!=", "&&", "||", "+=", "-=", "{", "}", "(", ")", "[", "]", ":", ";", ",", "+", "-", "=", ">", "<", "!"];
 
 // An `int` holds what a 32-bit C++ `int` does, so sums of them cannot overflow the 64 bits they are computed in.
 pub const INT: std::ops::RangeInclusive<i64> = i32::MIN as i64..=i32::MAX as i64;
