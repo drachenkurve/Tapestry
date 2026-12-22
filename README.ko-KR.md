@@ -256,6 +256,7 @@ claim       = "!" claim
 - 스테이지는 Holloway의 atomic section 역할도 합니다. 현재 스테이지의 규칙만 발동할 수 있기 때문입니다.
 - 사이드 퀘스트 게이트("A 이후에 열리고 B 이후에 닫힌다")는 bool이나 `times`에 대한 조건으로 씁니다.
 - 이야기에 대한 판정은 모두 `start`에서 시작한 플레이만 봅니다. `always`, `sometimes`, `reachable`, `fires`와 "도달 불가", "발동하지 않음" 진단이 여기에 해당합니다. 그래서 `always(x)`는 `!sometimes(!x)`와 같습니다.
+- `offer rule`을 거절한 것은 발동으로 치지 않습니다. `fires`와 `times` 모두 그렇습니다.
 - `assert`에 이름이 나온 규칙과 엔딩은 assert가 판정합니다. 그래서 "발동하지 않음"이나 "도달 불가" 진단을 따로 내지 않습니다.
 
 ## 검사 항목

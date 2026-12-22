@@ -1164,6 +1164,19 @@ fn claims_about_the_story_ignore_checkpoints() {
 }
 
 #[test]
+fn declining_an_offer_is_not_firing_it() {
+    // Accepting always goes out of range, so the deal can only be declined.
+    let source = "
+        int(0..1) 캡 = 1;
+        start 메가톤;
+        stage 메가톤 { offer rule 거래 { 캡 += 1; } }
+        ending 끝 requires 캡 == 1;
+        assert 거래는_없다: !fires(거래) && always(times(거래) == 0);
+    ";
+    assert_eq!(messages(source), ["`캡` goes out of range 0..1"]);
+}
+
+#[test]
 fn clamp_goes_before_int_only() {
     assert_eq!(messages("clamp bool 떠남 = false;"), ["expected `int` after `clamp`, found `bool`"]);
     assert_eq!(messages("int(0..3) 캡 = 0 clamp;"), ["expected `;`, found `clamp`"]);

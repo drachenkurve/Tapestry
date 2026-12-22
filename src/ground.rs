@@ -897,7 +897,7 @@ impl<'a> Grounder<'a> {
                     changes.push(decide.clone());
 
                     // Declining has the same condition and only marks the offer as decided.
-                    let declined = Rule { name: format!("{name}, declined"), schema, stage, condition: condition.clone(), changes: vec![decide], weight };
+                    let declined = Rule { name: format!("{name}, declined"), schema, stage, condition: condition.clone(), changes: vec![decide], weight, declines: true };
                     self.stages[stage].rules.push(rules.len());
                     rules.push(declined);
                 }
@@ -909,7 +909,7 @@ impl<'a> Grounder<'a> {
                     self.stages[stage].rules.push(index);
                 }
 
-                rules.push(Rule { name, schema, stage, condition, changes, weight });
+                rules.push(Rule { name, schema, stage, condition, changes, weight, declines: false });
             }
         }
 

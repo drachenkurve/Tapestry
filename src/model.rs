@@ -138,6 +138,8 @@ pub struct Rule {
     pub condition: Condition,
     pub changes: Vec<Change>,
     pub weight: u32,
+    // The choice that turns an offer down, which does not count as the offer firing.
+    pub declines: bool,
 }
 
 #[derive(Debug)]

@@ -284,7 +284,7 @@ fn check_masked(model: &Model, mask: &[bool], owners: &[Option<usize>]) -> Resul
 
         for (rule, _, next) in choices {
             let schema = model.rules[*rule].schema;
-            if from_start {
+            if from_start && !model.rules[*rule].declines {
                 findings.applied[schema].get_or_insert((at, *rule, next.is_ok()));
                 if next.is_ok() {
                     findings.fired[schema].get_or_insert((at, *rule));

@@ -256,6 +256,7 @@ The syntax looks like C++, but a rule is not a function that something calls: it
 - Stages also serve as Holloway's atomic sections: only the current stage's rules can fire.
 - Side-quest gates ("opens after A, closes after B") are conditions on bools or `times`.
 - Every claim about the story looks only at plays from `start`: `always`, `sometimes`, `reachable`, `fires`, and the "unreachable" and "never fires" diagnostics. So `always(x)` is the same as `!sometimes(!x)`.
+- Declining an `offer rule` does not count as firing it, in `fires` or in `times`.
 - A rule or ending named in an `assert` is left to the assert: it gets no "never fires" or "unreachable" diagnostic of its own.
 
 ## Checks
