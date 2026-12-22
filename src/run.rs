@@ -178,14 +178,14 @@ pub fn dot(model: &Model, limit: usize) -> Result<String, String> {
     let escape = |text: &str| text.replace('"', "\\\"");
     let mut out = String::from("digraph tapestry {\n  node [shape=box, fontsize=10];\n");
     for (i, state) in graph.states.iter().enumerate() {
-        let style = match (terminal[i], model.ending(state)) {
+        let style = match (terminal[i], model.ending(&state)) {
             (true, Some(ending)) => format!(", shape=doublecircle, xlabel=\"{}\"", escape(&model.endings[ending].name)),
             (true, None) => ", color=red".to_string(),
             _ => String::new(),
         };
 
         let root = if graph.parent[i].is_none() { ", penwidth=2" } else { "" };
-        out += &format!("  s{i} [label=\"{}\"{style}{root}];\n", escape(&model.describe_state(state)));
+        out += &format!("  s{i} [label=\"{}\"{style}{root}];\n", escape(&model.describe_state(&state)));
     }
 
     for &(from, to, rule) in &edges {

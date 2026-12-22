@@ -1,9 +1,10 @@
-use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::collections::HashSet;
+use std::hash::Hasher;
 
 use crate::diagnostic::Diagnostic;
 use crate::model::{Change, Check, Condition, Model, Number, RangeError, State, ValueKind};
 use crate::parse::Span;
+use crate::store::{FxBuild, FxHasher, States};
 
 // Stops the search before memory runs out on a model that is too loose.
 const STATE_LIMIT: usize = 2_000_000;
@@ -23,48 +24,16 @@ pub type Choices = [(usize, bool, Result<usize, RangeError>)];
 // An abstract state is a real one with the masked counters left out; with nothing masked the two are the same.
 // Edges are not kept: callers collect what they need from the choices they visit.
 pub struct Graph {
-    pub states: Vec<State>,
+    pub states: States,
     pub parent: Vec<Option<(usize, usize)>>,
     pub root: Vec<usize>,
     pub truncated: bool,
     // The masked counters of a real state behind each abstract one, reached by playing its search path with real counters.
-    // With nothing masked these are empty: the abstract state is the real one.
-    pub real: Vec<Vec<i64>>,
+    // One array for all states, each with as many counters as are masked; with nothing masked the abstract state is the real one.
+    pub real: Vec<i64>,
     // The abstract state where a step that found a new state could not be played for real; the search stops there.
     pub undecided: Option<usize>,
 }
-
-// FxHash: states are small integer vectors from our own model, so a fast non-keyed hash is enough.
-#[derive(Default, Clone, Copy)]
-struct FxHasher(u64);
-
-impl Hasher for FxHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks(8) {
-            let mut word = [0; 8];
-            word[..chunk.len()].copy_from_slice(chunk);
-            self.write_u64(u64::from_le_bytes(word));
-        }
-    }
-
-    fn write_u64(&mut self, value: u64) {
-        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
-    }
-
-    fn write_i64(&mut self, value: i64) {
-        self.write_u64(value as u64);
-    }
-
-    fn write_usize(&mut self, value: usize) {
-        self.write_u64(value as u64);
-    }
-
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
-type FxBuild = BuildHasherDefault<FxHasher>;
 
 #[derive(Default)]
 struct Findings {
@@ -91,17 +60,15 @@ struct Findings {
 // The `start` checkpoint is explored first; only it decides whether an ending is reachable.
 // `mask` has one entry per variable; `visit` also learns whether a real state behind the abstract one may stop while it cannot tell.
 pub fn explore(model: &Model, mask: &[bool], limit: usize, mut visit: impl FnMut(usize, &State, &Choices, bool, bool)) -> Graph {
-    let mut graph = Graph { states: Vec::new(), parent: Vec::new(), root: Vec::new(), truncated: false, real: Vec::new(), undecided: None };
-    let mut index: HashMap<State, usize, FxBuild> = HashMap::default();
+    let mut graph = Graph { states: States::new(model), parent: Vec::new(), root: Vec::new(), truncated: false, real: Vec::new(), undecided: None };
     let masked: Vec<usize> = (0..mask.len()).filter(|&v| mask[v]).collect();
     let mut head = 0;
     for (checkpoint_index, checkpoint) in model.checkpoints.iter().enumerate() {
-        if !index.contains_key(&checkpoint.state) {
-            index.insert(checkpoint.state.clone(), graph.states.len());
-            graph.states.push(checkpoint.state.clone());
+        if graph.states.find(&checkpoint.state).is_none() {
+            graph.states.push(&checkpoint.state);
             graph.parent.push(None);
             graph.root.push(checkpoint_index);
-            graph.real.push(masked.iter().map(|&v| checkpoint.state[v + 1]).collect());
+            graph.real.extend(masked.iter().map(|&v| checkpoint.state[v + 1]));
         }
 
         while head < graph.states.len() {
@@ -113,7 +80,7 @@ pub fn explore(model: &Model, mask: &[bool], limit: usize, mut visit: impl FnMut
             let at = head;
             head += 1;
 
-            let current = graph.states[at].clone();
+            let current = graph.states.get(at);
             let (steps, maybe_stop) = model.masked_steps(&current, mask);
 
             let mut choices = Vec::new();
@@ -126,32 +93,28 @@ pub fn explore(model: &Model, mask: &[bool], limit: usize, mut visit: impl FnMut
                     }
                 };
 
-                let next_index = match index.get(&next) {
-                    Some(&known) => known,
+                let next_index = match graph.states.find(&next) {
+                    Some(known) => known,
                     None => {
                         // A new abstract state gets a real one behind it, or the counters were masked too early.
                         // A sure rule never reads or changes a masked counter, so its real step keeps the counters as they were.
-                        let counters = if step.sure {
-                            graph.real[at].clone()
+                        if step.sure {
+                            graph.real.extend_from_within(at * masked.len()..(at + 1) * masked.len());
                         } else {
                             match model.step(&real_state(&graph, &masked, at), step.rule) {
                                 Some(Ok(real)) if real[0] == next[0] && (0..mask.len()).all(|v| mask[v] || real[v + 1] == next[v + 1]) => {
-                                    masked.iter().map(|&v| real[v + 1]).collect()
+                                    graph.real.extend(masked.iter().map(|&v| real[v + 1]));
                                 }
                                 _ => {
                                     graph.undecided = Some(at);
                                     return graph;
                                 }
                             }
-                        };
+                        }
 
-                        graph.real.push(counters);
-
-                        index.insert(next.clone(), graph.states.len());
-                        graph.states.push(next);
                         graph.parent.push(Some((at, step.rule)));
                         graph.root.push(graph.root[at]);
-                        graph.states.len() - 1
+                        graph.states.push(&next)
                     }
                 };
 
@@ -258,8 +221,8 @@ fn undecided(model: &Model, mask: &[bool], owners: &[Option<usize>], state: &Sta
 
 // The real state behind abstract state `at`: the abstract one with its masked counters filled in.
 fn real_state(graph: &Graph, masked: &[usize], at: usize) -> State {
-    let mut real = graph.states[at].clone();
-    masked.iter().zip(&graph.real[at]).for_each(|(&v, &value)| real[v + 1] = value);
+    let mut real = graph.states.get(at);
+    masked.iter().zip(&graph.real[at * masked.len()..]).for_each(|(&v, &value)| real[v + 1] = value);
     real
 }
 
@@ -269,7 +232,7 @@ fn witness(model: &Model, graph: &Graph, mask: &[bool], owners: &[Option<usize>]
     let masked: Vec<usize> = (0..mask.len()).filter(|&v| mask[v]).collect();
     match model.step(&real_state(graph, &masked, at), rule) {
         Some(next) if next.is_ok() == in_range => Ok(()),
-        _ => Err(undecided(model, mask, owners, &graph.states[at])),
+        _ => Err(undecided(model, mask, owners, &graph.states.get(at))),
     }
 }
 
@@ -359,7 +322,7 @@ fn check_masked(model: &Model, mask: &[bool], owners: &[Option<usize>]) -> Resul
     // What it finds is real: every abstract state has a real one behind it, and a rule that fires is checked there.
     // With nothing masked none of this can fail.
     if let Some(at) = graph.undecided.or(findings.maybe_stop) {
-        return Err(undecided(model, mask, owners, &graph.states[at]));
+        return Err(undecided(model, mask, owners, &graph.states.get(at)));
     }
 
     if endless_at.is_err() {
@@ -380,16 +343,16 @@ fn check_masked(model: &Model, mask: &[bool], owners: &[Option<usize>]) -> Resul
             .note("narrow int ranges or split the story into smaller files"));
     }
 
-    let describe = |at: usize| format!("state: {}", model.describe_state(&graph.states[at]));
+    let describe = |at: usize| format!("state: {}", model.describe_state(&graph.states.get(at)));
     if let Some(at) = findings.dead_end {
-        let stage = &model.stages[graph.states[at][0] as usize];
+        let stage = &model.stages[graph.states.get(at)[0] as usize];
         diagnostics.push(Diagnostic::error("dead end: no rule applies and no ending matches", stage.span.clone(), "play gets stuck in this stage")
             .note(trace(model, &graph, at))
             .note(describe(at)));
     }
 
     if let Some(at) = endless_at {
-        let stage = &model.stages[graph.states[at][0] as usize];
+        let stage = &model.stages[graph.states.get(at)[0] as usize];
         diagnostics.push(Diagnostic::error("endless loop: no ending can be reached from here", stage.span.clone(), "play loops forever in this stage")
             .note(trace(model, &graph, at))
             .note(describe(at)));
@@ -508,7 +471,7 @@ const COSTLY_FACTOR: f64 = 4.0;
 fn counter_cost(model: &Model, graph: &Graph) -> Option<Diagnostic> {
     let distinct_without = |skip: &dyn Fn(usize) -> bool| {
         let mut seen: HashSet<u64, FxBuild> = HashSet::default();
-        for state in &graph.states {
+        for state in graph.states.iter() {
             let mut hasher = FxHasher::default();
             for (variable, value) in state[1..].iter().enumerate() {
                 if !skip(variable) {
@@ -650,9 +613,9 @@ fn explain_unreachable(model: &Model, graph: &Graph, ends: &[usize], ending: usi
         return vec![Diagnostic::information("no play from `start` ever ends", target.span.clone(), "nothing to reach")];
     }
 
-    let holds_at = |state: usize| target.condition.evaluate(&graph.states[state]);
+    let holds_at = |state: usize| target.condition.evaluate(&graph.states.get(state));
     if let Some(&shadowed) = ends.iter().find(|&&s| holds_at(s)) {
-        let winner = model.ending(&graph.states[shadowed]).unwrap_or(ending);
+        let winner = model.ending(&graph.states.get(shadowed)).unwrap_or(ending);
         return vec![
             Diagnostic::hint(format!("ending `{}` always matches first", model.endings[winner].name), model.endings[winner].span.clone(), "earlier ending")
                 .note(format!("move `{}` above it, or narrow its condition", target.name)),
@@ -666,7 +629,7 @@ fn explain_unreachable(model: &Model, graph: &Graph, ends: &[usize], ending: usi
     let never: Vec<Diagnostic> = target
         .parts
         .iter()
-        .filter(|(_, part)| !ends.iter().any(|&s| part.evaluate(&graph.states[s])))
+        .filter(|(_, part)| !ends.iter().any(|&s| part.evaluate(&graph.states.get(s))))
         .map(|(span, _)| Diagnostic::information("this part never holds when a play from `start` ends", span.clone(), "never true at an end of play"))
         .collect();
 
@@ -720,7 +683,7 @@ fn endless(edges: &[(u32, u32, bool)], terminal: &[bool]) -> Result<Option<usize
     };
 
     let may = can_stop(false);
-    if may != can_stop(true) {
+    if edges.iter().any(|(_, _, sure)| !sure) && may != can_stop(true) {
         return Err(());
     }
 

@@ -8,6 +8,7 @@ mod lsp;
 mod model;
 mod parse;
 mod run;
+mod store;
 #[cfg(test)]
 mod tests;
 

@@ -1051,6 +1051,26 @@ fn abstraction_keeps_a_limit_that_bounds_a_value() {
     assert_eq!(summary.reached, vec!["부자", "그_외"]);
     assert_eq!(summary.states, check::check_unmasked(&model(source).1.unwrap()).1.states);
 }
+#[test]
+fn stored_states_come_back_unchanged() {
+    // One range per width, with negative and extreme bounds.
+    let ranges = [(0, 3), (-10, 20), (-300, 300), (0, 100_000), (i64::MIN, i64::MAX)];
+    let mut states = store::States::with_ranges(ranges.into_iter());
+    let state = |i: i64| vec![i % 4, i % 31 - 10, i % 601 - 300, i * 20, if i % 2 == 0 { i64::MIN + i } else { i64::MAX - i }];
+
+    // Enough states to grow the table several times.
+    for i in 0..5000 {
+        assert_eq!(states.find(&state(i)), None);
+        assert_eq!(states.push(&state(i)), i as usize);
+    }
+
+    assert_eq!(states.len(), 5000);
+    for i in 0..5000 {
+        assert_eq!(states.get(i as usize), state(i));
+        assert_eq!(states.find(&state(i)), Some(i as usize));
+    }
+}
+
 // A small random story: limits, defaults, offers, a parameterized rule, `times` reads, `if`, a checkpoint and asserts.
 fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
     let mut pick = |n: u64| random(n) as usize;
