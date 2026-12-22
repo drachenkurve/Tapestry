@@ -164,7 +164,7 @@ Keywords are contextual: a word is a keyword only where the grammar expects one,
 | `sum` | number, before `(T x)` | the sum of an indexed `int` |
 | `times` | number, before `(` | how often a rule with `limit` or an `offer` fired |
 | `stage` | condition, before `==` or `!=` | tests the current stage |
-| `always` | assert, before `(` | the condition holds in every reachable state |
+| `always` | assert, before `(` | the condition holds in every state reached from `start` |
 | `sometimes` | assert, before `(` | some state reached from `start` satisfies the condition |
 | `reachable` | assert, before `(` | some play from `start` ends in the ending |
 | `fires` | assert, before `(` | some play from `start` fires the rule |
@@ -255,7 +255,7 @@ The syntax looks like C++, but a rule is not a function that something calls: it
 - A statement that would push an `int` outside its range is an error, unless the `int` is `clamp`.
 - Stages also serve as Holloway's atomic sections: only the current stage's rules can fire.
 - Side-quest gates ("opens after A, closes after B") are conditions on bools or `times`.
-- `always` covers every explored state, checkpoints included; `sometimes`, `reachable` and `fires` look only at plays from `start`.
+- Every claim about the story looks only at plays from `start`: `always`, `sometimes`, `reachable`, `fires`, and the "unreachable" and "never fires" diagnostics. So `always(x)` is the same as `!sometimes(!x)`.
 - A rule or ending named in an `assert` is left to the assert: it gets no "never fires" or "unreachable" diagnostic of its own.
 
 ## Checks
@@ -278,7 +278,7 @@ A `limit` that nothing else reads often changes nothing but the number of states
 So the search first leaves those counters out, and brings back the ones that turn out to matter (counterexample-guided abstraction refinement).
 The results are the same as with every counter kept; only the printed number of states is smaller.
 
-Checkpoints are explored too: their dead ends, loops, `always` and range errors are reported with `trace: checkpoint <name>`, but only plays from `start` decide whether an ending is reachable.
+Checkpoints are explored too, for what breaks a play: their dead ends, loops and range errors are reported with `trace: checkpoint <name>`.
 
 ## Editor support
 

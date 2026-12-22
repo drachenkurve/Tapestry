@@ -41,14 +41,14 @@ struct Findings {
     ending_at: Vec<Option<usize>>,
     // Distinct end states from `start` per ending, told apart only by what the writer declared.
     end_states: Vec<HashSet<State>>,
-    // First state that breaks each `always`, and first state from `start` that satisfies each `sometimes`.
+    // First state from `start` that breaks each `always`, and that satisfies each `sometimes`.
     always_broken: Vec<Option<usize>>,
     sometimes_at: Vec<Option<usize>>,
     // First state from `start` where a rule schema fires, and the rule instance.
-    fired_from_start: Vec<Option<(usize, usize)>>,
+    fired: Vec<Option<(usize, usize)>>,
     range_hits: Vec<Option<(usize, RangeError)>>,
-    // First state where a rule schema fires from any checkpoint, the rule instance, and whether it stays in range.
-    fired: Vec<Option<(usize, usize, bool)>>,
+    // First state from `start` where a rule schema applies, the rule instance, and whether it stays in range.
+    applied: Vec<Option<(usize, usize, bool)>>,
     terminal: Vec<bool>,
     // First abstract state where some real state behind it might stop while it cannot tell; the mask is too coarse there.
     maybe_stop: Option<usize>,
@@ -243,8 +243,8 @@ fn check_masked(model: &Model, mask: &[bool], owners: &[Option<usize>]) -> Resul
         always_broken: vec![None; model.always.len()],
         sometimes_at: vec![None; model.sometimes.len()],
         range_hits: vec![None; model.rules.len()],
+        applied: vec![None; model.schemas.len()],
         fired: vec![None; model.schemas.len()],
-        fired_from_start: vec![None; model.schemas.len()],
         ..Findings::default()
     };
 
@@ -258,7 +258,7 @@ fn check_masked(model: &Model, mask: &[bool], owners: &[Option<usize>]) -> Resul
         }
 
         for (i, condition) in model.always.iter().enumerate() {
-            if findings.always_broken[i].is_none() && !condition.evaluate(state) {
+            if from_start && findings.always_broken[i].is_none() && !condition.evaluate(state) {
                 findings.always_broken[i] = Some(at);
             }
         }
@@ -284,9 +284,11 @@ fn check_masked(model: &Model, mask: &[bool], owners: &[Option<usize>]) -> Resul
 
         for (rule, _, next) in choices {
             let schema = model.rules[*rule].schema;
-            findings.fired[schema].get_or_insert((at, *rule, next.is_ok()));
-            if from_start && next.is_ok() {
-                findings.fired_from_start[schema].get_or_insert((at, *rule));
+            if from_start {
+                findings.applied[schema].get_or_insert((at, *rule, next.is_ok()));
+                if next.is_ok() {
+                    findings.fired[schema].get_or_insert((at, *rule));
+                }
             }
 
             if let Err(error) = next {
@@ -329,10 +331,10 @@ fn check_masked(model: &Model, mask: &[bool], owners: &[Option<usize>]) -> Resul
         return Err((0..mask.len()).filter(|&v| mask[v]).collect());
     }
 
-    let fired = findings.fired.iter().flatten().map(|&(at, rule, in_range)| (at, rule, in_range));
-    let fired_from_start = findings.fired_from_start.iter().flatten().map(|&(at, rule)| (at, rule, true));
+    let applied = findings.applied.iter().flatten().map(|&(at, rule, in_range)| (at, rule, in_range));
+    let fired = findings.fired.iter().flatten().map(|&(at, rule)| (at, rule, true));
     let range_hits = findings.range_hits.iter().enumerate().filter_map(|(rule, hit)| hit.as_ref().map(|(at, _)| (*at, rule, false)));
-    for (at, rule, in_range) in fired.chain(fired_from_start).chain(range_hits) {
+    for (at, rule, in_range) in applied.chain(fired).chain(range_hits) {
         witness(model, &graph, mask, owners, at, rule, in_range)?;
     }
 
@@ -380,7 +382,7 @@ fn check_masked(model: &Model, mask: &[bool], owners: &[Option<usize>]) -> Resul
                 Check::Always(i) => findings.always_broken[*i].is_none(),
                 Check::Sometimes(i) => findings.sometimes_at[*i].is_some(),
                 Check::Reachable(e) => findings.ending_at[*e].is_some(),
-                Check::Fires(s) => findings.fired_from_start[*s].is_some(),
+                Check::Fires(s) => findings.fired[*s].is_some(),
                 _ => unreachable!(),
             };
 
@@ -393,7 +395,7 @@ fn check_masked(model: &Model, mask: &[bool], owners: &[Option<usize>]) -> Resul
                 diagnostic = match leaf {
                     Check::Always(i) => match findings.always_broken[*i] {
                         Some(at) => diagnostic.note("`always` is broken").note(trace(model, &graph, at)).note(describe(at)),
-                        None => diagnostic.note("`always` holds in every state"),
+                        None => diagnostic.note("`always` holds in every state reached from `start`"),
                     },
                     Check::Sometimes(i) => match findings.sometimes_at[*i] {
                         Some(at) => diagnostic.note("`sometimes` holds").note(trace(model, &graph, at)),
@@ -403,7 +405,7 @@ fn check_masked(model: &Model, mask: &[bool], owners: &[Option<usize>]) -> Resul
                         Some(at) => diagnostic.note(format!("ending `{}` is reached", model.endings[*e].name)).note(trace(model, &graph, at)),
                         None => diagnostic.note(format!("ending `{}` is never reached", model.endings[*e].name)),
                     },
-                    Check::Fires(s) => match findings.fired_from_start[*s] {
+                    Check::Fires(s) => match findings.fired[*s] {
                         Some((at, rule)) => diagnostic
                             .note(format!("rule `{}` fires", model.schemas[*s].name))
                             .note(format!("{} -> {}", trace(model, &graph, at), model.rule_label(rule))),
@@ -439,8 +441,8 @@ fn check_masked(model: &Model, mask: &[bool], owners: &[Option<usize>]) -> Resul
             }
         }
 
-        for (index, (schema, fired)) in model.schemas.iter().zip(&findings.fired).enumerate() {
-            if fired.is_none() && !asserted_rules.contains(&index) {
+        for (index, (schema, applied)) in model.schemas.iter().zip(&findings.applied).enumerate() {
+            if applied.is_none() && !asserted_rules.contains(&index) {
                 diagnostics.push(Diagnostic::warning(format!("rule `{}` never fires", schema.name), schema.span.clone(), "its condition never holds"));
             }
         }

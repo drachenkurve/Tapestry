@@ -1134,6 +1134,36 @@ fn constants_are_accepted_wherever_a_constant_is() {
 }
 
 #[test]
+fn claims_about_the_story_ignore_checkpoints() {
+    let source = "
+        int(0..5) 캡 = 0;
+        start 메가톤;
+        stage 메가톤 {
+            rule 떠나기 { move 끝; }
+            rule 매수 requires 캡 >= 5 { move 끝; }
+        }
+
+        stage 끝 { }
+        checkpoint 부자 { 캡 = 5; }
+        ending 끝남;
+        assert 늘_가난함: always(캡 < 5);
+        assert 부자가_아님: !sometimes(캡 >= 5);
+    ";
+    assert_eq!(messages(source), ["rule `메가톤::매수` never fires"]);
+
+    // What breaks a play is still reported from a checkpoint.
+    let source = "
+        int(0..5) 캡 = 0;
+        start 메가톤;
+        stage 메가톤 { rule 약탈 requires 캡 >= 5 { 캡 += 1; } }
+        checkpoint 부자 { 캡 = 5; }
+        ending 끝남;
+        assert 약탈_없음: !fires(약탈);
+    ";
+    assert_eq!(messages(source), ["`캡` goes out of range 0..5"]);
+}
+
+#[test]
 fn clamp_goes_before_int_only() {
     assert_eq!(messages("clamp bool 떠남 = false;"), ["expected `int` after `clamp`, found `bool`"]);
     assert_eq!(messages("int(0..3) 캡 = 0 clamp;"), ["expected `;`, found `clamp`"]);
