@@ -1042,6 +1042,7 @@ fn collect_tap_files(folder: &Path, out: &mut Vec<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::Folder;
     use crossbeam_channel::Receiver;
     use lsp_server::RequestId;
     use serde_json::json;
@@ -1108,16 +1109,15 @@ mod tests {
     }
 
     // A folder with these files, a server that settled once, what reaches it from its threads, and its connection to an editor.
-    fn settled(name: &str, files: &[(&str, &str)]) -> (PathBuf, Server, Receiver<Event>, (Connection, Connection)) {
-        let directory = std::env::temp_dir().join(format!("tapestry-lsp-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
+    fn settled(files: &[(&str, &str)]) -> (Folder, Server, Receiver<Event>, (Connection, Connection)) {
+        let mut directory = Folder::new();
         for (file, text) in files {
             std::fs::write(directory.join(file), text).unwrap();
         }
 
-        let directory = normalize(&directory);
+        directory.0 = normalize(&directory);
         let (sender, events) = unbounded();
-        let mut server = Server::new(vec![directory.clone()], sender);
+        let mut server = Server::new(vec![directory.to_path_buf()], sender);
         let connections = Connection::memory();
         server.settle(&connections.0).unwrap();
         (directory, server, events, connections)
@@ -1140,7 +1140,7 @@ mod tests {
     // A saved story is searched even if it was edited, and the edit undone, before its search could start.
     #[test]
     fn an_undone_edit_keeps_the_search() {
-        let (directory, mut server, events, connections) = settled("undone", &[("a.tap", VAULT)]);
+        let (directory, mut server, events, connections) = settled(&[("a.tap", VAULT)]);
         let path = directory.join("a.tap");
         change(&mut server, &path, "start");
         server.settle(&connections.0).unwrap();
@@ -1154,7 +1154,7 @@ mod tests {
     // A search that ran short of memory beside another one is repeated, even if the other one is over by then.
     #[test]
     fn a_search_that_ran_short_beside_another_is_repeated() {
-        let (_, mut server, events, connections) = settled("beside", &[("a.tap", VAULT), ("b.tap", VAULT)]);
+        let (_directory, mut server, events, connections) = settled(&[("a.tap", VAULT), ("b.tap", VAULT)]);
         ground_all(&mut server, &events);
         server.settle(&connections.0).unwrap();
         let numbers: Vec<u64> = server.running.iter().map(|running| running.number).collect();
@@ -1177,7 +1177,7 @@ mod tests {
     #[test]
     fn a_deleted_story_is_no_longer_searched() {
         let huge = flags(60, "rule 탐험(장소 x) when !방문[x] { 방문[x] = true; }");
-        let (directory, mut server, events, connections) = settled("deleted", &[("a.tap", &huge)]);
+        let (directory, mut server, events, connections) = settled(&[("a.tap", &huge)]);
         ground_all(&mut server, &events);
         server.settle(&connections.0).unwrap();
         assert_eq!(server.running.len(), 1);
@@ -1192,7 +1192,7 @@ mod tests {
     #[test]
     fn a_file_outside_the_folders_does_not_flicker() {
         let main = "import flags;\nstart 볼트;\nstage 볼트 { }\nending 탈출;\n";
-        let (directory, _, _, connections) = settled("outside", &[("flags.tap", "export const int 하나 = 모름;\n"), ("main.tap", main)]);
+        let (directory, _, _, connections) = settled(&[("flags.tap", "export const int 하나 = 모름;\n"), ("main.tap", main)]);
         // As if only the one file was opened, without a folder.
         let (sender, events) = unbounded();
         let mut server = Server::new(Vec::new(), sender);
@@ -1211,8 +1211,7 @@ mod tests {
     // Neither a story with more states than fit nor one that takes long to ground keeps the others waiting.
     #[test]
     fn a_huge_story_gives_way() {
-        let directory = std::env::temp_dir().join(format!("tapestry-lsp-huge-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
+        let directory = Folder::new();
         std::fs::write(directory.join("a.tap"), flags(60, "rule 탐험(장소 x) when !방문[x] { 방문[x] = true; }")).unwrap();
         std::fs::write(directory.join("b.tap"), flags(1500, "rule 이동(장소 x, 장소 y) when !방문[x] && !방문[y] { 방문[x] = true; }")).unwrap();
         let small = "bool 문_열림 = false;\nstart 볼트;\nstage 볼트 { rule 열기 when !문_열림 { 문_열림 = true; } }\nending 탈출 when !문_열림;\n";
@@ -1237,8 +1236,7 @@ mod tests {
 
     #[test]
     fn server_answers_over_a_connection() {
-        let directory = std::env::temp_dir().join(format!("tapestry-lsp-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
+        let directory = Folder::new();
         std::fs::write(directory.join("flags.tap"), "export bool 텐페니_사망 = false;\nexport bool 타워_완료 = false;\nexport bool 계약_완료 = false;\n").unwrap();
         let main = "import flags;\nstart 텐페니_타워;\nstage 텐페니_타워 {\n    rule 구울_입주_협상 when !텐페니_사망 && !타워_완료 { 타워_완료 = true; }\n    rule 텐페니_처형 when !텐페니_사망 && !계약_완료 { 텐페니_사망 = true; 계약_완료 = true; }\n}\nending 둘_다_완료 when 타워_완료 && 계약_완료;\n";
         std::fs::write(directory.join("main.tap"), main).unwrap();

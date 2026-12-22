@@ -1,9 +1,39 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::*;
 use crate::diagnostic::Level;
 
+// An empty folder of its own for a test, deleted at the end.
+pub struct Folder(pub PathBuf);
+
+impl Folder {
+    pub fn new() -> Self {
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!("tapestry-test-{}-{}", std::process::id(), MADE.fetch_add(1, Ordering::Relaxed)));
+        // An older process with the same number may have left one.
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for Folder {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
 fn model(source: &str) -> (SourceMap, Result<Model, Vec<Diagnostic>>) {
-    let directory = std::env::temp_dir().join(format!("tapestry-test-{}-{:?}", std::process::id(), std::thread::current().id()));
-    std::fs::create_dir_all(&directory).unwrap();
+    let directory = Folder::new();
     let path = directory.join("main.tap");
     std::fs::write(&path, source).unwrap();
     let mut map = SourceMap::default();
@@ -490,8 +520,7 @@ fn checkpoint_dead_end_names_the_checkpoint() {
 
 // The files by name, the first one as the root.
 fn load_files(files: &[(&str, &str)]) -> (SourceMap, Result<Option<Model>, Vec<Diagnostic>>) {
-    let directory = std::env::temp_dir().join(format!("tapestry-files-{}-{:?}", std::process::id(), std::thread::current().id()));
-    let _ = std::fs::remove_dir_all(&directory);
+    let directory = Folder::new();
     for (name, text) in files {
         let path = directory.join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1691,8 +1720,7 @@ fn extreme_stories_give_errors_not_crashes() {
 
 #[test]
 fn a_long_chain_of_modules_works() {
-    let directory = std::env::temp_dir().join(format!("tapestry-chain-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
+    let directory = Folder::new();
     for i in 0..1000 {
         std::fs::write(directory.join(format!("m{i}.tap")), format!("import m{};", i + 1)).unwrap();
     }
@@ -1700,7 +1728,6 @@ fn a_long_chain_of_modules_works() {
     std::fs::write(directory.join("m1000.tap"), "ending 끝;").unwrap();
     std::fs::write(directory.join("m0.tap"), "import m1; start 메가톤; stage 메가톤 { }").unwrap();
     let model = load(&directory.join("m0.tap"), &mut SourceMap::default());
-    std::fs::remove_dir_all(&directory).unwrap();
     assert_eq!(model.unwrap().unwrap().endings.len(), 1);
 }
 
