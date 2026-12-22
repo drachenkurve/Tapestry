@@ -184,7 +184,7 @@ pub fn dot(model: &Model, limit: usize) -> Result<String, String> {
             _ => String::new(),
         };
 
-        let root = if graph.parent[i].is_none() { ", penwidth=2" } else { "" };
+        let root = if graph.parent(i).is_none() { ", penwidth=2" } else { "" };
         out += &format!("  s{i} [label=\"{}\"{style}{root}];\n", escape(&model.describe_state(&state)));
     }
 

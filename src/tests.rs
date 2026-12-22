@@ -1287,10 +1287,11 @@ fn clamp_goes_before_int_only() {
 
 #[test]
 fn stored_states_come_back_unchanged() {
-    // One range per width, with negative and extreme bounds.
-    let ranges = [(0, 3), (-10, 20), (-300, 300), (0, 100_000), (i64::MIN, i64::MAX)];
+    // Odd widths, so values cross from one word into the next, a constant that needs no bits, and the widest range.
+    let (low, high) = (i64::from(i32::MIN), i64::from(i32::MAX));
+    let ranges = [(0, 3), (-10, 20), (7, 7), (-300, 300), (low, high), (0, 100_000), (0, 1)];
     let mut states = store::States::with_ranges(ranges.into_iter());
-    let state = |i: i64| vec![i % 4, i % 31 - 10, i % 601 - 300, i * 20, if i % 2 == 0 { i64::MIN + i } else { i64::MAX - i }];
+    let state = |i: i64| vec![i % 4, i % 31 - 10, 7, i % 601 - 300, if i % 2 == 0 { low + i } else { high - i }, i * 20, i % 2];
 
     // Enough states to grow the table several times.
     for i in 0..5000 {
