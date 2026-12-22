@@ -5,9 +5,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, after, never, select, unbounded};
+use crossbeam_channel::{Sender, select, unbounded};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
 use lsp_types as lsp;
 use serde::de::DeserializeOwned;
@@ -32,7 +31,6 @@ pub const KEYWORDS: [&str; 37] = [
 ];
 
 const TOKEN_TYPES: [&str; 12] = ["keyword", "type", "enumMember", "variable", "property", "function", "namespace", "method", "event", "macro", "class", "parameter"];
-
 
 // Bit 0: declaration, bit 1: read only.
 const TOKEN_MODIFIERS: [&str; 2] = ["declaration", "readonly"];
@@ -87,9 +85,6 @@ fn completion_kind(kind: SymbolKind) -> lsp::CompletionItemKind {
     }
 }
 
-// Edits that follow each other faster than this are analyzed once, together.
-const QUIET: Duration = Duration::from_millis(20);
-
 // Work on another thread, which is called off when nobody holds this any more.
 struct Work(Arc<AtomicBool>);
 
@@ -113,8 +108,6 @@ struct Analysis {
     grounding: Option<Work>,
     // None until it is grounded, when there are errors or no `start`, and once it was searched.
     model: Option<Arc<Model>>,
-    // Whether it was saved and not searched yet.
-    search: bool,
     // Whether its search ran short of memory beside others, and gets all of it next.
     alone: bool,
 }
@@ -130,7 +123,7 @@ impl Analysis {
             Ok(loaded) => (Some(Arc::new(Index::new(&loaded))), Vec::new(), Some(loaded)),
         };
 
-        Analysis { number, root, map, index, diagnostics, loaded, grounding: None, model: None, search: false, alone: false }
+        Analysis { number, root, map, index, diagnostics, loaded, grounding: None, model: None, alone: false }
     }
 
     // Whether all its mistakes are known.
@@ -234,6 +227,8 @@ struct Running {
     number: u64,
     root: PathBuf,
     sources: Sources,
+    // Whether it had to share the memory with another search.
+    beside: bool,
     _work: Work,
 }
 
@@ -268,6 +263,8 @@ struct Server {
     analyzed: u64,
     // The last full search of each root, with the files it was made from.
     checked: HashMap<PathBuf, (Sources, Vec<Diagnostic>)>,
+    // The files of each story as they were saved, until they are searched.
+    unsearched: HashMap<PathBuf, Sources>,
     running: Vec<Running>,
     // How many searches there were.
     searched: u64,
@@ -323,28 +320,31 @@ pub fn run(connection: &Connection) -> Result<(), Box<dyn Error + Sync + Send>> 
         None => parameters.root_uri.into_iter().collect(),
     };
 
+    // The connection hands over one message at a time, so read ahead to know whether another one waits.
+    let (ahead, messages) = unbounded();
+    let receiver = connection.receiver.clone();
+    std::thread::Builder::new().spawn(move || {
+        for message in receiver {
+            // `handle_shutdown` takes what follows a shutdown from the connection itself.
+            let last = matches!(&message, Message::Request(request) if request.method == "shutdown");
+            if ahead.send(message).is_err() || last {
+                break;
+            }
+        }
+    })?;
+
     let (sender, events) = unbounded();
-    let mut server = Server {
-        folders: folders.iter().filter_map(path_of).map(|folder| normalize(&folder)).collect(),
-        files: Files::default(),
-        on_disk: Vec::new(),
-        outlines: HashMap::new(),
-        analyses: Vec::new(),
-        analyzed: 0,
-        checked: HashMap::new(),
-        running: Vec::new(),
-        searched: 0,
-        turns: Arc::default(),
-        events: sender,
-        pending: Pending { files: true, analysis: true, search: true, publish: true },
-        published: HashMap::new(),
-    };
+    let mut server = Server::new(folders.iter().filter_map(path_of).map(|folder| normalize(&folder)).collect(), sender);
     server.settle(connection)?;
 
     loop {
-        let quiet = if server.pending.publish { after(QUIET) } else { never() };
+        // Whatever came by now is handled together.
+        if server.pending.publish && messages.is_empty() && events.is_empty() {
+            server.settle(connection)?;
+        }
+
         select! {
-            recv(connection.receiver) -> message => match message {
+            recv(messages) -> message => match message {
                 Ok(Message::Request(request)) => {
                     if request.method == "shutdown" {
                         server.call_off();
@@ -363,8 +363,7 @@ pub fn run(connection: &Connection) -> Result<(), Box<dyn Error + Sync + Send>> 
                 Ok(Message::Response(_)) => {}
                 Err(_) => break,
             },
-            recv(events) -> event => server.finish(event?, &events, connection)?,
-            recv(quiet) -> _ => server.settle(connection)?,
+            recv(events) -> event => server.finish(event?),
         }
     }
 
@@ -429,6 +428,25 @@ fn parameters<T: DeserializeOwned>(value: Value) -> Option<T> {
 }
 
 impl Server {
+    fn new(folders: Vec<PathBuf>, events: Sender<Event>) -> Self {
+        Server {
+            folders,
+            files: Files::default(),
+            on_disk: Vec::new(),
+            outlines: HashMap::new(),
+            analyses: Vec::new(),
+            analyzed: 0,
+            checked: HashMap::new(),
+            unsearched: HashMap::new(),
+            running: Vec::new(),
+            searched: 0,
+            turns: Arc::default(),
+            events,
+            pending: Pending { files: true, analysis: true, search: true, publish: true },
+            published: HashMap::new(),
+        }
+    }
+
     fn files(&self) -> Vec<PathBuf> {
         let mut out: Vec<PathBuf> = self.files.open.keys().chain(&self.on_disk).cloned().collect();
         out.sort();
@@ -449,6 +467,8 @@ impl Server {
 
         if pending.analysis {
             self.analyze();
+            // Nobody waits for a story that is gone.
+            self.running.retain(|running| self.analyses.iter().any(|a| a.root == running.root));
             self.ground_changed();
         }
 
@@ -539,13 +559,13 @@ impl Server {
             return;
         }
 
-        let numbers: Vec<u64> = work.iter().map(|(number, ..)| *number).collect();
         let events = self.events.clone();
-        let ground = move || {
-            let mut threads = vec![(); work.len().min(search::default_threads())];
+        let count = work.len().min(search::default_threads());
+        let left = Mutex::new(work.into_iter());
+        let ground = Arc::new(move || {
+            let mut threads = vec![(); count];
             // The search needs the other half of the memory.
-            let room = memory::available() / 2 / threads.len();
-            let left = Mutex::new(work.into_iter());
+            let room = memory::available() / 2 / count;
             let next = || lock(&left).next();
             search::on_threads(&mut threads, |_, _| {
                 while let Some((number, loaded, index, stop)) = next() {
@@ -554,29 +574,37 @@ impl Server {
                     let _ = events.send(Event::Grounded(number, grounded.unwrap_or(Ok(None)).map(|model| model.map(Arc::new))));
                 }
             });
-        };
+        });
 
-        if std::thread::Builder::new().spawn(ground).is_err() {
-            self.analyses.iter_mut().filter(|a| numbers.contains(&a.number)).for_each(|a| a.grounding = None);
+        // Without a thread to spare, the mistakes are still found.
+        let elsewhere = ground.clone();
+        if std::thread::Builder::new().spawn(move || elsewhere()).is_err() {
+            ground();
         }
     }
 
     // Marks the stories whose files are not as they were at their last search.
     fn plan_searches(&mut self) {
         self.checked.retain(|root, _| self.analyses.iter().any(|a| a.root == *root));
-        for analysis in &mut self.analyses {
-            analysis.search = !self.checked.get(&analysis.root).is_some_and(|(sources, _)| analysis.is_from(sources));
-        }
-
+        let is_checked = |a: &Analysis| self.checked.get(&a.root).is_some_and(|(sources, _)| a.is_from(sources));
+        self.unsearched = self.analyses.iter().filter(|a| !is_checked(a)).map(|a| (a.root.clone(), a.sources())).collect();
         self.running.retain(|running| self.analyses.iter().any(|a| a.root == running.root && a.is_from(&running.sources)));
     }
 
     // Starts every search that waits; those that need all the memory go one by one, after the others.
     fn search_next(&mut self) {
-        let waiting = |a: &&Analysis| a.search && a.model.is_some() && !self.running.iter().any(|running| running.root == a.root);
+        let is_saved = |a: &Analysis| self.unsearched.get(&a.root).is_some_and(|sources| a.is_from(sources));
+        let waiting = |a: &&Analysis| a.model.is_some() && is_saved(a) && !self.running.iter().any(|running| running.root == a.root);
         let mut next: Vec<&Analysis> = self.analyses.iter().filter(waiting).filter(|a| !a.alone).collect();
         if next.is_empty() && self.running.is_empty() {
             next.extend(self.analyses.iter().find(waiting));
+        }
+
+        // One that was called off holds its memory until its thread ends, and each thread holds the turns.
+        let beside = next.len() > 1 || Arc::strong_count(&self.turns) > 1;
+
+        if !next.is_empty() {
+            self.running.iter_mut().for_each(|running| running.beside = true);
         }
 
         for analysis in next {
@@ -598,18 +626,19 @@ impl Server {
                 turns.take();
                 let found = catch_unwind(AssertUnwindSafe(|| check::check_until(&model, search::default_threads(), search::STATE_LIMIT, &pass)));
                 turns.give();
+                drop(turns);
                 let found = found.map(|found| found.map(|(diagnostics, summary)| (diagnostics, summary.complete)));
                 let _ = events.send(Event::Searched(number, found.unwrap_or_else(|_| Some((Vec::new(), true)))));
             };
 
             if std::thread::Builder::new().spawn(search).is_ok() {
-                self.running.push(Running { number, root: analysis.root.clone(), sources: analysis.sources(), _work: work });
+                self.running.push(Running { number, root: analysis.root.clone(), sources: analysis.sources(), beside, _work: work });
             }
         }
     }
 
-    // Takes over what another thread did, and tells the editor once nothing else is done.
-    fn finish(&mut self, event: Event, events: &Receiver<Event>, connection: &Connection) -> Result<(), Box<dyn Error + Sync + Send>> {
+    // Takes over what another thread did.
+    fn finish(&mut self, event: Event) {
         match event {
             Event::Grounded(number, grounded) => {
                 if let Some(analysis) = self.analyses.iter_mut().find(|a| a.number == number) {
@@ -623,9 +652,8 @@ impl Server {
             Event::Searched(number, found) => {
                 let running = self.running.iter().position(|running| running.number == number).map(|at| self.running.remove(at));
                 if let (Some(running), Some((diagnostics, complete))) = (running, found) {
-                    let again = !complete && !self.running.is_empty();
+                    let again = !complete && running.beside;
                     if let Some(analysis) = self.analyses.iter_mut().find(|a| a.root == running.root && a.is_from(&running.sources)) {
-                        analysis.search = again;
                         analysis.alone = again;
                         if !again {
                             analysis.model = None;
@@ -633,6 +661,7 @@ impl Server {
                     }
 
                     if !again {
+                        self.unsearched.remove(&running.root);
                         self.checked.insert(running.root.clone(), (running.sources.clone(), diagnostics));
                     }
                 }
@@ -640,11 +669,6 @@ impl Server {
         }
 
         self.pending.publish = true;
-        if events.is_empty() && !self.pending.analysis {
-            self.settle(connection)?;
-        }
-
-        Ok(())
     }
 
     fn call_off(&mut self) {
@@ -687,15 +711,15 @@ impl Server {
             }
         }
 
-        // Until its story is grounded, a file keeps what was said about it, instead of losing it for a moment.
-        for file in self.analyses.iter().filter(|a| !a.is_grounded()).flat_map(|a| &a.map.files) {
-            by_file.remove(&self.files.canonical(&file.path));
-        }
-
         // A file that is gone has nothing to report any more.
         let files: HashSet<PathBuf> = self.files().into_iter().collect();
         for path in self.published.keys().filter(|path| !files.contains(*path)) {
             by_file.entry(path.clone()).or_default();
+        }
+
+        // Until its story is grounded, a file keeps what was said about it, instead of losing it for a moment.
+        for file in self.analyses.iter().filter(|a| !a.is_grounded()).flat_map(|a| &a.map.files) {
+            by_file.remove(&self.files.canonical(&file.path));
         }
 
         for (path, diagnostics) in by_file {
@@ -711,7 +735,7 @@ impl Server {
         Ok(())
     }
 
-    // Notes what changed; the work waits until the editor asks something or is quiet for a moment.
+    // Notes what changed; the work waits until the editor asks something or no message is left.
     fn notify(&mut self, notification: Notification) {
         let changed = match notification.method.as_str() {
             "textDocument/didOpen" => parameters::<lsp::DidOpenTextDocumentParams>(notification.params).map(|p| (p.text_document.uri, Some(p.text_document.text))),
@@ -1018,8 +1042,10 @@ fn collect_tap_files(folder: &Path, out: &mut Vec<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossbeam_channel::Receiver;
     use lsp_server::RequestId;
     use serde_json::json;
+    use std::time::Duration;
 
     struct Client {
         connection: Connection,
@@ -1079,6 +1105,107 @@ mod tests {
     fn flags(count: usize, rule: &str) -> String {
         let names: Vec<String> = (0..count).map(|i| format!("황무지_{i}")).collect();
         format!("enum 장소 {{ {} }}\nbool 방문[장소] = false;\nstart 메가톤;\nstage 메가톤 {{ {rule} }}\nending 끝;\n", names.join(", "))
+    }
+
+    // A folder with these files, a server that settled once, what reaches it from its threads, and its connection to an editor.
+    fn settled(name: &str, files: &[(&str, &str)]) -> (PathBuf, Server, Receiver<Event>, (Connection, Connection)) {
+        let directory = std::env::temp_dir().join(format!("tapestry-lsp-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        for (file, text) in files {
+            std::fs::write(directory.join(file), text).unwrap();
+        }
+
+        let directory = normalize(&directory);
+        let (sender, events) = unbounded();
+        let mut server = Server::new(vec![directory.clone()], sender);
+        let connections = Connection::memory();
+        server.settle(&connections.0).unwrap();
+        (directory, server, events, connections)
+    }
+
+    fn change(server: &mut Server, path: &Path, text: &str) {
+        let parameters = json!({ "textDocument": { "uri": uri_of(path), "version": 2 }, "contentChanges": [{ "text": text }] });
+        server.notify(Notification::new("textDocument/didChange".to_string(), parameters));
+    }
+
+    // Takes over what the threads did until every story is grounded.
+    fn ground_all(server: &mut Server, events: &Receiver<Event>) {
+        while !server.analyses.iter().all(Analysis::is_grounded) {
+            server.finish(events.recv_timeout(Duration::from_secs(60)).unwrap());
+        }
+    }
+
+    const VAULT: &str = "bool 문_열림 = false;\nstart 볼트;\nstage 볼트 { rule 열기 when !문_열림 { 문_열림 = true; } }\nending 탈출 when !문_열림;\n";
+
+    // A saved story is searched even if it was edited, and the edit undone, before its search could start.
+    #[test]
+    fn an_undone_edit_keeps_the_search() {
+        let (directory, mut server, events, connections) = settled("undone", &[("a.tap", VAULT)]);
+        let path = directory.join("a.tap");
+        change(&mut server, &path, "start");
+        server.settle(&connections.0).unwrap();
+        change(&mut server, &path, VAULT);
+        server.settle(&connections.0).unwrap();
+        ground_all(&mut server, &events);
+        server.settle(&connections.0).unwrap();
+        assert_eq!(server.running.len(), 1);
+    }
+
+    // A search that ran short of memory beside another one is repeated, even if the other one is over by then.
+    #[test]
+    fn a_search_that_ran_short_beside_another_is_repeated() {
+        let (_, mut server, events, connections) = settled("beside", &[("a.tap", VAULT), ("b.tap", VAULT)]);
+        ground_all(&mut server, &events);
+        server.settle(&connections.0).unwrap();
+        let numbers: Vec<u64> = server.running.iter().map(|running| running.number).collect();
+        assert_eq!(numbers.len(), 2);
+        let ended = [(); 2].map(|_| events.recv_timeout(Duration::from_secs(60)).unwrap());
+        assert!(ended.iter().all(|event| matches!(event, Event::Searched(..))));
+
+        server.finish(Event::Searched(numbers[0], Some((Vec::new(), true))));
+        server.finish(Event::Searched(numbers[1], Some((Vec::new(), false))));
+        server.settle(&connections.0).unwrap();
+        assert_eq!(server.running.len(), 1);
+
+        // Alone it had all the memory, so nothing better is to be had.
+        let number = server.running[0].number;
+        server.finish(Event::Searched(number, Some((Vec::new(), false))));
+        server.settle(&connections.0).unwrap();
+        assert!(server.running.is_empty() && server.checked.len() == 2);
+    }
+
+    #[test]
+    fn a_deleted_story_is_no_longer_searched() {
+        let huge = flags(60, "rule 탐험(장소 x) when !방문[x] { 방문[x] = true; }");
+        let (directory, mut server, events, connections) = settled("deleted", &[("a.tap", &huge)]);
+        ground_all(&mut server, &events);
+        server.settle(&connections.0).unwrap();
+        assert_eq!(server.running.len(), 1);
+
+        std::fs::remove_file(directory.join("a.tap")).unwrap();
+        server.notify(Notification::new("workspace/didChangeWatchedFiles".to_string(), json!({ "changes": [] })));
+        server.settle(&connections.0).unwrap();
+        assert!(server.running.is_empty());
+    }
+
+    // A used file outside the folders keeps its mistakes while its story is grounded again.
+    #[test]
+    fn a_file_outside_the_folders_does_not_flicker() {
+        let main = "import flags;\nstart 볼트;\nstage 볼트 { }\nending 탈출;\n";
+        let (directory, _, _, connections) = settled("outside", &[("flags.tap", "export const int 하나 = 모름;\n"), ("main.tap", main)]);
+        // As if only the one file was opened, without a folder.
+        let (sender, events) = unbounded();
+        let mut server = Server::new(Vec::new(), sender);
+        change(&mut server, &directory.join("main.tap"), main);
+        server.settle(&connections.0).unwrap();
+        ground_all(&mut server, &events);
+        server.settle(&connections.0).unwrap();
+        let flags = directory.join("flags.tap");
+        assert_eq!(server.published[&flags].len(), 1);
+
+        change(&mut server, &directory.join("main.tap"), &format!("{main}\n"));
+        server.settle(&connections.0).unwrap();
+        assert_eq!(server.published[&flags].len(), 1);
     }
 
     // Neither a story with more states than fit nor one that takes long to ground keeps the others waiting.
