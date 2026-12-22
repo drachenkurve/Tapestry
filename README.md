@@ -111,7 +111,7 @@ stage megaton {
 
     default rule pay_rent {                 // only when no other rule of the stage applies
         if (caps >= rent) { caps -= rent; } else { in_debt = true; }
-        move tenpenny_tower;
+        stage = tenpenny_tower;
     }
 }
 
@@ -127,7 +127,7 @@ assert debt_means_poor: always(!in_debt || caps < rent);
 assert affinity_budget: always(sum(companion x) affinity[x] <= 4);
 assert tower_story: reachable(both_done) && fires(shoot_tenpenny);
 
-checkpoint rich_start { caps = 25; move tenpenny_tower; }    // extra starting state, checked too
+checkpoint rich_start { caps = 25; stage = tenpenny_tower; }    // extra starting state, checked too
 
 ending both_done requires tower_done && contract_done;
 ending with_fawkes requires tower_done && follower == fawkes && count(companion x) friendly(x) >= 1;
@@ -138,7 +138,8 @@ ending other;                               // no condition: always matches
 
 ### Keywords
 
-Keywords are contextual: a word is a keyword only where the grammar expects one, so every keyword can also be a name.
+Keywords are contextual: a word is a keyword only where the grammar expects one, so it can also be a name.
+The one exception is `stage`. Like `this` in C++, it is built in and available everywhere: it is the stage the play is in, so nothing else can be called `stage`.
 
 | Keyword | Where | Meaning |
 | --- | --- | --- |
@@ -164,12 +165,12 @@ Keywords are contextual: a word is a keyword only where the grammar expects one,
 | `count` | number, before `(T x)` | how many constants satisfy a condition |
 | `sum` | number, before `(T x)` | the sum of an indexed `int` |
 | `times` | number, before `(` | how often a rule with `limit` or an `offer` fired |
-| `stage` | condition, before `==` or `!=` | tests the current stage |
+| `stage` | condition, on either side of `==` or `!=` | compares the current stage with a stage name |
 | `always` | assert, before `(` | the condition holds in every state reached from `start` |
 | `sometimes` | assert, before `(` | some state reached from `start` satisfies the condition |
 | `reachable` | assert, before `(` | some play from `start` ends in the ending |
 | `fires` | assert, before `(` | some play from `start` fires the rule |
-| `move` | statement | moves to another stage |
+| `stage` | statement, before `=` | goes on in another stage; the statements after it still run |
 | `if`, `else` | statement | runs one block or the other |
 | `for` | statement, before `(T x)` | runs a block once per constant |
 
@@ -195,7 +196,7 @@ rule        = [ "default" | "offer" ] "rule" name [ parameters ]
               { "limit" numeric | "weight" numeric } [ "requires" condition ] block ;
 
 block       = "{" { statement } "}" ;
-statement   = "move" name ";"
+statement   = "stage" "=" name ";"
             | if
             | "for" "(" name name ")" block
             | reference ( "=" condition | "+=" numeric | "-=" numeric ) ";" ;
@@ -204,6 +205,7 @@ if          = "if" "(" condition ")" block [ "else" ( block | if ) ] ;
 condition   = conjunction { "||" conjunction } ;
 conjunction = comparison { "&&" comparison } ;
 comparison  = "stage" ( "==" | "!=" ) name
+            | name ( "==" | "!=" ) "stage"
             | operand
             | numeric operator numeric
             | numeric ;

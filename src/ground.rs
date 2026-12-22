@@ -434,6 +434,11 @@ impl<'a> Grounder<'a> {
             return None;
         }
 
+        if reference.is_stage() {
+            self.errors.push(Diagnostic::error("`stage` is not a value of its own", reference.span.clone(), "the current stage").note("compare it, as in `stage == <name>`"));
+            return None;
+        }
+
         let n = reference.name.text.clone();
         if let Some(&constant) = bindings.get(&n) {
             if !reference.arguments.is_empty() {

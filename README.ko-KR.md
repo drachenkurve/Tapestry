@@ -111,7 +111,7 @@ stage 메가톤 {
 
     default rule 월세_내기 {                    // 같은 스테이지의 다른 규칙이 하나도 맞지 않을 때만
         if (캡 >= 월세) { 캡 -= 월세; } else { 빚짐 = true; }
-        move 텐페니_타워;
+        stage = 텐페니_타워;
     }
 }
 
@@ -127,7 +127,7 @@ assert 빚지면_가난: always(!빚짐 || 캡 < 월세);
 assert 호감_예산: always(sum(동료 x) 호감[x] <= 4);
 assert 타워_이야기: reachable(둘_다_완료) && fires(텐페니_처형);
 
-checkpoint 부자로_시작 { 캡 = 25; move 텐페니_타워; }    // 추가 시작 상태, 이것도 검사합니다
+checkpoint 부자로_시작 { 캡 = 25; stage = 텐페니_타워; }    // 추가 시작 상태, 이것도 검사합니다
 
 ending 둘_다_완료 requires 타워_완료 && 계약_완료;
 ending 파우크스와_함께 requires 타워_완료 && 동행 == 파우크스 && count(동료 x) 친함(x) >= 1;
@@ -138,7 +138,8 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 
 ### 키워드
 
-키워드는 문맥 키워드입니다. 문법상 키워드가 와야 하는 자리에서만 키워드로 읽기 때문에, 모든 키워드를 이름으로도 쓸 수 있습니다.
+키워드는 문맥 키워드입니다. 문법상 키워드가 와야 하는 자리에서만 키워드로 읽기 때문에, 이름으로도 쓸 수 있습니다.
+예외는 `stage` 하나입니다. C++의 `this`처럼 어디서나 쓸 수 있는 내장 값이고, 플레이가 있는 현재 스테이지를 뜻합니다. 그래서 다른 것에 `stage`라는 이름을 붙일 수 없습니다.
 
 | 키워드 | 위치 | 뜻 |
 | --- | --- | --- |
@@ -164,12 +165,12 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 | `count` | 숫자, `(T x)` 앞 | 조건을 만족하는 상수의 개수 |
 | `sum` | 숫자, `(T x)` 앞 | 인덱스가 있는 `int`의 합 |
 | `times` | 숫자, `(` 앞 | `limit`가 있는 규칙이나 `offer`가 발동한 횟수 |
-| `stage` | 조건, `==`나 `!=` 앞 | 현재 스테이지를 확인합니다 |
+| `stage` | 조건, `==`나 `!=`의 어느 쪽이든 | 현재 스테이지를 스테이지 이름과 비교합니다 |
 | `always` | assert, `(` 앞 | `start`에서 도달할 수 있는 모든 상태에서 조건이 참입니다 |
 | `sometimes` | assert, `(` 앞 | `start`에서 도달할 수 있는 어떤 상태에서 조건이 참입니다 |
 | `reachable` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이가 그 엔딩으로 끝납니다 |
 | `fires` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이에서 그 규칙이 발동합니다 |
-| `move` | 문장 | 다른 스테이지로 이동합니다 |
+| `stage` | 문장, `=` 앞 | 다른 스테이지로 옮깁니다. 뒤의 문장도 그대로 실행됩니다 |
 | `if`, `else` | 문장 | 조건에 따라 한쪽 블록만 실행합니다 |
 | `for` | 문장, `(T x)` 앞 | 상수마다 블록을 한 번씩 실행합니다 |
 
@@ -195,7 +196,7 @@ rule        = [ "default" | "offer" ] "rule" name [ parameters ]
               { "limit" numeric | "weight" numeric } [ "requires" condition ] block ;
 
 block       = "{" { statement } "}" ;
-statement   = "move" name ";"
+statement   = "stage" "=" name ";"
             | if
             | "for" "(" name name ")" block
             | reference ( "=" condition | "+=" numeric | "-=" numeric ) ";" ;
@@ -204,6 +205,7 @@ if          = "if" "(" condition ")" block [ "else" ( block | if ) ] ;
 condition   = conjunction { "||" conjunction } ;
 conjunction = comparison { "&&" comparison } ;
 comparison  = "stage" ( "==" | "!=" ) name
+            | name ( "==" | "!=" ) "stage"
             | operand
             | numeric operator numeric
             | numeric ;

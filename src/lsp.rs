@@ -14,11 +14,11 @@ use crate::ground;
 use crate::index::{Index, SymbolKind};
 use crate::lexer::{self, TokenKind};
 use crate::load;
-use crate::parse::Span;
+use crate::parse::{STAGE, Span};
 
-pub const KEYWORDS: [&str; 32] = [
+pub const KEYWORDS: [&str; 31] = [
     "import", "enum", "bool", "int", "const", "start", "stage", "rule", "default", "offer", "limit", "weight", "requires", "clamp", "ending", "assert",
-    "checkpoint", "all", "any", "count", "sum", "times", "move", "if", "else", "for", "true", "false", "always", "sometimes", "reachable", "fires",
+    "checkpoint", "all", "any", "count", "sum", "times", "if", "else", "for", "true", "false", "always", "sometimes", "reachable", "fires",
 ];
 
 const TOKEN_TYPES: [&str; 12] = ["keyword", "type", "enumMember", "variable", "property", "function", "namespace", "method", "event", "macro", "class", "parameter"];
@@ -469,7 +469,7 @@ impl Server {
     #[allow(clippy::mutable_key_type)]
     fn rename(&self, request: &lsp::RenameParams) -> Result<lsp::WorkspaceEdit, String> {
         let single_word = matches!(lexer::tokenize(&request.new_name, 0).as_deref(), Ok([word, end]) if word.kind == TokenKind::Word(request.new_name.clone()) && end.kind == TokenKind::End);
-        if !single_word {
+        if !single_word || request.new_name == STAGE {
             return Err(format!("`{}` is not a valid name", request.new_name));
         }
 
@@ -703,6 +703,8 @@ mod tests {
         let first = &tokens.data[0];
         assert_eq!((first.delta_line, first.delta_start, first.length, first.token_type), (0, 0, 6, 0));
 
+        let refused = client.request("textDocument/rename", json!({ "textDocument": { "uri": main_uri }, "position": { "line": 3, "character": 30 }, "newName": "stage" }));
+        assert!(refused.response_result.is_err(), "{refused:?}");
         let refused = client.request("textDocument/rename", json!({ "textDocument": { "uri": main_uri }, "position": { "line": 3, "character": 30 }, "newName": "두 단어" }));
         assert!(refused.response_result.is_err());
 

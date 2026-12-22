@@ -45,6 +45,13 @@ pub struct Reference {
     pub span: Span,
 }
 
+impl Reference {
+    // The built-in `stage`: the stage the play is in, available everywhere like `this` in C++.
+    pub fn is_stage(&self) -> bool {
+        self.stage.is_none() && self.name.text == STAGE
+    }
+}
+
 // `동료 x`: a parameter of a rule or const, or the variable of `all`, `any`, `count`, `sum` and `for`.
 #[derive(Debug, Clone)]
 pub struct Parameter {
@@ -104,6 +111,7 @@ pub enum Assignment {
 
 #[derive(Debug, Clone)]
 pub enum Statement {
+    // `stage = name;`: the play goes on in that stage; the statements after it still run.
     Move(Name),
     Assign(Reference, Assignment, Span),
     If(Expression, Vec<Statement>, Vec<Statement>),
@@ -213,6 +221,9 @@ const DECLARATION_WORDS: [&str; 11] = ["import", "enum", "bool", "int", "clamp",
 
 const DECLARATIONS: &str = "`import`, `enum`, `bool`, `int`, `clamp int`, an enum name, `const`, `start`, `stage`, `ending`, `assert` or `checkpoint`";
 
+// The one reserved word.
+pub const STAGE: &str = "stage";
+
 struct Parser {
     tokens: Vec<Token>,
     position: usize,
@@ -270,8 +281,8 @@ impl Parser {
         hit
     }
 
-    // Every keyword is contextual: the word here is that keyword only where what follows fits its grammar.
-    // Otherwise it is a name, so every keyword can also name a variable, a stage or a rule.
+    // Every keyword but `stage` is contextual: the word here is that keyword only where what follows fits its grammar.
+    // Otherwise it is a name, so such a keyword can also name a variable, a stage or a rule.
     fn is_keyword(&self, word: &str) -> bool {
         if !self.is_word_at(0, word) {
             return false;
@@ -280,12 +291,7 @@ impl Parser {
         match word {
             "all" | "any" | "count" | "sum" | "for" => self.is_symbol_at(1, "(") && self.is_name_at(2) && self.is_name_at(3) && self.is_symbol_at(4, ")"),
             "if" | "times" => self.is_symbol_at(1, "("),
-            "move" => self.is_name_at(1),
             "default" | "offer" => self.is_word_at(1, "rule"),
-            // `stage == x + 1` compares a variable called `stage`.
-            "stage" => {
-                (self.is_symbol_at(1, "==") || self.is_symbol_at(1, "!=")) && self.is_name_at(2) && !self.is_symbol_at(3, "+") && !self.is_symbol_at(3, "-")
-            }
             // The rest only appear where no name could: `rule`, `limit`, `weight`, `requires`, `else` and the assert words.
             _ => true,
         }
@@ -319,6 +325,16 @@ impl Parser {
     }
 
     fn name(&mut self) -> Result<Name, Diagnostic> {
+        if self.is_word_at(0, STAGE) {
+            return Err(Diagnostic::error("`stage` is the current stage and cannot be a name here", self.span(), "reserved")
+                .note("read it with `stage == <name>` and change it with `stage = <name>;`"));
+        }
+
+        self.word()
+    }
+
+    // A name, or `stage` for the current stage.
+    fn word(&mut self) -> Result<Name, Diagnostic> {
         if let TokenKind::Word(text) = self.peek() {
             let text = text.clone();
             let span = self.span();
@@ -366,6 +382,12 @@ impl Parser {
 
     fn reference(&mut self) -> Result<Reference, Diagnostic> {
         let start = self.span().start;
+        if self.is_word_at(0, STAGE) {
+            self.keywords.push(self.span());
+            let name = self.word()?;
+            return Ok(Reference { stage: None, span: name.span.clone(), name, arguments: Vec::new(), indexed: false });
+        }
+
         let first = self.name()?;
         let (stage, name) = if self.is_symbol("::") && self.is_name_at(1) {
             self.advance();
@@ -597,12 +619,6 @@ impl Parser {
 
     fn statement(&mut self) -> Result<Statement, Diagnostic> {
         let start = self.span().start;
-        if self.eat_keyword("move") {
-            let stage = self.name()?;
-            self.semicolon()?;
-            return Ok(Statement::Move(stage));
-        }
-
         if self.eat_keyword("if") {
             self.expect_symbol("(")?;
             let condition = self.expression()?;
@@ -625,6 +641,13 @@ impl Parser {
         }
 
         let target = self.reference()?;
+        if target.is_stage() {
+            self.expect_symbol("=")?;
+            let stage = self.name()?;
+            self.semicolon()?;
+            return Ok(Statement::Move(stage));
+        }
+
         let assignment = if self.eat_symbol("=") {
             Assignment::Set(self.expression()?)
         } else if self.eat_symbol("+=") {
@@ -772,16 +795,8 @@ impl Parser {
         Ok((expression, parts))
     }
 
-    // `stage == s`, or an operand with an optional comparison.
+    // An operand with an optional comparison.
     fn comparison(&mut self) -> Result<Expression, Diagnostic> {
-        // `stage == name` or `stage != name` tests the current stage.
-        if self.is_keyword("stage") {
-            self.keyword();
-            let equal = self.is_symbol("==");
-            self.advance();
-            return Ok(Expression::Stage(equal, self.name()?));
-        }
-
         let start = self.span().start;
         let left = if self.is_symbol("!") || self.is_symbol("(") || self.is_keyword("all") || self.is_keyword("any") {
             let operand = self.operand()?;
@@ -812,7 +827,20 @@ impl Parser {
             return Err(self.not_a_number(start));
         }
 
-        Ok(Expression::Compare(left, operator, right))
+        // The current stage compares with the name of a stage, on either side.
+        let is_stage = |side: &Numeric| side.as_name().is_some_and(Reference::is_stage);
+        let other = match (is_stage(&left), is_stage(&right)) {
+            (false, false) => return Ok(Expression::Compare(left, operator, right)),
+            (true, _) => right,
+            (false, true) => left,
+        };
+
+        match (other.as_name(), operator) {
+            (Some(name), Operator::Equal | Operator::NotEqual) if name.stage.is_none() && name.arguments.is_empty() && !name.is_stage() => {
+                Ok(Expression::Stage(operator == Operator::Equal, name.name.clone()))
+            }
+            _ => Err(Diagnostic::error("`stage` compares only with the name of a stage, by `==` or `!=`", start..self.previous_end(), "here")),
+        }
     }
 
     // Whether what was just read is the left side of a `+`, `-` or comparison.

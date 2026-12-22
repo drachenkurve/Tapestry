@@ -174,7 +174,7 @@ fn parse_error_points_at_hangul_with_wide_carets() {
 #[test]
 fn keywords_are_contextual() {
     let source = "
-        enum value { stage, rule }
+        enum value { enum, rule }
         bool not = false;
         bool move[value] = false;
         int(0..2) max = 0;
@@ -184,17 +184,17 @@ fn keywords_are_contextual() {
         stage start {
             rule rule limit 1 requires and {
                 max += 1;
-                move[stage] = true;
+                move[enum] = true;
                 not = false;
             }
 
-            default rule fallback requires times[rule] == 0 { move end; }
+            default rule fallback requires times[rule] == 0 { stage = end; }
         }
 
         stage end {
         }
 
-        ending ending requires max == 1 && move[stage];
+        ending ending requires max == 1 && move[enum];
         ending all;
         ending or requires not;
     ";
@@ -368,7 +368,7 @@ fn fallback_rule_moves_on_when_the_stage_is_done() {
         start 볼트101;
         stage 볼트101 {
             rule 문_열기 requires 남은_문 > 0 { 남은_문 -= 1; }
-            default rule 탈출 { move 황무지; }
+            default rule 탈출 { stage = 황무지; }
         }
 
         stage 황무지 {
@@ -462,7 +462,7 @@ fn times_needs_a_limit() {
     let source = "
         start 메가톤;
         stage 메가톤 {
-            rule 퀘스트_보상 { move 메가톤; }
+            rule 퀘스트_보상 { stage = 메가톤; }
         }
 
         ending 끝 requires times(퀘스트_보상) >= 1;
@@ -516,12 +516,12 @@ fn random_runs_are_reproducible() {
         stage 메가톤 {
             rule 폭탄_해체 requires !결정함 {
                 결정함 = true;
-                move 메가톤_보존;
+                stage = 메가톤_보존;
             }
 
             rule 폭탄_폭파 requires !결정함 {
                 결정함 = true;
-                move 텐페니_타워;
+                stage = 텐페니_타워;
             }
         }
 
@@ -662,7 +662,7 @@ fn stage_conditions_test_the_current_stage() {
         int(0..9) 캡 = 0;
         start 볼트101;
         stage 볼트101 {
-            default rule 탈출 { move 황무지; }
+            default rule 탈출 { stage = 황무지; }
         }
 
         stage 황무지 {
@@ -726,12 +726,12 @@ fn weights_bias_random_plays() {
         stage 메가톤 {
             rule 폭탄_해체 weight 3 requires !결정함 {
                 결정함 = true;
-                move 메가톤_보존;
+                stage = 메가톤_보존;
             }
 
             rule 폭탄_폭파 requires !결정함 {
                 결정함 = true;
-                move 텐페니_타워;
+                stage = 텐페니_타워;
             }
         }
 
@@ -893,7 +893,7 @@ fn statements_branch_and_assign_conditions() {
             default rule 정산 {
                 if (캡 >= 8) { 부자 = true; } else if (캡 >= 4) { 캡 += 1; } else { 가난 = true; }
                 가난 = 캡 < 5 && !부자;
-                move 끝;
+                stage = 끝;
             }
         }
 
@@ -963,7 +963,7 @@ fn end_states_are_counted_per_ending() {
         start 메가톤;
         stage 메가톤 {
             rule 약탈 requires 캡 < 2 { 캡 += 1; }
-            rule 떠나기 { move 끝; }
+            rule 떠나기 { stage = 끝; }
         }
 
         stage 끝 { }
@@ -1020,7 +1020,7 @@ fn abstraction_drops_counters_that_change_nothing() {
         stage 낮 {
             rule 고물 requires 시간 < 3 { 시간 += 1; }
             rule 거래(상점 x) limit 1 requires 시간 < 3 { 시간 += 1; }
-            default rule 저녁 { move 밤; }
+            default rule 저녁 { stage = 밤; }
         }
 
         stage 밤 { }
@@ -1038,7 +1038,7 @@ fn abstraction_keeps_a_limit_that_bounds_a_value() {
         start 메가톤;
         stage 메가톤 {
             rule 약탈 limit 3 { 캡 += 1; }
-            rule 떠나기 { move 끝; }
+            rule 떠나기 { stage = 끝; }
         }
 
         stage 끝 { }
@@ -1060,7 +1060,7 @@ fn holds(condition: &str) -> bool {
         int(0..9) 호감[동료] = 2;
         bool 떠남[동료] = false;
         start 메가톤;
-        stage 메가톤 {{ rule 이별 limit 1 {{ 떠남[도그미트] = true; move 끝; }} }}
+        stage 메가톤 {{ rule 이별 limit 1 {{ 떠남[도그미트] = true; stage = 끝; }} }}
         stage 끝 {{ }}
         ending 참 requires {condition};
         ending 거짓;"
@@ -1141,8 +1141,8 @@ fn claims_about_the_story_ignore_checkpoints() {
         int(0..5) 캡 = 0;
         start 메가톤;
         stage 메가톤 {
-            rule 떠나기 { move 끝; }
-            rule 매수 requires 캡 >= 5 { move 끝; }
+            rule 떠나기 { stage = 끝; }
+            rule 매수 requires 캡 >= 5 { stage = 끝; }
         }
 
         stage 끝 { }
@@ -1252,6 +1252,34 @@ fn broken_sources_never_crash() {
 }
 
 #[test]
+fn stage_is_the_current_stage_everywhere() {
+    let story = |rule: &str, ending: &str| {
+        let source = format!("int(0..3) 캡 = 0; start 메가톤; stage 메가톤 {{ rule 떠나기 limit 1 {{ {rule} }} }} stage 볼트 {{ }} ending 맞음 requires {ending}; ending 틀림;");
+        run(&source).1.map(|s| s.reached).unwrap_or_else(|| messages(&source))
+    };
+
+    assert_eq!(story("stage = 볼트;", "stage == 볼트 && 볼트 == stage && !(stage != 볼트) && 메가톤 != stage"), ["맞음"]);
+    // It is an assignment: later statements run, and read the new stage.
+    assert_eq!(story("stage = 볼트; if (stage == 볼트) { 캡 += 2; }", "캡 == 2"), ["맞음"]);
+
+    let misuse = "`stage` compares only with the name of a stage, by `==` or `!=`";
+    for condition in ["stage == 볼트 + 1", "stage < 볼트", "stage == stage", "1 == stage"] {
+        assert_eq!(story("캡 = 1;", condition), [misuse], "{condition}");
+    }
+
+    assert_eq!(story("캡 = 1;", "stage"), ["`stage` is not a value of its own"]);
+    assert_eq!(story("캡 = 1;", "stage == 캡"), ["unknown stage `캡`"]);
+    assert_eq!(story("stage += 1;", "캡 == 0"), ["expected `=`, found `+=`"]);
+}
+
+#[test]
+fn stage_is_the_only_reserved_word() {
+    for source in ["int(0..3) stage = 0;", "const int stage = 0;", "enum 곳 { stage }", "enum stage { 곳 }", "stage stage { }", "stage 곳 { rule stage { } }", "stage 곳 { rule 가기(곳 stage) { } }", "ending stage;"] {
+        assert_eq!(messages(source), ["`stage` is the current stage and cannot be a name here"], "{source}");
+    }
+}
+
+#[test]
 fn clamp_goes_before_int_only() {
     assert_eq!(messages("clamp bool 떠남 = false;"), ["expected `int` after `clamp`, found `bool`"]);
     assert_eq!(messages("int(0..3) 캡 = 0 clamp;"), ["expected `;`, found `clamp`"]);
@@ -1328,7 +1356,7 @@ fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
             }
 
             if pick(3) == 0 {
-                body.push(format!("move s{};", stage + 1 + pick(2 - stage as u64)));
+                body.push(format!("stage = s{};", stage + 1 + pick(2 - stage as u64)));
             }
 
             out += &format!("{head} {{ {} }}\n", body.join(" "));
@@ -1344,7 +1372,7 @@ fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
 
     out += "stage s2 { }\n";
     if pick(3) == 0 {
-        out += "checkpoint c { a = 2; move s1; }\n";
+        out += "checkpoint c { a = 2; stage = s1; }\n";
     }
 
     out += &format!("ending e1 requires {};\nending e2 requires {};\n", condition(&mut pick, &[]), condition(&mut pick, &[]));
