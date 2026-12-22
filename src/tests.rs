@@ -1115,8 +1115,41 @@ fn costly_rule_counters_get_a_hint() {
     assert_eq!(summary.unwrap().states, 1 << 17);
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     assert_eq!(diagnostics[0].level, Level::Hint);
-    assert!(diagnostics[0].message.starts_with("rule counters multiply the states by 131072x"), "{}", diagnostics[0].message);
+    assert!(diagnostics[0].message.starts_with("rule counters multiply the states by 131072.0x"), "{}", diagnostics[0].message);
 }
+
+// A story of `water * caps` declared states, with or without a counter that splits each in two.
+fn counted_story(water: usize, caps: usize, limited: bool) -> String {
+    let trade = if limited { "rule 거래 limit 1 { }" } else { "" };
+    format!("int[1, {water}] 물 = 1; int[1, {caps}] 캡 = 1; start 메가톤; stage 메가톤 {{ {trade} rule 뜨기 when 물 < {water} {{ 물 += 1; }} rule 줍기 when 캡 < {caps} {{ 캡 += 1; }} }} ending 끝;")
+}
+
+// What counts is how many states the counters add, not how many times they multiply them.
+#[test]
+fn counters_get_a_hint_for_the_states_they_add() {
+    let messages = |source: &str| {
+        let (diagnostics, _) = check::check(&model(source).1.unwrap(), 4, search::STATE_LIMIT);
+        diagnostics.into_iter().map(|d| d.message).collect::<Vec<_>>()
+    };
+    assert_eq!(messages(&counted_story(27, 37, true)), Vec::<String>::new());
+    assert_eq!(messages(&counted_story(25, 40, true)), ["rule counters multiply the states by 2.0x (1000 declared states, 2000 in all)"]);
+    assert_eq!(messages(&counted_story(50, 40, false)), Vec::<String>::new());
+}
+
+// The total gives away each counter from the others, so no rule splits anything alone.
+#[test]
+fn counters_that_only_split_together_get_a_hint_too() {
+    let stages = 10;
+    let rules = |i: usize| format!("rule 일{i} limit 1 when 합계 < 3 {{ 합계 += 1; }} rule 걷기{i} {{ stage = s{}; }} rule 떠나기{i} when 합계 == 3 {{ stage = 밖; }}", (i + 1) % stages);
+    let source = (0..stages).fold("int[0, 3] 합계 = 0; start s0; stage 밖 { } ending 끝 when stage == 밖;".to_string(), |all, i| all + &format!(" stage s{i} {{ {} }}", rules(i)));
+    let model = model(&source).1.unwrap();
+    let hints: Vec<_> = [1, 4].iter().map(|&threads| check::check(&model, threads, search::STATE_LIMIT).0).collect();
+    assert_eq!(hints[0].len(), 1, "{:?}", hints[0]);
+    assert!(hints[0][0].message.contains("(41 declared states, "), "{}", hints[0][0].message);
+    assert!(hints[0][0].notes[0].ends_with("alone: x1.0"), "{:?}", hints[0][0].notes);
+    assert_eq!(hints[0][0].notes, hints[1][0].notes);
+}
+
 #[test]
 fn abstraction_drops_counters_that_change_nothing() {
     let source = "
@@ -1733,7 +1766,7 @@ fn what_a_later_stage_reads_is_kept_around_loops_too() {
     assert_eq!(messages(source), Vec::<String>::new());
 }
 
-// More rules than are counted exactly: the estimate still has to find the ones that split the states the most.
+// More rules than a hint names: the estimate still has to find the ones that split the states the most.
 #[test]
 fn the_costliest_of_many_counters_are_found() {
     let offers: String = (0..18).map(|i| format!(" offer rule 제안{i} when 단계 == {i} {{ 단계 += 1; }}")).collect();

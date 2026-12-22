@@ -689,13 +689,10 @@ fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Res
     Ok((diagnostics, summary))
 }
 
-// Below this many states a search is fast whatever splits it.
-const COSTLY_STATES: usize = if cfg!(test) { 100_000 } else { 1_000_000 };
-// Hidden counters that multiply the states by at least this much are worth a hint.
-const COSTLY_FACTOR: f64 = 4.0;
-
-// How many rules have the states they split counted exactly.
-const COUNTED_RULES: usize = 16;
+// Searching this many states takes about a second, so counters that add fewer are not worth a hint.
+const COSTLY_STATES: usize = if cfg!(test) { 1_000 } else { 1_000_000 };
+// How many rules a hint names.
+const NAMED_RULES: usize = 5;
 
 // SplitMix64's last step: sums of what it returns are as good as different for different states.
 fn mix(value: u64) -> u64 {
@@ -780,8 +777,7 @@ fn counter_cost(model: &Model, graph: &Graph, threads: usize) -> Option<Diagnost
     };
 
     let visible = distinct_without(&|v| model.variables[v].hidden);
-    let factor = states as f64 / visible as f64;
-    if factor < COSTLY_FACTOR {
+    if states - visible < COSTLY_STATES {
         return None;
     }
 
@@ -789,8 +785,8 @@ fn counter_cost(model: &Model, graph: &Graph, threads: usize) -> Option<Diagnost
     let counters: Vec<usize> = varying.iter().copied().filter(|&v| model.variables[v].hidden).collect();
     let mut rules: Vec<&[usize]> = counters.chunk_by(|&a, &b| model.variables[a].declaration == model.variables[b].declaration).collect();
 
-    // Counting exactly takes a round over all states for each rule, so of many rules an estimate in one round picks the ones to count.
-    if rules.len() > COUNTED_RULES {
+    // Counting exactly takes a round over all states for each rule, so an estimate in one round picks the ones to name.
+    if rules.len() > NAMED_RULES {
         // A sum, so that the part of one rule can be taken out again.
         let part = |at: usize, place: usize| mix((place as u64) << 32 ^ graph.states.value(at, place) as u64);
         let mut sketches = vec![vec![Sketch([0; SKETCH]); rules.len()]; threads];
@@ -805,26 +801,26 @@ fn counter_cost(model: &Model, graph: &Graph, threads: usize) -> Option<Diagnost
         let estimate = |rule: usize| Sketch(std::array::from_fn(|i| sketches.iter().map(|s| s[rule].0[i]).max().unwrap_or(0))).count();
         let mut ranked: Vec<(f64, usize)> = (0..rules.len()).map(|rule| (estimate(rule), rule)).collect();
         ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
-        ranked.truncate(COUNTED_RULES);
+        ranked.truncate(NAMED_RULES);
         ranked.sort_by_key(|(_, rule)| *rule);
         rules = ranked.into_iter().map(|(_, rule)| rules[rule]).collect();
     }
 
     // How much each rule's counters alone split the states, worst first.
+    // Counters that follow from each other split nothing alone, but still do together.
     let mut costs: Vec<(f64, &Span)> = rules
         .into_iter()
         .map(|rule| (states as f64 / distinct_without(&|v| rule.contains(&v)) as f64, &model.variables[rule[0]].declaration))
-        .filter(|(cost, _)| *cost > 1.0)
         .collect();
     costs.sort_by(|a, b| b.0.total_cmp(&a.0));
     let (_, worst) = *costs.first()?;
 
     let mut diagnostic = Diagnostic::hint(
-        format!("rule counters multiply the states by {factor:.0}x ({visible} declared states, {states} in all)"),
+        format!("rule counters multiply the states by {:.1}x ({visible} declared states, {states} in all)", states as f64 / visible as f64),
         worst.clone(),
         "its `limit` splits the states the most",
     );
-    for (cost, rule) in costs.iter().take(5) {
+    for (cost, rule) in &costs {
         let name = model.schemas.iter().find(|s| s.span == **rule).map_or("?", |s| s.name.as_str());
         diagnostic = diagnostic.note(format!("`{name}` alone: x{cost:.1}"));
     }
