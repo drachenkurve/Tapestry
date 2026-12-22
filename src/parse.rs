@@ -45,7 +45,7 @@ pub struct Reference {
     pub span: Span,
 }
 
-// `동료 x`: a parameter of a rule or const, or the variable of `all`, `any`, `count` and `sum`.
+// `동료 x`: a parameter of a rule or const, or the variable of `all`, `any`, `count`, `sum` and `for`.
 #[derive(Debug, Clone)]
 pub struct Parameter {
     pub type_name: Name,
@@ -60,7 +60,7 @@ pub enum Term {
     Name(Reference),
     Times(Reference),
     Count(Parameter, Box<Expression>),
-    Sum(Parameter, Reference),
+    Sum(Parameter, Box<Numeric>),
 }
 
 // Terms added or subtracted left to right: `돈 + 2 - 월세`.
@@ -107,7 +107,8 @@ pub enum Statement {
     Move(Name),
     Assign(Reference, Assignment, Span),
     If(Expression, Vec<Statement>, Vec<Statement>),
-    All(Parameter, Vec<Statement>),
+    // `for (T x) { ... }`: the block once per constant.
+    For(Parameter, Vec<Statement>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -124,8 +125,8 @@ pub struct Rule {
     pub name: Name,
     pub parameters: Vec<Parameter>,
     // Fires at most this many times.
-    pub limit: Option<i64>,
-    pub weight: Option<i64>,
+    pub limit: Option<Numeric>,
+    pub weight: Option<Numeric>,
     pub kind: RuleKind,
     pub condition: Option<Expression>,
     pub statements: Vec<Statement>,
@@ -134,13 +135,13 @@ pub struct Rule {
 // A variable's type together with its start value.
 #[derive(Debug, Clone)]
 pub enum VariableKind {
-    Bool(bool),
+    Bool(Expression),
     Int { min: Numeric, max: Numeric, initial: Numeric, clamp: bool },
     // `동료 동행 = 도그미트;`: the enum's name and one of its constants.
     Enum { type_name: Name, initial: Name },
 }
 
-// `bool 떠남[동료] = false;`, `int(0..30) 캡 = 5 clamp;` or `동료 동행 = 도그미트;`.
+// `bool 떠남[동료] = false;`, `clamp int(0..30) 캡 = 5;` or `동료 동행 = 도그미트;`.
 #[derive(Debug, Clone)]
 pub struct VariableDeclaration {
     pub name: Name,
@@ -197,7 +198,7 @@ pub enum Assertion {
 // Which type a variable declaration starts with.
 enum Declared {
     Bool,
-    Int(Numeric, Numeric),
+    Int { min: Numeric, max: Numeric, clamp: bool },
     Enum(Name),
 }
 
@@ -208,9 +209,9 @@ pub fn parse(tokens: Vec<Token>) -> Result<(Vec<Item>, Vec<Span>), Diagnostic> {
     Ok((items, parser.keywords))
 }
 
-const DECLARATION_WORDS: [&str; 10] = ["import", "enum", "bool", "int", "const", "start", "stage", "ending", "assert", "checkpoint"];
+const DECLARATION_WORDS: [&str; 11] = ["import", "enum", "bool", "int", "clamp", "const", "start", "stage", "ending", "assert", "checkpoint"];
 
-const DECLARATIONS: &str = "`import`, `enum`, `bool`, `int`, an enum name, `const`, `start`, `stage`, `ending`, `assert` or `checkpoint`";
+const DECLARATIONS: &str = "`import`, `enum`, `bool`, `int`, `clamp int`, an enum name, `const`, `start`, `stage`, `ending`, `assert` or `checkpoint`";
 
 struct Parser {
     tokens: Vec<Token>,
@@ -260,10 +261,6 @@ impl Parser {
         matches!(self.peek_ahead(n), TokenKind::Word(_))
     }
 
-    fn is_integer_at(&self, n: usize) -> bool {
-        matches!(self.peek_ahead(n), TokenKind::Integer(_))
-    }
-
     fn eat_symbol(&mut self, symbol: &str) -> bool {
         let hit = self.is_symbol(symbol);
         if hit {
@@ -281,16 +278,15 @@ impl Parser {
         }
 
         match word {
-            "all" | "any" | "count" | "sum" => self.is_symbol_at(1, "(") && self.is_name_at(2) && self.is_name_at(3) && self.is_symbol_at(4, ")"),
+            "all" | "any" | "count" | "sum" | "for" => self.is_symbol_at(1, "(") && self.is_name_at(2) && self.is_name_at(3) && self.is_symbol_at(4, ")"),
             "if" | "times" => self.is_symbol_at(1, "("),
             "move" => self.is_name_at(1),
-            "limit" | "weight" => self.is_integer_at(1),
             "default" | "offer" => self.is_word_at(1, "rule"),
             // `stage == x + 1` compares a variable called `stage`.
             "stage" => {
                 (self.is_symbol_at(1, "==") || self.is_symbol_at(1, "!=")) && self.is_name_at(2) && !self.is_symbol_at(3, "+") && !self.is_symbol_at(3, "-")
             }
-            // The rest only appear where no name could: `rule`, `requires`, `else`, `clamp`, `true`, `false` and the assert words.
+            // The rest only appear where no name could: `rule`, `limit`, `weight`, `requires`, `else` and the assert words.
             _ => true,
         }
     }
@@ -331,15 +327,6 @@ impl Parser {
         }
 
         Err(self.unexpected("a name"))
-    }
-
-    fn unsigned_integer(&mut self) -> Result<i64, Diagnostic> {
-        if let TokenKind::Integer(n) = *self.peek() {
-            self.advance();
-            return Ok(n);
-        }
-
-        Err(self.unexpected("a number"))
     }
 
     // Comma list up to the closing symbol, after the opening one was eaten.
@@ -411,16 +398,6 @@ impl Parser {
         Err(Diagnostic::error(format!("start value of `{}` is required", name.text), self.span(), "expected `=` here").note(format!("for example `{example}`")))
     }
 
-    fn boolean(&mut self) -> Result<bool, Diagnostic> {
-        for (word, value) in [("true", true), ("false", false)] {
-            if self.eat_keyword(word) {
-                return Ok(value);
-            }
-        }
-
-        Err(self.unexpected("`true` or `false`"))
-    }
-
     fn file(&mut self) -> Result<Vec<Item>, Diagnostic> {
         let mut items = Vec::new();
         loop {
@@ -457,13 +434,18 @@ impl Parser {
                     Item::Enum(name, constants)
                 }
                 "bool" => Item::Variable(self.variable(Declared::Bool)?),
-                "int" => {
+                "int" | "clamp" => {
+                    let clamp = word == "clamp";
+                    if clamp && !self.eat_keyword("int") {
+                        return Err(self.unexpected("`int` after `clamp`"));
+                    }
+
                     self.expect_symbol("(")?;
                     let min = self.numeric()?;
                     self.expect_symbol("..")?;
                     let max = self.numeric()?;
                     self.expect_symbol(")")?;
-                    Item::Variable(self.variable(Declared::Int(min, max))?)
+                    Item::Variable(self.variable(Declared::Int { min, max, clamp })?)
                 }
                 "const" => Item::Const(self.constant()?),
                 "start" => {
@@ -538,19 +520,21 @@ impl Parser {
         let indices = if self.eat_symbol("[") { self.list("]", Self::name)? } else { Vec::new() };
         let example = match &declared {
             Declared::Bool => format!("bool {} = false;", name.text),
-            Declared::Int(..) => format!("int(0..10) {} = 0;", name.text),
+            Declared::Int { .. } => format!("int(0..10) {} = 0;", name.text),
             Declared::Enum(type_name) => format!("{} {} = <constant>;", type_name.text, name.text),
         };
 
         self.initializer(&name, &example)?;
         let start = self.span().start;
         let (kind, initial_span) = match declared {
-            Declared::Bool => (VariableKind::Bool(self.boolean()?), start..self.previous_end()),
-            Declared::Int(min, max) => {
-                let initial = self.numeric()?;
-                let span = start..self.previous_end();
-                (VariableKind::Int { min, max, initial, clamp: self.eat_keyword("clamp") }, span)
+            Declared::Bool => {
+                if self.is_word_at(0, "true") || self.is_word_at(0, "false") {
+                    self.keywords.push(self.span());
+                }
+
+                (VariableKind::Bool(self.expression()?), start..self.previous_end())
             }
+            Declared::Int { min, max, clamp } => (VariableKind::Int { min, max, initial: self.numeric()?, clamp }, start..self.previous_end()),
             Declared::Enum(type_name) => (VariableKind::Enum { type_name, initial: self.name()? }, start..self.previous_end()),
         };
 
@@ -582,10 +566,10 @@ impl Parser {
         loop {
             if self.is_keyword("limit") && limit.is_none() {
                 self.keyword();
-                limit = Some(self.unsigned_integer()?);
+                limit = Some(self.numeric()?);
             } else if self.is_keyword("weight") && weight.is_none() {
                 self.keyword();
-                weight = Some(self.unsigned_integer()?);
+                weight = Some(self.numeric()?);
             } else {
                 break;
             }
@@ -635,10 +619,9 @@ impl Parser {
             return Ok(Statement::If(condition, then, otherwise));
         }
 
-        if self.is_keyword("all") {
+        if self.is_keyword("for") {
             let parameter = self.binder()?;
-            let body = if self.is_symbol("{") { self.block()? } else { vec![self.statement()?] };
-            return Ok(Statement::All(parameter, body));
+            return Ok(Statement::For(parameter, self.block()?));
         }
 
         let target = self.reference()?;
@@ -668,25 +651,35 @@ impl Parser {
         Ok(Statement::Assign(target, assignment, span))
     }
 
-    fn starts_expression(&self) -> bool {
-        self.is_name_at(0) || self.is_integer_at(0) || self.is_symbol("(") || self.is_symbol("!") || (self.is_symbol("-") && self.is_integer_at(1))
+    fn starts_numeric(&self) -> bool {
+        self.starts_term(0) || (self.is_symbol("-") && self.starts_term(1))
     }
 
     fn starts_term(&self, n: usize) -> bool {
-        self.is_name_at(n) || self.is_integer_at(n)
+        self.is_symbol_at(n, "(") || matches!(self.peek_ahead(n), TokenKind::Word(_) | TokenKind::Integer(_))
     }
 
     // `a + b - 3`; a leading `-` negates the first term.
     fn numeric(&mut self) -> Result<Numeric, Diagnostic> {
         let start = self.span().start;
-        let first_sign = if self.is_symbol("-") && self.starts_term(1) {
+        if self.is_symbol("-") && self.starts_term(1) {
             self.advance();
-            -1
-        } else {
-            1
-        };
+            let terms = self.term(-1)?;
+            return self.addends(start, terms);
+        }
 
-        let mut terms = vec![(first_sign, self.term()?)];
+        let terms = self.term(1)?;
+        self.addends(start, terms)
+    }
+
+    // One term as a numeric of its own.
+    fn single(&mut self) -> Result<Numeric, Diagnostic> {
+        let start = self.span().start;
+        Ok(Numeric { terms: self.term(1)?, span: start..self.previous_end() })
+    }
+
+    // The rest of a numeric that started with `terms`.
+    fn addends(&mut self, start: usize, mut terms: Vec<(i64, Term)>) -> Result<Numeric, Diagnostic> {
         loop {
             let sign = if self.is_symbol("+") && self.starts_term(1) {
                 1
@@ -697,27 +690,38 @@ impl Parser {
             };
 
             self.advance();
-            terms.push((sign, self.term()?));
+            terms.extend(self.term(sign)?);
         }
 
         Ok(Numeric { terms, span: start..self.previous_end() })
     }
 
-    fn term(&mut self) -> Result<Term, Diagnostic> {
+    // `sign` times one term; a parenthesized numeric gives all of its terms.
+    fn term(&mut self, sign: i64) -> Result<Vec<(i64, Term)>, Diagnostic> {
+        if self.eat_symbol("(") {
+            let inner = self.numeric()?;
+            self.expect_symbol(")")?;
+            return Ok(inner.terms.into_iter().map(|(s, term)| (sign * s, term)).collect());
+        }
+
+        Ok(vec![(sign, self.plain_term()?)])
+    }
+
+    fn plain_term(&mut self) -> Result<Term, Diagnostic> {
         if let TokenKind::Integer(n) = *self.peek() {
             self.advance();
             return Ok(Term::Integer(n));
         }
 
-        // The body stops before any comparison, so `count(동료 x) 떠남[x] >= 2` compares the count.
+        // The body ends before any comparison, so `count(동료 x) 떠남[x] >= 2` compares the count.
         if self.is_keyword("count") {
             let parameter = self.binder()?;
-            return Ok(Term::Count(parameter, Box::new(self.unary(false)?)));
+            return Ok(Term::Count(parameter, Box::new(self.operand()?)));
         }
 
         if self.is_keyword("sum") {
             let parameter = self.binder()?;
-            return Ok(Term::Sum(parameter, self.reference()?));
+            return Ok(Term::Sum(parameter, Box::new(self.single()?)));
         }
 
         // `times(rule)` reads a rule counter, unless a variable called `times` exists; grounding decides.
@@ -735,7 +739,7 @@ impl Parser {
         Ok(Term::Name(self.reference()?))
     }
 
-    // `||` binds looser than `&&`, and `!` binds tightest.
+    // From loosest to tightest: `||`, `&&`, a comparison, `+` and `-`, and whatever stands in front of an operand.
     fn expression(&mut self) -> Result<Expression, Diagnostic> {
         Ok(self.expression_with_parts()?.0)
     }
@@ -759,7 +763,7 @@ impl Parser {
         let mut parts = Vec::new();
         loop {
             let start = self.span().start;
-            let part = self.unary(true)?;
+            let part = self.comparison()?;
             parts.push((start..self.previous_end(), part));
             if !self.eat_symbol("&&") {
                 break;
@@ -770,20 +774,8 @@ impl Parser {
         Ok((expression, parts))
     }
 
-    // `!`, a quantifier, `stage == s`, a parenthesized condition, or a value with an optional comparison.
-    // Without `compare` it stops before any comparison, so `count(동료 x) a[x] >= 2` compares the count.
-    fn unary(&mut self, compare: bool) -> Result<Expression, Diagnostic> {
-        if self.eat_symbol("!") {
-            return Ok(Expression::Not(Box::new(self.unary(compare)?)));
-        }
-
-        for (word, all) in [("all", true), ("any", false)] {
-            if self.is_keyword(word) {
-                let parameter = self.binder()?;
-                return Ok(Expression::Quantified(all, parameter, Box::new(self.unary(compare)?)));
-            }
-        }
-
+    // `stage == s`, or an operand with an optional comparison.
+    fn comparison(&mut self) -> Result<Expression, Diagnostic> {
         // `stage == name` or `stage != name` tests the current stage.
         if self.is_keyword("stage") {
             self.keyword();
@@ -792,29 +784,82 @@ impl Parser {
             return Ok(Expression::Stage(equal, self.name()?));
         }
 
+        let start = self.span().start;
+        let left = if self.is_symbol("!") || self.is_symbol("(") || self.is_keyword("all") || self.is_keyword("any") {
+            let operand = self.operand()?;
+            if !self.continues() {
+                return Ok(operand);
+            }
+
+            let terms = match operand {
+                Expression::Atom(reference) => vec![(1, Term::Name(reference))],
+                Expression::Value(numeric) => numeric.terms,
+                _ => return Err(self.not_a_number(start)),
+            };
+
+            self.addends(start, terms)?
+        } else if self.starts_numeric() {
+            self.numeric()?
+        } else {
+            return Err(self.unexpected("a condition"));
+        };
+
+        let Some(operator) = self.operator() else {
+            return Ok(Self::plain(left));
+        };
+
+        let right = self.numeric()?;
+        // As in C++, `a < b == c` compares the result of `a < b`, and here a condition is never compared.
+        if self.continues() {
+            return Err(self.not_a_number(start));
+        }
+
+        Ok(Expression::Compare(left, operator, right))
+    }
+
+    // Whether what was just read is the left side of a `+`, `-` or comparison.
+    fn continues(&self) -> bool {
+        matches!(self.peek(), TokenKind::Symbol("+" | "-" | "==" | "!=" | ">=" | "<=" | ">" | "<"))
+    }
+
+    fn not_a_number(&self, start: usize) -> Diagnostic {
+        Diagnostic::error("a condition cannot be compared or added to", start..self.previous_end(), "this is a condition")
+            .note("`!`, `all` and `any` apply before a comparison; write `( )` around a comparison inside them, and join comparisons with `&&`")
+    }
+
+    // What `!`, `all`, `any` and `count` apply to: one name, number or `( )`, with more of them in front if need be.
+    // It ends before any `+` or comparison.
+    fn operand(&mut self) -> Result<Expression, Diagnostic> {
+        if self.eat_symbol("!") {
+            return Ok(Expression::Not(Box::new(self.operand()?)));
+        }
+
+        for (word, all) in [("all", true), ("any", false)] {
+            if self.is_keyword(word) {
+                let parameter = self.binder()?;
+                return Ok(Expression::Quantified(all, parameter, Box::new(self.operand()?)));
+            }
+        }
+
         if self.eat_symbol("(") {
             let inner = self.expression()?;
             self.expect_symbol(")")?;
             return Ok(inner);
         }
 
-        if !compare {
-            return Ok(Expression::Atom(self.reference()?));
-        }
-
-        if !self.starts_expression() {
+        if !self.starts_term(0) {
             return Err(self.unexpected("a condition"));
         }
 
-        let left = self.numeric()?;
-        if let Some(operator) = self.operator() {
-            return Ok(Expression::Compare(left, operator, self.numeric()?));
-        }
+        Ok(Self::plain(self.single()?))
+    }
 
-        Ok(match left.as_name() {
+    // A numeric that is one name is that name, whatever its type.
+    fn plain(numeric: Numeric) -> Expression {
+        match numeric.as_name() {
             Some(reference) => Expression::Atom(reference.clone()),
-            None => Expression::Value(left),
-        })
+            None => Expression::Value(numeric),
+        }
     }
 
     // `||`, `&&` and `!` bind as in conditions.

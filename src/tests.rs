@@ -399,7 +399,7 @@ fn typed_rules_are_grounded_per_constant() {
             rule 내보내기(동료 x, 동료 y) requires 남은_날 > 0 && x != y && 친함(y) && !떠남[x] {
                 남은_날 -= 1;
                 떠남[x] = true;
-                all(동료 z) 호감[z] = 0;
+                for (동료 z) { 호감[z] = 0; }
             }
         }
 
@@ -643,7 +643,7 @@ fn count_and_sum_aggregate_over_a_type() {
 #[test]
 fn clamp_stops_at_the_bound() {
     let source = "
-        int(0..3) 방사능 = 2 clamp;
+        clamp int(0..3) 방사능 = 2;
         start 메가톤;
         stage 메가톤 {
             rule 노출 limit 1 { 방사능 += 5; }
@@ -786,7 +786,7 @@ fn state_nobody_reads_is_a_warning() {
             rule 시작 requires !결정함 {
                 결정함 = true;
                 그림자_손 = true;
-                all(동료 x) 호감[x] += 1;
+                for (동료 x) { 호감[x] += 1; }
             }
         }
 
@@ -1051,6 +1051,94 @@ fn abstraction_keeps_a_limit_that_bounds_a_value() {
     assert_eq!(summary.reached, vec!["부자", "그_외"]);
     assert_eq!(summary.states, check::check_unmasked(&model(source).1.unwrap()).1.states);
 }
+// Whether `condition` holds at the start of a play with 캡 = 3, 떠남[도그미트] and 호감 = 2 for both.
+fn holds(condition: &str) -> bool {
+    let source = format!(
+        "enum 동료 {{ 도그미트, 포크스 }}
+        const int 셋 = 3;
+        int(0..9) 캡 = 3;
+        int(0..9) 호감[동료] = 2;
+        bool 떠남[동료] = false;
+        start 메가톤;
+        stage 메가톤 {{ rule 이별 limit 1 {{ 떠남[도그미트] = true; move 끝; }} }}
+        stage 끝 {{ }}
+        ending 참 requires {condition};
+        ending 거짓;"
+    );
+    let (diagnostics, summary) = run(&source);
+    let errors: Vec<_> = diagnostics.iter().filter(|d| d.level == Level::Error && !d.message.contains("unreachable")).collect();
+    assert!(errors.is_empty(), "{condition}: {errors:?}");
+    summary.unwrap().reached == ["참"]
+}
+
+#[test]
+fn what_stands_in_front_binds_before_a_comparison() {
+    for condition in [
+        "!(캡 >= 4)",
+        "all(동료 x) (호감[x] >= 2)",
+        "!any(동료 x) (호감[x] > 2)",
+        "any(동료 x) !떠남[x] && any(동료 x) 떠남[x]",
+        "all(동료 x) any(동료 y) (x != y)",
+        "count(동료 x) 떠남[x] == 1",
+        "count(동료 x) !떠남[x] + 1 == 2",
+        "count(동료 x) (호감[x] >= 2) == 2",
+        "sum(동료 x) 호감[x] + 1 == 5",
+    ] {
+        assert!(holds(condition), "{condition}");
+    }
+
+    for condition in ["!캡 >= 4", "all(동료 x) 호감[x] >= 2", "캡 >= 1 == 떠남[도그미트]", "1 <= 캡 <= 3", "(캡 >= 1 && 캡 <= 3) + 1 >= 1"] {
+        let source = format!("enum 동료 {{ 도그미트 }} int(0..9) 캡 = 3; int(0..9) 호감[동료] = 2; bool 떠남[동료] = false; start 메가톤; stage 메가톤 {{ }} ending 끝 requires {condition};");
+        assert_eq!(messages(&source), ["a condition cannot be compared or added to"], "{condition}");
+    }
+}
+
+#[test]
+fn parentheses_group_numbers_anywhere() {
+    for condition in [
+        "(캡 + 1) >= 4",
+        "캡 - (셋 - 1) == 1",
+        "10 - (캡 - (1 - 셋)) == 5",
+        "-(캡 - 4) == 1",
+        "((캡)) == (셋)",
+        "sum(동료 x) (호감[x] - 1) == 2",
+        "((캡 + 1) >= 4 && (캡 >= 3))",
+    ] {
+        assert!(holds(condition), "{condition}");
+    }
+}
+
+#[test]
+fn constants_are_accepted_wherever_a_constant_is() {
+    let source = "
+        const int 두_번 = 2;
+        const bool 항상 = 두_번 >= 2 && !false;
+        bool 열림 = 항상;
+        int(0..9) 캡 = 0;
+        start 메가톤;
+        stage 메가톤 { rule 약탈 limit 두_번 + 1 weight 두_번 requires 열림 { 캡 += 1; } }
+        ending 셋 requires 캡 == 3;
+    ";
+    let (diagnostics, summary) = run(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(summary.unwrap().reached, ["셋"]);
+
+    let around = |declaration: &str, head: &str| messages(&format!("int(0..3) 캡 = 0; {declaration} start 메가톤; stage 메가톤 {{ rule 약탈 {head} {{ 캡 = 1; }} }} ending 끝 requires 캡 >= 0;"));
+    let first = |list: Vec<String>| list.into_iter().next().unwrap_or_default();
+    assert_eq!(first(around("bool 열림 = 캡 >= 1;", "limit 1")), "expected a constant number");
+    assert_eq!(first(around("bool 문 = false; bool 열림 = 문;", "limit 1")), "expected a constant bool");
+    assert_eq!(first(around("const bool 고리 = 고리; bool 열림 = 고리;", "limit 1")), "const `고리` refers to itself");
+    assert_eq!(first(around("", "limit 캡")), "expected a constant number");
+    assert_eq!(first(around("", "limit -1")), "`limit` must be at least 0");
+    assert_eq!(first(around("", "limit 1 weight 0")), "`weight` must be at least 1");
+}
+
+#[test]
+fn clamp_goes_before_int_only() {
+    assert_eq!(messages("clamp bool 떠남 = false;"), ["expected `int` after `clamp`, found `bool`"]);
+    assert_eq!(messages("int(0..3) 캡 = 0 clamp;"), ["expected `;`, found `clamp`"]);
+}
+
 #[test]
 fn stored_states_come_back_unchanged() {
     // One range per width, with negative and extreme bounds.
@@ -1086,7 +1174,7 @@ fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
         }
     };
 
-    let mut out = String::from("enum 상점 { p, q, r }\nint(0..4) a = 0;\nint(0..4) b = 0 clamp;\nbool f = false;\nstart s0;\n");
+    let mut out = String::from("enum 상점 { p, q, r }\nint(0..4) a = 0;\nclamp int(0..4) b = 0;\nbool f = false;\nstart s0;\n");
     let mut limited: Vec<String> = Vec::new();
     let mut names = Vec::new();
     for stage in 0..2 {

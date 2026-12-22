@@ -68,7 +68,8 @@ Names can be any Unicode identifier, Hangul included. `//` starts a line comment
 
 There are three types: `bool`, `int(min..max)` and each `enum`.
 Types never convert: a condition is a `bool`, arithmetic takes only `int`s, and an enum compares only with the same enum.
-Operators are C style: `!`, `&&` and `||` for logic, `==`, `!=`, `<`, `<=`, `>`, `>=` for comparison; `||` binds loosest.
+Operators are C style: `!`, `&&` and `||` for logic, `==`, `!=`, `<`, `<=`, `>`, `>=` for comparison, `+` and `-` for arithmetic.
+They bind as in C++, from tightest to loosest: `!`, then `+` and `-`, comparisons, `&&`, `||`; `( )` groups any of them.
 There is no `float`; write a ratio as an `int`, such as `int(0..100) chance = 50;`.
 
 A tour of every feature:
@@ -88,7 +89,7 @@ bool contract_done = false;
 bool in_debt = false;
 bool left[companion] = false;               // one bool per constant, indexed with [ ]
 int(0..cap_limit) caps = 5;                 // an integer with a range
-int(0..2) affinity[companion] = 0 clamp;    // stops at the bound instead of failing
+clamp int(0..2) affinity[companion] = 0;    // stops at the bound instead of failing
 companion follower = dogmeat;               // holds one constant of the enum
 
 start megaton;                              // first stage of the main play
@@ -102,7 +103,7 @@ stage megaton {
     {
         left[x] = true;
         follower = y;
-        all(companion z) affinity[z] = 0;
+        for (companion z) { affinity[z] = 0; }
     }
 
     offer rule slaver_deal { caps += 5; }   // accept or decline, once
@@ -156,7 +157,7 @@ Keywords are contextual: a word is a keyword only where the grammar expects one,
 | `limit` | rule head | fires at most N times |
 | `weight` | rule head | how likely `run` picks the rule (default 1) |
 | `requires` | rule head, ending | the condition under which the rule fires or the ending matches |
-| `clamp` | after an `int` start value | out-of-range results stop at the bound instead of failing |
+| `clamp` | declaration, before `int` | out-of-range results stop at the bound instead of failing |
 | `true`, `false` | `bool` value | the two bool values |
 | `all`, `any` | condition, before `(T x)` | holds for every or some constant |
 | `count` | number, before `(T x)` | how many constants satisfy a condition |
@@ -169,7 +170,7 @@ Keywords are contextual: a word is a keyword only where the grammar expects one,
 | `fires` | assert, before `(` | some play from `start` fires the rule |
 | `move` | statement | moves to another stage |
 | `if`, `else` | statement | runs one block or the other |
-| `all` | statement, before `(T x)` | runs a statement or block once per constant |
+| `for` | statement, before `(T x)` | runs a block once per constant |
 
 ### Grammar
 
@@ -177,8 +178,8 @@ Keywords are contextual: a word is a keyword only where the grammar expects one,
 file        = { declaration } ;
 declaration = "import" quoted ";"
             | "enum" name "{" name { "," name } [ "," ] "}"
-            | "bool" name [ indices ] "=" ( "true" | "false" ) ";"
-            | "int" "(" numeric ".." numeric ")" name [ indices ] "=" numeric [ "clamp" ] ";"
+            | "bool" name [ indices ] "=" condition ";"
+            | [ "clamp" ] "int" "(" numeric ".." numeric ")" name [ indices ] "=" numeric ";"
             | name name [ indices ] "=" name ";"
             | "const" "bool" name [ parameters ] "=" condition ";"
             | "const" "int" name [ parameters ] "=" numeric ";"
@@ -190,31 +191,34 @@ declaration = "import" quoted ";"
 indices     = "[" name { "," name } "]" ;
 parameters  = "(" name name { "," name name } ")" ;
 rule        = [ "default" | "offer" ] "rule" name [ parameters ]
-              { "limit" integer | "weight" integer } [ "requires" condition ] block ;
+              { "limit" numeric | "weight" numeric } [ "requires" condition ] block ;
 
 block       = "{" { statement } "}" ;
 statement   = "move" name ";"
             | if
-            | "all" "(" name name ")" ( block | statement )
+            | "for" "(" name name ")" block
             | reference ( "=" condition | "+=" numeric | "-=" numeric ) ";" ;
 if          = "if" "(" condition ")" block [ "else" ( block | if ) ] ;
 
 condition   = conjunction { "||" conjunction } ;
-conjunction = unary { "&&" unary } ;
-unary       = "!" unary
-            | ( "all" | "any" ) "(" name name ")" unary
-            | "stage" ( "==" | "!=" ) name
-            | "(" condition ")"
-            | numeric [ operator numeric ] ;
+conjunction = comparison { "&&" comparison } ;
+comparison  = "stage" ( "==" | "!=" ) name
+            | operand
+            | numeric operator numeric
+            | numeric ;
 operator    = "==" | "!=" | ">=" | "<=" | ">" | "<" ;
 
 numeric     = [ "-" ] term { ( "+" | "-" ) term } ;
 term        = integer
             | reference
             | "times" "(" reference ")"
-            | "count" "(" name name ")" simple
-            | "sum" "(" name name ")" reference ;
-simple      = "!" simple | ( "all" | "any" ) "(" name name ")" simple | "(" condition ")" | reference ;
+            | "count" "(" name name ")" operand
+            | "sum" "(" name name ")" term
+            | "(" numeric ")" ;
+operand     = "!" operand
+            | ( "all" | "any" ) "(" name name ")" operand
+            | "(" condition ")"
+            | term ;
 reference   = [ name "::" ] name [ "[" name { "," name } "]" | "(" name { "," name } ")" ] ;
 
 assertion   = claims { "||" claims } ;
@@ -229,13 +233,13 @@ claim       = "!" claim
 
 Notes:
 - `name name = name;` declares a variable of an enum: the first name is the enum, the start value one of its constants.
-- Parameters and the variables of `all`, `any`, `count` and `sum` put the type first: `(companion x)`.
+- Parameters and the variables of `all`, `any`, `count`, `sum` and `for` put the type first: `(companion x)`.
 - An indexed variable is read and written with `[ ]`, a `const` with parameters is called with `( )`, and so is a rule instance in `times`.
 - A bare name as a condition is a `bool` or a `const bool`; as a number it is an `int` or a `const int`.
 - `==` and `!=` compare two `int`s or two values of one enum; `<`, `<=`, `>`, `>=` compare only `int`s. A `bool` is never compared.
 - `x = value;` sets any variable, including a `bool` to a condition (`poor = caps < 3;`); `x += n;` and `x -= n;` change an `int`.
-- `count(T x)` takes a simple condition, so `count(T x) a[x] >= 2` compares the count; write `count(T x) (v[x] >= 2)` for a comparison inside.
-- Range bounds and `int` start values must be constant: integers and `const int` names without parameters.
+- `all(T x)`, `any(T x)`, `count(T x)` and `sum(T x)` bind as tightly as `!`: they take the one name or `( )` that follows. So `count(T x) a[x] >= 2` compares the count, and a comparison inside needs `( )`: `all(T x) (v[x] >= 2)`, `!(caps >= 2)`.
+- Range bounds, `limit`, `weight` and the start values of `int` and `bool` must be constant: numbers, `true`, `false`, and `const` names without parameters.
 - `stage::rule` names a rule of one stage inside `times` and `fires`, when the name is used in several stages.
 - Game variables appear in an `assert` only inside `always(...)` and `sometimes(...)`.
 

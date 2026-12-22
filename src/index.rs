@@ -197,7 +197,7 @@ impl Index {
                         }
                     }
                     VariableKind::Enum { initial, .. } => self.mention(initial, &[SymbolKind::Constant]),
-                    VariableKind::Bool(_) => {}
+                    VariableKind::Bool(initial) => self.expression(initial),
                 }
             }
             Item::Const(declaration) => self.scoped(&declaration.parameters, |index| match &declaration.body {
@@ -207,6 +207,10 @@ impl Index {
             Item::Start(name) => self.mention(name, &[SymbolKind::Stage]),
             Item::Stage(_, rules) => {
                 for rule in rules {
+                    for numeric in rule.limit.iter().chain(&rule.weight) {
+                        self.numeric(numeric);
+                    }
+
                     self.scoped(&rule.parameters, |index| {
                         if let Some(condition) = &rule.condition {
                             index.expression(condition);
@@ -244,7 +248,7 @@ impl Index {
                 Term::Name(reference) => self.reference(reference, &VALUES),
                 Term::Times(reference) => self.times(reference),
                 Term::Count(parameter, body) => self.scoped(std::slice::from_ref(parameter), |index| index.expression(body)),
-                Term::Sum(parameter, reference) => self.scoped(std::slice::from_ref(parameter), |index| index.reference(reference, &VALUES)),
+                Term::Sum(parameter, body) => self.scoped(std::slice::from_ref(parameter), |index| index.numeric(body)),
             }
         }
     }
@@ -300,7 +304,7 @@ impl Index {
                         Assignment::Add(amount) => self.numeric(amount),
                     }
                 }
-                Statement::All(parameter, body) => self.scoped(std::slice::from_ref(parameter), |index| index.statements(body)),
+                Statement::For(parameter, body) => self.scoped(std::slice::from_ref(parameter), |index| index.statements(body)),
                 Statement::If(condition, then, otherwise) => {
                     self.expression(condition);
                     self.statements(then);

@@ -67,6 +67,7 @@ struct SchemaEntry<'a> {
     counters: HashMap<Vec<usize>, usize>,
     // Whether an offer instance was accepted or declined.
     decided: HashMap<Vec<usize>, usize>,
+    weight: u32,
 }
 
 #[derive(Default)]
@@ -253,7 +254,11 @@ impl<'a> Grounder<'a> {
 
         let indices: Vec<usize> = declaration.indices.iter().filter_map(|t| self.enumeration_of(t)).collect();
         let (kind, min, max, initial, clamp) = match &declaration.kind {
-            VariableKind::Bool(on) => (ValueKind::Bool, 0, 1, i64::from(*on), false),
+            VariableKind::Bool(initial) => {
+                // As with an enum below, the variable is declared even when its start value is wrong.
+                let on = self.constant_bool(initial, &declaration.initial_span).unwrap_or(false);
+                (ValueKind::Bool, 0, 1, i64::from(on), false)
+            }
             VariableKind::Int { min, max, initial, clamp } => {
                 let (Some(min), Some(max), Some(initial)) = (self.constant_number(min), self.constant_number(max), self.constant_number(initial)) else {
                     return;
@@ -521,8 +526,8 @@ impl<'a> Grounder<'a> {
                 Term::Name(reference) => self.int(reference, bindings)?,
                 Term::Times(reference) => self.times(reference, bindings)?,
                 Term::Count(parameter, body) => Number::Count(self.for_each(parameter, bindings, |g, inner| g.condition(body, inner))?.into_iter().collect::<Option<_>>()?),
-                Term::Sum(parameter, reference) => {
-                    let parts = self.for_each(parameter, bindings, |g, inner| g.int(reference, inner))?;
+                Term::Sum(parameter, body) => {
+                    let parts = self.for_each(parameter, bindings, |g, inner| g.number(body, inner))?;
                     Number::Sum(parts.into_iter().map(|p| p.map(|p| (1, p))).collect::<Option<_>>()?)
                 }
             };
@@ -556,7 +561,7 @@ impl<'a> Grounder<'a> {
         let schema = self.find_schema(reference, "times")?;
         if self.schemas[schema].counters.is_empty() {
             self.errors.push(Diagnostic::error(format!("rule `{n}` has no `limit`, so `times` cannot read it"), reference.span.clone(), "not counted")
-                .note(format!("write `rule {n} limit <N>: ...`, or make it an `offer rule`")));
+                .note(format!("write `rule {n} limit <N> {{ ... }}`, or make it an `offer rule`")));
             return None;
         }
 
@@ -658,7 +663,7 @@ impl<'a> Grounder<'a> {
         }
     }
 
-    // The rule a reference names, by its name alone or with a `stage.` prefix.
+    // The rule a reference names, by its name alone or with a `stage::` prefix.
     fn find_schema(&mut self, reference: &Reference, form: &str) -> Option<usize> {
         let n = &reference.name.text;
         let stage = match &reference.stage {
@@ -678,7 +683,7 @@ impl<'a> Grounder<'a> {
             }
             _ => {
                 self.errors.push(Diagnostic::error(format!("rule name `{n}` is used in several stages"), reference.span.clone(), "ambiguous")
-                    .note(format!("write `{form}(<stage>.{n})`")));
+                    .note(format!("write `{form}(<stage>::{n})`")));
                 None
             }
         }
@@ -764,10 +769,56 @@ impl<'a> Grounder<'a> {
         Some(total)
     }
 
+    // A condition made only of `true`, `false`, constant numbers and `const bool` names, evaluated now.
+    fn constant_bool(&mut self, expression: &Expression, around: &Span) -> Option<bool> {
+        match expression {
+            Expression::Atom(reference) if reference.arguments.is_empty() && reference.stage.is_none() => {
+                let n = &reference.name.text;
+                if let Some(entry) = self.consts.get(n)
+                    && let (ConstBody::Condition(body), true) = (entry.body, entry.parameters.is_empty())
+                {
+                    if self.expansion_stack.contains(n) {
+                        self.errors.push(Diagnostic::error(format!("const `{n}` refers to itself"), reference.span.clone(), "recursive use"));
+                        return None;
+                    }
+
+                    self.expansion_stack.push(n.clone());
+                    let value = self.constant_bool(body, &reference.span);
+                    self.expansion_stack.pop();
+                    return value;
+                }
+
+                if n == "true" || n == "false" {
+                    return Some(n == "true");
+                }
+            }
+            Expression::Compare(left, operator, right) => return Some(operator.evaluate(self.constant_number(left)?, self.constant_number(right)?)),
+            Expression::Not(inner) => return self.constant_bool(inner, around).map(|on| !on),
+            Expression::And(parts) => return parts.iter().map(|p| self.constant_bool(p, around)).try_fold(true, |all, on| on.map(|on| all && on)),
+            Expression::Or(parts) => return parts.iter().map(|p| self.constant_bool(p, around)).try_fold(false, |any, on| on.map(|on| any || on)),
+            _ => {}
+        }
+
+        self.errors.push(Diagnostic::error("expected a constant bool", around.clone(), "not constant")
+            .note("only `true`, `false`, constant numbers and `const bool` names without parameters can be used here"));
+        None
+    }
+
     // A counter the grounder adds for a rule; its declaration is the rule's name.
     fn hidden(&mut self, name: String, max: i64, rule: &Span) -> usize {
         self.variables.push(Variable { name, kind: ValueKind::Int, hidden: true, min: 0, max, initial: 0, clamp: false, declaration: rule.clone() });
         self.variables.len() - 1
+    }
+
+    // The constant after `limit` or `weight`; one below `least` is reported and raised to it.
+    fn rule_number(&mut self, written: Option<&Numeric>, word: &str, least: u32) -> Option<u32> {
+        let written = written?;
+        let value = self.constant_number(written)?;
+        if value < i64::from(least) {
+            self.errors.push(Diagnostic::error(format!("`{word}` must be at least {least}"), written.span.clone(), format!("this is {value}")));
+        }
+
+        Some(value.clamp(i64::from(least), i64::from(u32::MAX)) as u32)
     }
 
     fn declare_schemas(&mut self, items: &'a [Item]) -> Vec<Schema> {
@@ -797,17 +848,15 @@ impl<'a> Grounder<'a> {
                     self.errors.push(Diagnostic::error("an `offer rule` is decided once and takes no `limit`", written.name.span.clone(), "offer"));
                 }
 
-                if written.weight == Some(0) {
-                    self.errors.push(Diagnostic::error("`weight` must be at least 1", written.name.span.clone(), "weight 0"));
-                }
-
+                let weight = self.rule_number(written.weight.as_ref(), "weight", 1).unwrap_or(1);
+                let written_limit = self.rule_number(written.limit.as_ref(), "limit", 0);
                 let types = self.parameter_types(&written.parameters);
-                let limit = if written.kind == RuleKind::Offer { Some(1) } else { written.limit };
+                let limit = if written.kind == RuleKind::Offer { Some(1) } else { written_limit };
                 let (mut counters, mut decided) = (HashMap::new(), HashMap::new());
                 for arguments in self.combinations(&types) {
                     let instance = format!("{}::{}", stage_name.text, self.instance_name(&written.name.text, &arguments, "()"));
                     if let Some(limit) = limit {
-                        counters.insert(arguments.clone(), self.hidden(format!("times({instance})"), limit, &written.name.span));
+                        counters.insert(arguments.clone(), self.hidden(format!("times({instance})"), i64::from(limit), &written.name.span));
                     }
 
                     if written.kind == RuleKind::Offer {
@@ -816,7 +865,7 @@ impl<'a> Grounder<'a> {
                 }
 
                 schemas.push(Schema { name: format!("{}::{}", stage_name.text, written.name.text), span: written.name.span.clone() });
-                self.schemas.push(SchemaEntry { stage, written, types, counters, decided });
+                self.schemas.push(SchemaEntry { stage, written, types, counters, decided, weight });
             }
         }
 
@@ -827,7 +876,7 @@ impl<'a> Grounder<'a> {
         let mut rules = Vec::new();
         for schema in 0..self.schemas.len() {
             let (stage, written, types) = (self.schemas[schema].stage, self.schemas[schema].written, self.schemas[schema].types.clone());
-            let weight = written.weight.unwrap_or(1).max(1) as u32;
+            let weight = self.schemas[schema].weight;
             for arguments in self.combinations(&types) {
                 let bindings: Bindings = written.parameters.iter().map(|p| p.name.text.clone()).zip(arguments.iter().copied()).collect();
                 let condition = written.condition.as_ref().map_or(Some(Condition::Constant(true)), |c| self.condition(c, &bindings));
@@ -883,7 +932,7 @@ impl<'a> Grounder<'a> {
                     out.push(Change::Move(stage));
                 }
             }
-            Statement::All(parameter, body) => {
+            Statement::For(parameter, body) => {
                 if let Some(groups) = self.for_each(parameter, bindings, |g, inner| g.statements(body, inner)) {
                     out.extend(groups.into_iter().flatten());
                 }

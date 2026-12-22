@@ -68,7 +68,8 @@ error: dead end: no rule applies and no ending matches
 
 타입은 `bool`, `int(min..max)`, 그리고 각 `enum`의 세 종류입니다.
 타입은 암묵적으로 변환되지 않습니다. 조건은 `bool`이어야 하고, 산술에는 `int`만 쓸 수 있으며, enum은 같은 enum끼리만 비교합니다.
-연산자도 C 스타일입니다. 논리 연산은 `!`, `&&`, `||`, 비교는 `==`, `!=`, `<`, `<=`, `>`, `>=`를 쓰고, `||`가 가장 느슨하게 묶입니다.
+연산자도 C 스타일입니다. 논리 연산은 `!`, `&&`, `||`, 비교는 `==`, `!=`, `<`, `<=`, `>`, `>=`, 산술은 `+`, `-`를 씁니다.
+묶이는 순서도 C++과 같습니다. 먼저 묶이는 것부터 `!`, `+`와 `-`, 비교, `&&`, `||` 순서이고, 어디서든 `( )`로 묶을 수 있습니다.
 `float`는 없습니다. 비율은 `int(0..100) 확률 = 50;`처럼 정수로 씁니다.
 
 모든 기능을 한 번씩 쓰는 예시입니다.
@@ -88,7 +89,7 @@ bool 계약_완료 = false;
 bool 빚짐 = false;
 bool 떠남[동료] = false;                      // 상수마다 bool 하나, [ ]로 인덱스합니다
 int(0..캡_상한) 캡 = 5;                        // 범위가 있는 정수
-int(0..2) 호감[동료] = 0 clamp;               // 범위를 넘으면 오류 대신 경계에서 멈춥니다
+clamp int(0..2) 호감[동료] = 0;               // 범위를 넘으면 오류 대신 경계에서 멈춥니다
 동료 동행 = 도그미트;                           // enum의 상수 하나를 담습니다
 
 start 메가톤;                                 // 메인 플레이의 첫 스테이지
@@ -102,7 +103,7 @@ stage 메가톤 {
     {
         떠남[x] = true;
         동행 = y;
-        all(동료 z) 호감[z] = 0;
+        for (동료 z) { 호감[z] = 0; }
     }
 
     offer rule 노예상과_거래 { 캡 += 5; }        // 받거나 거절하거나, 한 번만
@@ -156,7 +157,7 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 | `limit` | 규칙 머리 | 최대 N번까지만 발동합니다 |
 | `weight` | 규칙 머리 | `run`이 이 규칙을 고를 가능성 (기본 1) |
 | `requires` | 규칙 머리, 엔딩 | 규칙이 발동하거나 엔딩이 맞는 조건 |
-| `clamp` | `int`의 시작값 뒤 | 범위를 넘으면 오류 대신 경계에서 멈춥니다 |
+| `clamp` | 선언, `int` 앞 | 범위를 넘으면 오류 대신 경계에서 멈춥니다 |
 | `true`, `false` | `bool` 값 | bool의 두 값 |
 | `all`, `any` | 조건, `(T x)` 앞 | 모든 상수 또는 어떤 상수에 대해 성립합니다 |
 | `count` | 숫자, `(T x)` 앞 | 조건을 만족하는 상수의 개수 |
@@ -169,7 +170,7 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 | `fires` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이에서 그 규칙이 발동합니다 |
 | `move` | 문장 | 다른 스테이지로 이동합니다 |
 | `if`, `else` | 문장 | 조건에 따라 한쪽 블록만 실행합니다 |
-| `all` | 문장, `(T x)` 앞 | 상수마다 문장이나 블록을 한 번씩 실행합니다 |
+| `for` | 문장, `(T x)` 앞 | 상수마다 블록을 한 번씩 실행합니다 |
 
 ### 문법
 
@@ -177,8 +178,8 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 file        = { declaration } ;
 declaration = "import" quoted ";"
             | "enum" name "{" name { "," name } [ "," ] "}"
-            | "bool" name [ indices ] "=" ( "true" | "false" ) ";"
-            | "int" "(" numeric ".." numeric ")" name [ indices ] "=" numeric [ "clamp" ] ";"
+            | "bool" name [ indices ] "=" condition ";"
+            | [ "clamp" ] "int" "(" numeric ".." numeric ")" name [ indices ] "=" numeric ";"
             | name name [ indices ] "=" name ";"
             | "const" "bool" name [ parameters ] "=" condition ";"
             | "const" "int" name [ parameters ] "=" numeric ";"
@@ -190,31 +191,34 @@ declaration = "import" quoted ";"
 indices     = "[" name { "," name } "]" ;
 parameters  = "(" name name { "," name name } ")" ;
 rule        = [ "default" | "offer" ] "rule" name [ parameters ]
-              { "limit" integer | "weight" integer } [ "requires" condition ] block ;
+              { "limit" numeric | "weight" numeric } [ "requires" condition ] block ;
 
 block       = "{" { statement } "}" ;
 statement   = "move" name ";"
             | if
-            | "all" "(" name name ")" ( block | statement )
+            | "for" "(" name name ")" block
             | reference ( "=" condition | "+=" numeric | "-=" numeric ) ";" ;
 if          = "if" "(" condition ")" block [ "else" ( block | if ) ] ;
 
 condition   = conjunction { "||" conjunction } ;
-conjunction = unary { "&&" unary } ;
-unary       = "!" unary
-            | ( "all" | "any" ) "(" name name ")" unary
-            | "stage" ( "==" | "!=" ) name
-            | "(" condition ")"
-            | numeric [ operator numeric ] ;
+conjunction = comparison { "&&" comparison } ;
+comparison  = "stage" ( "==" | "!=" ) name
+            | operand
+            | numeric operator numeric
+            | numeric ;
 operator    = "==" | "!=" | ">=" | "<=" | ">" | "<" ;
 
 numeric     = [ "-" ] term { ( "+" | "-" ) term } ;
 term        = integer
             | reference
             | "times" "(" reference ")"
-            | "count" "(" name name ")" simple
-            | "sum" "(" name name ")" reference ;
-simple      = "!" simple | ( "all" | "any" ) "(" name name ")" simple | "(" condition ")" | reference ;
+            | "count" "(" name name ")" operand
+            | "sum" "(" name name ")" term
+            | "(" numeric ")" ;
+operand     = "!" operand
+            | ( "all" | "any" ) "(" name name ")" operand
+            | "(" condition ")"
+            | term ;
 reference   = [ name "::" ] name [ "[" name { "," name } "]" | "(" name { "," name } ")" ] ;
 
 assertion   = claims { "||" claims } ;
@@ -229,13 +233,13 @@ claim       = "!" claim
 
 참고:
 - `name name = name;`은 enum 타입의 변수를 선언합니다. 첫 이름이 enum이고, 시작값은 그 enum의 상수 하나입니다.
-- 파라미터와 `all`, `any`, `count`, `sum`의 변수는 타입을 앞에 씁니다: `(동료 x)`.
+- 파라미터와 `all`, `any`, `count`, `sum`, `for`의 변수는 타입을 앞에 씁니다: `(동료 x)`.
 - 인덱스가 있는 변수는 `[ ]`로 읽고 씁니다. 파라미터가 있는 `const`는 `( )`로 부르고, `times` 안의 규칙 인스턴스도 `( )`로 씁니다.
 - 조건 자리에 이름만 쓰면 `bool`이나 `const bool`입니다. 숫자 자리에 이름만 쓰면 `int`나 `const int`입니다.
 - `==`와 `!=`는 `int` 둘이나 같은 enum의 값 둘을 비교합니다. `<`, `<=`, `>`, `>=`는 `int`만 비교합니다. `bool`은 비교하지 않습니다.
 - `x = 값;`은 어떤 변수든 바꿉니다. `bool`에는 조건을 대입할 수도 있습니다(`가난 = 캡 < 3;`). `x += n;`과 `x -= n;`은 `int`를 바꿉니다.
-- `count(T x)` 뒤에는 단순 조건만 옵니다. 그래서 `count(T x) a[x] >= 2`는 개수를 비교합니다. 안에서 비교하려면 `count(T x) (v[x] >= 2)`처럼 괄호로 씁니다.
-- 범위의 경계와 `int`의 시작값은 상수여야 합니다. 정수와, 파라미터가 없는 `const int` 이름만 쓸 수 있습니다.
+- `all(T x)`, `any(T x)`, `count(T x)`, `sum(T x)`는 `!`만큼 먼저 묶여서, 바로 뒤의 이름 하나나 `( )`에만 적용됩니다. 그래서 `count(T x) a[x] >= 2`는 개수를 비교합니다. 안에서 비교하려면 `all(T x) (v[x] >= 2)`, `!(캡 >= 2)`처럼 괄호로 씁니다.
+- 범위의 경계, `limit`, `weight`, 그리고 `int`와 `bool`의 시작값은 상수여야 합니다. 숫자, `true`, `false`, 파라미터가 없는 `const` 이름만 쓸 수 있습니다.
 - 같은 이름의 규칙이 여러 스테이지에 있으면 `times`와 `fires` 안에서 `stage::rule`로 한 스테이지의 규칙을 가리킵니다.
 - `assert`에서 게임 변수는 `always(...)`와 `sometimes(...)` 안에서만 쓸 수 있습니다.
 

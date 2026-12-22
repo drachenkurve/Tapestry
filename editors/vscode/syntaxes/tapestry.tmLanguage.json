@@ -22,7 +22,7 @@
       "match": "\"[^\"\\n]*\""
     },
     "declaration": {
-      "match": "^\\s*(import|enum|bool|int|const|start|stage|ending|assert|checkpoint)(?=\\s|\\()",
+      "match": "^\\s*(import|enum|bool|int|clamp|const|start|stage|ending|assert|checkpoint)(?=\\s|\\()",
       "captures": {
         "1": { "name": "keyword.control.tapestry" }
       }

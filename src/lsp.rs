@@ -16,9 +16,9 @@ use crate::lexer::{self, TokenKind};
 use crate::load;
 use crate::parse::Span;
 
-pub const KEYWORDS: [&str; 31] = [
+pub const KEYWORDS: [&str; 32] = [
     "import", "enum", "bool", "int", "const", "start", "stage", "rule", "default", "offer", "limit", "weight", "requires", "clamp", "ending", "assert",
-    "checkpoint", "all", "any", "count", "sum", "times", "move", "if", "else", "true", "false", "always", "sometimes", "reachable", "fires",
+    "checkpoint", "all", "any", "count", "sum", "times", "move", "if", "else", "for", "true", "false", "always", "sometimes", "reachable", "fires",
 ];
 
 const TOKEN_TYPES: [&str; 12] = ["keyword", "type", "enumMember", "variable", "property", "function", "namespace", "method", "event", "macro", "class", "parameter"];
