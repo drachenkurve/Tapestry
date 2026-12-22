@@ -12,6 +12,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
+use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -116,8 +117,8 @@ fn main() -> ExitCode {
             let seed = arguments
                 .seed
                 .unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64));
-            print!("{}", run::random(&model, checkpoint, arguments.runs, &mut run::Random::new(seed)));
-            println!("seed: {seed}");
+            let report = run::random(&model, checkpoint, arguments.runs, &mut run::Random::new(seed));
+            return print(&format!("{report}seed: {seed}\n"));
         }
         "play" => {
             if let Err(error) = run::play(&model, checkpoint, &mut std::io::stdin().lock(), &mut std::io::stdout()) {
@@ -126,7 +127,7 @@ fn main() -> ExitCode {
             }
         }
         _ => match run::dot(&model, arguments.limit) {
-            Ok(text) => print!("{text}"),
+            Ok(text) => return print(&text),
             Err(message) => {
                 eprintln!("error: {message}");
                 return ExitCode::FAILURE;
@@ -135,6 +136,18 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+// A reader that stops early, such as `| head`, is not an error; a full disk is.
+fn print(text: &str) -> ExitCode {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+            eprintln!("error: cannot write the output: {error}");
+            ExitCode::FAILURE
+        }
+        _ => ExitCode::SUCCESS,
+    }
 }
 
 fn report(diagnostics: &[Diagnostic], map: &SourceMap) {
