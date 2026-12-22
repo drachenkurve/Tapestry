@@ -376,12 +376,12 @@ Times are the median of at least five runs, start of the program included.
 
 | Threads \ states | 100,000 | 1,000,000 | 10,000,000 |
 | ---: | ---: | ---: | ---: |
-| 1 | 0.06 s | 0.81 s | 10.63 s |
-| 2 | 0.06 s | 0.51 s | 6.67 s |
-| 4 | 0.06 s | 0.38 s | 4.54 s |
-| 8 | 0.07 s | 0.32 s | 3.21 s |
-| 16 | 0.08 s | 0.34 s | 3.24 s |
-| Peak memory, any number of threads | 16 MB | 83 MB | 516 MB |
+| 1 | 0.06 s | 0.72 s | 10.35 s |
+| 2 | 0.06 s | 0.51 s | 6.63 s |
+| 4 | 0.06 s | 0.38 s | 4.63 s |
+| 8 | 0.07 s | 0.33 s | 3.35 s |
+| 16 | 0.08 s | 0.35 s | 3.31 s |
+| Peak memory, any number of threads | 16 MB | 83 MB | 520 MB |
 
 `check` stops with an error when free memory runs short, or above 2^31 - 1 (2,147,483,647) states.
 It can count up to 2^61 - 1 steps between states, so memory always runs short first.
