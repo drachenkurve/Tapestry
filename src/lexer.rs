@@ -4,6 +4,10 @@ use crate::parse::Span;
 // Two-character symbols come first so `+=` wins over `+`, `::` over `:` and `!=` over `!`.
 const SYMBOLS: [&str; 25] = ["..", "::", ">=", "<=", "==", "!=", "&&", "||", "+=", "-=", "{", "}", "(", ")", "[", "]", ":", ";", ",", "+", "-", "=", ">", "<", "!"];
 
+// An `int` holds what a 32-bit C++ `int` does, so sums of them cannot overflow the 64 bits they are computed in.
+pub const INT: std::ops::RangeInclusive<i64> = i32::MIN as i64..=i32::MAX as i64;
+pub const INT_NOTE: &str = "an `int` holds -2147483648 to 2147483647";
+
 // Keywords are contextual, so every word is a Word here and the parser decides by position.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
@@ -64,9 +68,16 @@ pub fn tokenize(source: &str, base: usize) -> Result<Vec<Token>, Diagnostic> {
 
             (TokenKind::Quoted(rest[1..1 + length].to_string()), length + 2)
         } else if c.is_ascii_digit() {
-            let length = rest.find(|ch: char| !ch.is_ascii_digit()).unwrap_or(rest.len());
-            let Ok(n) = rest[..length].parse::<i64>() else {
-                return Err(Diagnostic::error("number is too large", at..at + length, "here"));
+            // Takes in letters too, so `0x10` and `1_000` are one wrong number and not a number and a name.
+            let length = rest.find(|ch: char| !unicode_ident::is_xid_continue(ch)).unwrap_or(rest.len());
+            let text = &rest[..length];
+            // C++ reads a leading 0 as octal.
+            if !text.bytes().all(|b| b.is_ascii_digit()) || (text.len() > 1 && text.starts_with('0')) {
+                return Err(Diagnostic::error(format!("invalid number `{text}`"), at..at + length, "here").note("write a number in plain decimal digits, such as `1000`"));
+            }
+
+            let Some(n) = text.parse::<i64>().ok().filter(|n| INT.contains(n)) else {
+                return Err(Diagnostic::error("number is too large", at..at + length, "here").note(INT_NOTE));
             };
 
             (TokenKind::Integer(n), length)

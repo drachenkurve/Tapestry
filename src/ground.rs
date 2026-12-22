@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::diagnostic::Diagnostic;
+use crate::lexer::{INT, INT_NOTE};
 use crate::model::{Assert, Change, Check, Checkpoint, Condition, Model, NamedCondition, Number, Rule, Schema, Stage, State, ValueKind, Variable};
 use crate::parse::{
     Assertion, Assignment, ConstBody, Expression, Item, Name, Numeric, Operator, Parameter, Reference, Rule as WrittenRule, RuleKind,
@@ -253,31 +254,29 @@ impl<'a> Grounder<'a> {
         }
 
         let indices: Vec<usize> = declaration.indices.iter().filter_map(|t| self.enumeration_of(t)).collect();
+        // A wrong range or start value is reported, but the variable is still declared so its uses are not reported as unknown.
         let (kind, min, max, initial, clamp) = match &declaration.kind {
             VariableKind::Bool(initial) => {
-                // As with an enum below, the variable is declared even when its start value is wrong.
                 let on = self.constant_bool(initial, &declaration.initial_span).unwrap_or(false);
                 (ValueKind::Bool, 0, 1, i64::from(on), false)
             }
             VariableKind::Int { min, max, initial, clamp } => {
-                let (Some(min), Some(max), Some(initial)) = (self.constant_number(min), self.constant_number(max), self.constant_number(initial)) else {
-                    return;
-                };
-
-                if min > max {
-                    self.errors.push(Diagnostic::error(format!("range of `{}` is empty", name.text), name.span.clone(), "min is above max"));
-                } else if initial < min || initial > max {
-                    self.errors.push(Diagnostic::error(format!("start value of `{}` is outside {min}..{max}", name.text), declaration.initial_span.clone(), "out of range"));
+                let numbers = (self.constant_number(min), self.constant_number(max), self.constant_number(initial));
+                if let (Some(min), Some(max), Some(initial)) = numbers {
+                    if min > max {
+                        self.errors.push(Diagnostic::error(format!("range of `{}` is empty", name.text), name.span.clone(), "min is above max"));
+                    } else if initial < min || initial > max {
+                        self.errors.push(Diagnostic::error(format!("start value of `{}` is outside {min}..{max}", name.text), declaration.initial_span.clone(), "out of range"));
+                    }
                 }
 
-                (ValueKind::Int, min, max, initial, *clamp)
+                (ValueKind::Int, numbers.0.unwrap_or(0), numbers.1.unwrap_or(0), numbers.2.unwrap_or(0), *clamp)
             }
             VariableKind::Enum { type_name, initial } => {
                 let Some(enumeration) = self.enumeration_of(type_name) else {
                     return;
                 };
 
-                // A wrong start value is reported, but the variable is still declared so its uses are not reported as unknown.
                 let position = match self.constant_index.get(&initial.text) {
                     Some(&c) if self.constants[c].enumeration == enumeration => self.constants[c].position,
                     Some(_) => {
@@ -764,6 +763,11 @@ impl<'a> Grounder<'a> {
             };
 
             total += sign * value;
+        }
+
+        if !INT.contains(&total) {
+            self.errors.push(Diagnostic::error("number does not fit in an `int`", numeric.span.clone(), format!("this is {total}")).note(INT_NOTE));
+            return None;
         }
 
         Some(total)

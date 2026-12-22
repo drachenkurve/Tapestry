@@ -1177,6 +1177,19 @@ fn declining_an_offer_is_not_firing_it() {
 }
 
 #[test]
+fn numbers_stay_inside_an_int() {
+    let story = |n: &str| messages(&format!("const int 큰 = 2147483647; int(-큰 - 1..{n}) 캡 = 0; start 메가톤; stage 메가톤 {{ }} ending 끝 requires 캡 + 큰 + 큰 > 큰;"));
+    assert!(!story("큰").iter().any(|m| m.contains("number")), "{:?}", story("큰"));
+    assert_eq!(story("큰 + 1"), ["number does not fit in an `int`"]);
+    assert_eq!(story("2147483648"), ["number is too large"]);
+    for wrong in ["010", "0x10", "1_000", "3번"] {
+        assert_eq!(story(wrong), [format!("invalid number `{wrong}`")]);
+    }
+
+    assert_eq!(messages("int(0..9) 캡 = 1; int(0..캡) 짐 = 0; start 메가톤; stage 메가톤 { rule 줍기 requires 짐 < 1 { 짐 += 1; } } ending 끝;"), ["expected a constant number"]);
+}
+
+#[test]
 fn clamp_goes_before_int_only() {
     assert_eq!(messages("clamp bool 떠남 = false;"), ["expected `int` after `clamp`, found `bool`"]);
     assert_eq!(messages("int(0..3) 캡 = 0 clamp;"), ["expected `;`, found `clamp`"]);

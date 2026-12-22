@@ -70,6 +70,7 @@ There are three types: `bool`, `int(min..max)` and each `enum`.
 Types never convert: a condition is a `bool`, arithmetic takes only `int`s, and an enum compares only with the same enum.
 Operators are C style: `!`, `&&` and `||` for logic, `==`, `!=`, `<`, `<=`, `>`, `>=` for comparison, `+` and `-` for arithmetic.
 They bind as in C++, from tightest to loosest: `!`, then `+` and `-`, comparisons, `&&`, `||`; `( )` groups any of them.
+An `int` holds what a 32-bit C++ `int` does, written in plain decimal digits.
 There is no `float`; write a ratio as an `int`, such as `int(0..100) chance = 50;`.
 
 A tour of every feature:
