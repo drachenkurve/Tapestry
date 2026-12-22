@@ -323,7 +323,7 @@ cargo build --release
 cd editors/vscode
 npm install
 npm run package
-code --install-extension tapestry-0.3.2.vsix
+code --install-extension tapestry-0.3.3.vsix
 ```
 
 `target/release/tapestry`를 `PATH`에 넣거나 `tapestry.serverPath`를 설정하세요. 폴더를 열면 다른 파일이 import하지 않는 `.tap` 파일마다 각각 하나의 이야기로 검사합니다.
