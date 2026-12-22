@@ -236,6 +236,7 @@ claim       = "!" claim
 Notes:
 - `name name = name;` declares a variable of an enum: the first name is the enum, the start value one of its constants.
 - Parameters and the variables of `all`, `any`, `count`, `sum` and `for` put the type first: `(companion x)`.
+- A parameter hides a variable, const or constant of the same name, as an inner scope does in C++, and cannot be changed.
 - An indexed variable is read and written with `[ ]`, a `const` with parameters is called with `( )`, and so is a rule instance in `times`.
 - A bare name as a condition is a `bool` or a `const bool`; as a number it is an `int` or a `const int`.
 - `==` and `!=` compare two `int`s or two values of one enum; `<`, `<=`, `>`, `>=` compare only `int`s. A `bool` is never compared.

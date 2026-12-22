@@ -320,6 +320,12 @@ impl<'a> Grounder<'a> {
     }
 
     fn parameter_types(&mut self, parameters: &[Parameter]) -> Vec<usize> {
+        for (i, parameter) in parameters.iter().enumerate() {
+            if parameters[..i].iter().any(|p| p.name.text == parameter.name.text) {
+                self.errors.push(duplicate("parameter", &parameter.name));
+            }
+        }
+
         parameters.iter().filter_map(|p| self.enumeration_of(&p.type_name)).collect()
     }
 
@@ -420,14 +426,24 @@ impl<'a> Grounder<'a> {
         Some((base + offset, kind))
     }
 
-    // What a name means where a value is expected: a variable, a const, an enum constant or parameter, or `true` and `false`.
-    // Variables and consts win over enum constants, and declared names over `true` and `false`.
+    // What a name means where a value is expected: a parameter, a variable, a const, an enum constant, or `true` and `false`, the first that fits.
+    // A parameter hides everything declared outside, as in C++.
     fn named(&mut self, reference: &Reference, bindings: &Bindings) -> Option<Typed> {
         if self.reject_stage_prefix(reference) {
             return None;
         }
 
         let n = reference.name.text.clone();
+        if let Some(&constant) = bindings.get(&n) {
+            if !reference.arguments.is_empty() {
+                self.errors.push(Diagnostic::error(format!("`{n}` is a parameter and takes no arguments"), reference.span.clone(), "here"));
+                return None;
+            }
+
+            let c = &self.constants[constant];
+            return Some(Typed::Enum(c.enumeration, Number::Constant(c.position as i64)));
+        }
+
         if self.declarations.contains_key(&n) {
             if !reference.arguments.is_empty() && !reference.indexed {
                 self.errors.push(Diagnostic::error(format!("`{n}` is a variable; index it with `[ ]`"), reference.span.clone(), "use `[ ]`")
@@ -453,8 +469,7 @@ impl<'a> Grounder<'a> {
             return self.expand(reference, bindings);
         }
 
-        let constant = bindings.get(&n).or_else(|| self.constant_index.get(&n)).copied();
-        if let Some(constant) = constant
+        if let Some(&constant) = self.constant_index.get(&n)
             && reference.arguments.is_empty()
         {
             let c = &self.constants[constant];
@@ -968,8 +983,10 @@ impl<'a> Grounder<'a> {
     // `x = value` for any variable, `x += n` and `x -= n` for an int.
     fn assign(&mut self, reference: &Reference, assignment: &Assignment, span: &Span, bindings: &Bindings) -> Option<Change> {
         let n = reference.name.text.clone();
-        if !self.declarations.contains_key(&n) {
-            let error = if self.consts.contains_key(&n) {
+        if bindings.contains_key(&n) || !self.declarations.contains_key(&n) {
+            let error = if bindings.contains_key(&n) {
+                Diagnostic::error(format!("`{n}` is a parameter and cannot be changed"), reference.span.clone(), "parameter")
+            } else if self.consts.contains_key(&n) {
                 Diagnostic::error(format!("`{n}` is a const and cannot be changed"), reference.span.clone(), "const")
             } else {
                 unknown("name", &reference.name)

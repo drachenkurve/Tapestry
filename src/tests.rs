@@ -1179,6 +1179,17 @@ fn declining_an_offer_is_not_firing_it() {
 }
 
 #[test]
+fn a_parameter_hides_outer_names() {
+    let story = |rule: &str| format!("enum 동료 {{ 도그미트, 포크스 }} int(0..3) x = 0; bool 떠남 = false; const bool 개인가(동료 x) = x == 도그미트; start 메가톤; stage 메가톤 {{ {rule} }} ending 끝 requires 떠남; ending 남음 requires x == 0;");
+    for rule in ["rule 이별(동료 x) limit 1 requires x == 도그미트 { 떠남 = true; }", "rule 이별 limit 1 requires any(동료 x) (x == 도그미트) && x == 0 { 떠남 = true; }", "rule 이별 limit 1 requires 개인가(도그미트) { 떠남 = true; }"] {
+        assert_eq!(run(&story(rule)).1.expect(rule).reached, ["끝"], "{rule}");
+    }
+
+    assert_eq!(messages(&story("rule 이별(동료 x) limit 1 { x = 1; }")), ["`x` is a parameter and cannot be changed"]);
+    assert_eq!(messages(&story("rule 이별(동료 x, 동료 x) limit 1 { 떠남 = true; }")), ["parameter `x` is declared twice"]);
+}
+
+#[test]
 fn numbers_stay_inside_an_int() {
     let story = |n: &str| messages(&format!("const int 큰 = 2147483647; int(-큰 - 1..{n}) 캡 = 0; start 메가톤; stage 메가톤 {{ }} ending 끝 requires 캡 + 큰 + 큰 > 큰;"));
     assert!(!story("큰").iter().any(|m| m.contains("number")), "{:?}", story("큰"));
