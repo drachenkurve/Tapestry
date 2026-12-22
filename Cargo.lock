@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "tapestry"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "lsp-server",
  "lsp-types",
