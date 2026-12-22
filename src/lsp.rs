@@ -275,8 +275,8 @@ impl Server {
             let (index, diagnostics, model) = match load::load(&root, &mut map, &read) {
                 Err(diagnostic) => (None, vec![diagnostic], None),
                 Ok(loaded) => {
-                    let index = Index::build(&loaded.items, loaded.keywords);
-                    match ground::ground(&loaded.items) {
+                    let index = Index::build(&loaded.items, &loaded.tree, loaded.keywords);
+                    match ground::ground(&loaded.items, &loaded.tree) {
                         Ok(model) => (Some(index), Vec::new(), Some(model)),
                         Err(diagnostics) => (Some(index), diagnostics, None),
                     }

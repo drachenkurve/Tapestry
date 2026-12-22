@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::parse::{Assertion, Assignment, ConstBody, Expression, Item, Name, Numeric, Parameter, Reference, Span, Statement, Term, VariableKind};
+use crate::parse::{Assertion, Assignment, ConstBody, Expression, Item, Name, Numeric, Parameter, Reference, Span, Statement, Term, Tree, VariableKind};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SymbolKind {
@@ -68,15 +68,26 @@ pub struct Index {
 const VALUES: [SymbolKind; 6] = [SymbolKind::Bool, SymbolKind::Variable, SymbolKind::ConstBool, SymbolKind::ConstInt, SymbolKind::Parameter, SymbolKind::Constant];
 const ARGUMENTS: [SymbolKind; 2] = [SymbolKind::Parameter, SymbolKind::Constant];
 
+// A part of the story still to look through.
+enum Visit<'a> {
+    Expression(usize),
+    Numeric(&'a Numeric),
+    Statement(usize),
+    Assertion(usize),
+    // The parameters from here on are in scope until `Leave` drops them again.
+    Enter(&'a [Parameter]),
+    Leave(usize),
+}
+
 impl Index {
-    pub fn build(items: &[Item], keywords: Vec<Span>) -> Index {
+    pub fn build(items: &[Item], tree: &Tree, keywords: Vec<Span>) -> Index {
         let mut index = Index { keywords, ..Index::default() };
         for item in items {
             index.declare_item(item);
         }
 
         for item in items {
-            index.use_item(item);
+            index.use_item(item, tree);
         }
 
         index.occurrences.sort_by_key(|o| o.span.start);
@@ -155,19 +166,6 @@ impl Index {
         }
     }
 
-    // Declares a parameter for the duration of `body`.
-    fn scoped(&mut self, parameters: &[Parameter], body: impl FnOnce(&mut Self)) {
-        let depth = self.scope.len();
-        for parameter in parameters {
-            let symbol = self.declare(&parameter.name, SymbolKind::Parameter, None);
-            self.scope.push(symbol);
-            self.mention(&parameter.type_name, &[SymbolKind::Enum]);
-        }
-
-        body(self);
-        self.scope.truncate(depth);
-    }
-
     fn reference(&mut self, reference: &Reference, kinds: &[SymbolKind]) {
         if let Some(stage) = &reference.stage {
             self.mention(stage, &[SymbolKind::Stage]);
@@ -179,7 +177,7 @@ impl Index {
         }
     }
 
-    fn use_item(&mut self, item: &Item) {
+    fn use_item<'a>(&mut self, item: &'a Item, tree: &'a Tree) {
         match item {
             Item::Variable(declaration) => {
                 if let VariableKind::Enum { type_name, .. } = &declaration.kind {
@@ -191,64 +189,102 @@ impl Index {
                 }
 
                 match &declaration.kind {
-                    VariableKind::Int { min, max, initial, .. } => {
-                        for numeric in [min, max, initial] {
-                            self.numeric(numeric);
-                        }
-                    }
+                    VariableKind::Int { min, max, initial, .. } => self.visit(tree, [min, max, initial].map(Visit::Numeric)),
                     VariableKind::Enum { initial, .. } => self.mention(initial, &[SymbolKind::Constant]),
-                    VariableKind::Bool(initial) => self.expression(initial),
+                    VariableKind::Bool(initial) => self.visit(tree, [Visit::Expression(*initial)]),
                 }
             }
-            Item::Const(declaration) => self.scoped(&declaration.parameters, |index| match &declaration.body {
-                ConstBody::Condition(body) => index.expression(body),
-                ConstBody::Number(body) => index.numeric(body),
-            }),
+            Item::Const(declaration) => {
+                let body = match &declaration.body {
+                    ConstBody::Condition(body) => Visit::Expression(*body),
+                    ConstBody::Number(body) => Visit::Numeric(body),
+                };
+                self.visit(tree, [Visit::Enter(&declaration.parameters), body, Visit::Leave(0)]);
+            }
             Item::Start(name) => self.mention(name, &[SymbolKind::Stage]),
             Item::Stage(_, rules) => {
                 for rule in rules {
-                    for numeric in rule.limit.iter().chain(&rule.weight) {
-                        self.numeric(numeric);
+                    self.visit(tree, rule.limit.iter().chain(&rule.weight).map(Visit::Numeric));
+                    let body = rule.condition.iter().map(|&c| Visit::Expression(c)).chain(rule.statements.iter().map(|&s| Visit::Statement(s)));
+                    self.visit(tree, std::iter::once(Visit::Enter(&rule.parameters)).chain(body).chain([Visit::Leave(0)]));
+                }
+            }
+            Item::Ending(_, condition, _) => self.visit(tree, condition.iter().map(|&c| Visit::Expression(c))),
+            Item::Assert(_, assertion) => self.visit(tree, [Visit::Assertion(*assertion)]),
+            Item::Checkpoint(_, statements) => self.visit(tree, statements.iter().map(|&s| Visit::Statement(s))),
+            Item::Enum(..) | Item::Import(..) => {}
+        }
+    }
+
+    // Looks through parts in order, each followed by what it holds.
+    fn visit<'a>(&mut self, tree: &'a Tree, first: impl IntoIterator<Item = Visit<'a>>) {
+        let mut inside: Vec<Visit> = first.into_iter().collect();
+        let mut left: Vec<Visit> = Vec::new();
+        loop {
+            left.extend(inside.drain(..).rev());
+            let Some(visit) = left.pop() else {
+                break;
+            };
+
+            // A body with a parameter of its own.
+            let depth = self.scope.len();
+            let mut scoped = |parameter: &'a Parameter, body: &mut dyn Iterator<Item = Visit<'a>>| {
+                inside.push(Visit::Enter(std::slice::from_ref(parameter)));
+                inside.extend(body);
+                inside.push(Visit::Leave(depth));
+            };
+
+            match visit {
+                Visit::Enter(parameters) => {
+                    for parameter in parameters {
+                        let symbol = self.declare(&parameter.name, SymbolKind::Parameter, None);
+                        self.scope.push(symbol);
+                        self.mention(&parameter.type_name, &[SymbolKind::Enum]);
                     }
-
-                    self.scoped(&rule.parameters, |index| {
-                        if let Some(condition) = &rule.condition {
-                            index.expression(condition);
+                }
+                Visit::Leave(depth) => self.scope.truncate(depth),
+                Visit::Numeric(numeric) => {
+                    for (_, term) in &numeric.terms {
+                        match term {
+                            Term::Integer(_) => {}
+                            Term::Name(reference) => self.reference(reference, &VALUES),
+                            Term::Times(reference) => self.times(reference),
+                            Term::Count(parameter, body) => scoped(parameter, &mut [Visit::Expression(*body)].into_iter()),
+                            Term::Sum(parameter, body) => scoped(parameter, &mut [Visit::Numeric(&tree.numerics[*body])].into_iter()),
                         }
-
-                        index.statements(&rule.statements);
-                    });
+                    }
                 }
-            }
-            Item::Ending(_, Some(condition), _) => self.expression(condition),
-            Item::Assert(_, assertion) => self.assertion(assertion),
-            Item::Checkpoint(_, statements) => self.statements(statements),
-            Item::Enum(..) | Item::Ending(_, None, _) | Item::Import(..) => {}
-        }
-    }
-
-    fn assertion(&mut self, assertion: &Assertion) {
-        match assertion {
-            Assertion::Always(condition) | Assertion::Sometimes(condition) => self.expression(condition),
-            Assertion::Reachable(reference) => self.mention(&reference.name, &[SymbolKind::Ending]),
-            Assertion::Fires(reference) => self.times(reference),
-            Assertion::Not(inner) => self.assertion(inner),
-            Assertion::And(parts) | Assertion::Or(parts) => {
-                for part in parts {
-                    self.assertion(part);
-                }
-            }
-        }
-    }
-
-    fn numeric(&mut self, numeric: &Numeric) {
-        for (_, term) in &numeric.terms {
-            match term {
-                Term::Integer(_) => {}
-                Term::Name(reference) => self.reference(reference, &VALUES),
-                Term::Times(reference) => self.times(reference),
-                Term::Count(parameter, body) => self.scoped(std::slice::from_ref(parameter), |index| index.expression(body)),
-                Term::Sum(parameter, body) => self.scoped(std::slice::from_ref(parameter), |index| index.numeric(body)),
+                Visit::Expression(expression) => match &tree.expressions[expression] {
+                    Expression::Atom(reference) => self.reference(reference, &VALUES),
+                    Expression::Value(numeric) => inside.push(Visit::Numeric(numeric)),
+                    Expression::Compare(left, _, right) => inside.extend([left, right].map(Visit::Numeric)),
+                    Expression::Stage(_, name) => self.mention(name, &[SymbolKind::Stage]),
+                    Expression::Not(inner) => inside.push(Visit::Expression(*inner)),
+                    Expression::And(parts) | Expression::Or(parts) => inside.extend(parts.iter().map(|&part| Visit::Expression(part))),
+                    Expression::Quantified(_, parameter, body) => scoped(parameter, &mut [Visit::Expression(*body)].into_iter()),
+                },
+                Visit::Assertion(assertion) => match &tree.assertions[assertion] {
+                    Assertion::Always(condition) | Assertion::Sometimes(condition) => inside.push(Visit::Expression(*condition)),
+                    Assertion::Reachable(reference) => self.mention(&reference.name, &[SymbolKind::Ending]),
+                    Assertion::Fires(reference) => self.times(reference),
+                    Assertion::Not(inner) => inside.push(Visit::Assertion(*inner)),
+                    Assertion::And(parts) | Assertion::Or(parts) => inside.extend(parts.iter().map(|&part| Visit::Assertion(part))),
+                },
+                Visit::Statement(statement) => match &tree.statements[statement] {
+                    Statement::Move(name) => self.mention(name, &[SymbolKind::Stage]),
+                    Statement::Assign(reference, assignment, _) => {
+                        self.reference(reference, &VALUES);
+                        inside.push(match assignment {
+                            Assignment::Set(value) => Visit::Expression(*value),
+                            Assignment::Add(amount) => Visit::Numeric(amount),
+                        });
+                    }
+                    Statement::For(parameter, body) => scoped(parameter, &mut body.iter().map(|&s| Visit::Statement(s))),
+                    Statement::If(condition, then, otherwise) => {
+                        inside.push(Visit::Expression(*condition));
+                        inside.extend(then.iter().chain(otherwise).map(|&s| Visit::Statement(s)));
+                    }
+                },
             }
         }
     }
@@ -273,43 +309,4 @@ impl Index {
             self.mention(argument, &ARGUMENTS);
         }
     }
-
-    fn expression(&mut self, expression: &Expression) {
-        match expression {
-            Expression::Atom(reference) => self.reference(reference, &VALUES),
-            Expression::Value(numeric) => self.numeric(numeric),
-            Expression::Compare(left, _, right) => {
-                self.numeric(left);
-                self.numeric(right);
-            }
-            Expression::Stage(_, name) => self.mention(name, &[SymbolKind::Stage]),
-            Expression::Not(inner) => self.expression(inner),
-            Expression::And(parts) | Expression::Or(parts) => {
-                for part in parts {
-                    self.expression(part);
-                }
-            }
-            Expression::Quantified(_, parameter, body) => self.scoped(std::slice::from_ref(parameter), |index| index.expression(body)),
-        }
-    }
-
-    fn statements(&mut self, statements: &[Statement]) {
-        for statement in statements {
-            match statement {
-                Statement::Move(name) => self.mention(name, &[SymbolKind::Stage]),
-                Statement::Assign(reference, assignment, _) => {
-                    self.reference(reference, &VALUES);
-                    match assignment {
-                        Assignment::Set(value) => self.expression(value),
-                        Assignment::Add(amount) => self.numeric(amount),
-                    }
-                }
-                Statement::For(parameter, body) => self.scoped(std::slice::from_ref(parameter), |index| index.statements(body)),
-                Statement::If(condition, then, otherwise) => {
-                    self.expression(condition);
-                    self.statements(then);
-                    self.statements(otherwise);
-                }
-            }
-        }
-    }}
+}

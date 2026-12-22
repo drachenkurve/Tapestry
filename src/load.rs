@@ -2,22 +2,67 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::diagnostic::{Diagnostic, SourceMap};
-use crate::parse::{Item, NESTING, Span};
+use crate::parse::{Item, Span, Tree};
 use crate::{lexer, parse};
 
 // Everything read from one root file and the files it includes.
 pub struct Loaded {
     pub items: Vec<Item>,
+    pub tree: Tree,
     pub keywords: Vec<Span>,
     // Files already spliced in, so a file two others include is read once.
     files: Vec<PathBuf>,
 }
 
 // `read` returns file text; the language server passes unsaved editor text through it.
+// Each `import` is replaced by the items of its file, so declaration order is kept.
 pub fn load(root: &Path, map: &mut SourceMap, read: &dyn Fn(&Path) -> io::Result<String>) -> Result<Loaded, Diagnostic> {
-    let mut loaded = Loaded { items: Vec::new(), keywords: Vec::new(), files: Vec::new() };
-    load_file(root, None, map, read, &mut Vec::new(), &mut loaded)?;
-    Ok(loaded)
+    // A file whose items are being taken over, and the ones left.
+    struct Open {
+        path: PathBuf,
+        canonical: PathBuf,
+        items: std::vec::IntoIter<Item>,
+    }
+
+    let mut loaded = Loaded { items: Vec::new(), tree: Tree::default(), keywords: Vec::new(), files: Vec::new() };
+    let mut open: Vec<Open> = Vec::new();
+    let mut next = Some((root.to_path_buf(), 0..0));
+    loop {
+        if let Some((path, at)) = next.take() {
+            let canonical = canonical(&path);
+            if open.iter().any(|file| file.canonical == canonical) {
+                return Err(Diagnostic::error(format!("`{}` includes itself", path.display()), at, "include cycle"));
+            }
+
+            if loaded.files.contains(&canonical) {
+                continue;
+            }
+
+            let raw = read(&path).map_err(|error| Diagnostic::error(format!("cannot read `{}`: {error}", path.display()), at, "here"))?;
+            loaded.files.push(canonical.clone());
+
+            // Notepad saves UTF-8 with a byte order mark.
+            let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_string();
+            let base = map.add(&path, text.clone());
+            let (items, keywords) = parse::parse(lexer::tokenize(&text, base)?, &mut loaded.tree)?;
+            loaded.keywords.extend(keywords);
+            open.push(Open { path, canonical, items: items.into_iter() });
+        }
+
+        let Some(file) = open.last_mut() else {
+            return Ok(loaded);
+        };
+
+        match file.items.next() {
+            Some(Item::Import(relative, span)) => next = Some((directory_of(&file.path).join(relative), span)),
+            Some(item) => loaded.items.push(item),
+            None => drop(open.pop()),
+        }
+    }
+}
+
+fn directory_of(path: &Path) -> &Path {
+    path.parent().unwrap_or(Path::new("."))
 }
 
 pub fn read_disk(path: &Path) -> io::Result<String> {
@@ -30,11 +75,11 @@ pub fn includes(path: &Path, text: &str) -> Vec<PathBuf> {
         return Vec::new();
     };
 
-    let Ok((items, _)) = parse::parse(tokens) else {
+    let Ok((items, _)) = parse::parse(tokens, &mut Tree::default()) else {
         return Vec::new();
     };
 
-    let directory = path.parent().unwrap_or(Path::new("."));
+    let directory = directory_of(path);
     items
         .into_iter()
         .filter_map(|item| match item {
@@ -42,51 +87,6 @@ pub fn includes(path: &Path, text: &str) -> Vec<PathBuf> {
             _ => None,
         })
         .collect()
-}
-
-// Reads one file and splices its `import`s in place, so declaration order is kept.
-fn load_file(
-    path: &Path,
-    from: Option<Span>,
-    map: &mut SourceMap,
-    read: &dyn Fn(&Path) -> io::Result<String>,
-    stack: &mut Vec<PathBuf>,
-    loaded: &mut Loaded,
-) -> Result<(), Diagnostic> {
-    let at = from.unwrap_or(0..0);
-    let canonical = canonical(path);
-    if stack.contains(&canonical) {
-        return Err(Diagnostic::error(format!("`{}` includes itself", path.display()), at, "include cycle"));
-    }
-
-    if loaded.files.contains(&canonical) {
-        return Ok(());
-    }
-
-    if stack.len() == NESTING {
-        return Err(Diagnostic::error("imports are nested too deep", at, format!("more than {NESTING} files, each imported by the one before")));
-    }
-
-    let raw = read(path).map_err(|error| Diagnostic::error(format!("cannot read `{}`: {error}", path.display()), at.clone(), "here"))?;
-    loaded.files.push(canonical.clone());
-
-    // Notepad saves UTF-8 with a byte order mark.
-    let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_string();
-    let base = map.add(path, text.clone());
-    let (items, keywords) = parse::parse(lexer::tokenize(&text, base)?)?;
-    loaded.keywords.extend(keywords);
-    stack.push(canonical);
-    for item in items {
-        if let Item::Import(relative, span) = &item {
-            let next = path.parent().unwrap_or(Path::new(".")).join(relative);
-            load_file(&next, Some(span.clone()), map, read, stack, loaded)?;
-        }
-
-        loaded.items.push(item);
-    }
-
-    stack.pop();
-    Ok(())
 }
 
 // Canonical form for comparing paths; falls back to the path itself when the file does not exist yet.

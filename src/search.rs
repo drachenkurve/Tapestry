@@ -75,17 +75,6 @@ const SMALL: usize = 1 << 30;
 // Fewer states than this are not worth a thread.
 const SHARE: usize = if cfg!(test) { 4 } else { 512 };
 
-// Enough for everything that recurses over a story nested as deep as `NESTING` allows, with room to spare even in a debug build.
-const STACK: usize = 32 << 20;
-
-// Runs `work` on a thread with that much stack.
-pub fn with_stack<T: Send>(work: impl FnOnce() -> T + Send) -> std::io::Result<T> {
-    std::thread::scope(|scope| {
-        let thread = std::thread::Builder::new().stack_size(STACK).spawn_scoped(scope, work)?;
-        Ok(thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-    })
-}
-
 pub fn default_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
@@ -108,7 +97,7 @@ pub fn on_threads<T: Send>(items: &mut [T], work: impl Fn(usize, &mut T) + Sync)
 
     std::thread::scope(|scope| {
         for _ in 1..threads {
-            if std::thread::Builder::new().stack_size(STACK).spawn_scoped(scope, run).is_err() {
+            if std::thread::Builder::new().spawn_scoped(scope, run).is_err() {
                 break;
             }
         }

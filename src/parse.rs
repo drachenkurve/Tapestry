@@ -26,6 +26,17 @@ impl Operator {
             Operator::Less => a < b,
         }
     }
+
+    // The operator that says the same with the two sides swapped.
+    pub fn mirrored(self) -> Self {
+        match self {
+            Operator::Equal | Operator::NotEqual => self,
+            Operator::GreaterOrEqual => Operator::LessOrEqual,
+            Operator::LessOrEqual => Operator::GreaterOrEqual,
+            Operator::Greater => Operator::Less,
+            Operator::Less => Operator::Greater,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -66,8 +77,10 @@ pub enum Term {
     // A variable, a const, or an enum constant or parameter; grounding checks the types.
     Name(Reference),
     Times(Reference),
-    Count(Parameter, Box<Expression>),
-    Sum(Parameter, Box<Numeric>),
+    // The body is an expression of the tree.
+    Count(Parameter, usize),
+    // The body is a numeric of the tree.
+    Sum(Parameter, usize),
 }
 
 // Terms added or subtracted left to right: `돈 + 2 - 월세`.
@@ -87,6 +100,16 @@ impl Numeric {
     }
 }
 
+// Everything that can hold more of itself, each part named by its place here.
+// Parts in place of boxes: nothing that walks, copies or drops a story has to recurse, however deep it nests.
+#[derive(Debug, Default)]
+pub struct Tree {
+    pub expressions: Vec<Expression>,
+    pub numerics: Vec<Numeric>,
+    pub statements: Vec<Statement>,
+    pub assertions: Vec<Assertion>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Expression {
     // A single name, which grounding reads as whatever it was declared as.
@@ -95,16 +118,16 @@ pub enum Expression {
     Value(Numeric),
     Compare(Numeric, Operator, Numeric),
     Stage(bool, Name),
-    Not(Box<Expression>),
-    And(Vec<Expression>),
-    Or(Vec<Expression>),
-    Quantified(bool, Parameter, Box<Expression>),
+    Not(usize),
+    And(Vec<usize>),
+    Or(Vec<usize>),
+    Quantified(bool, Parameter, usize),
 }
 
 #[derive(Debug, Clone)]
 pub enum Assignment {
     // `x = value`: a bool, an int or an enum constant.
-    Set(Expression),
+    Set(usize),
     // `x += n`, or `x -= n`, which the parser turns into adding `-n`.
     Add(Numeric),
 }
@@ -114,9 +137,9 @@ pub enum Statement {
     // `stage = name;`: the play goes on in that stage; the statements after it still run.
     Move(Name),
     Assign(Reference, Assignment, Span),
-    If(Expression, Vec<Statement>, Vec<Statement>),
+    If(usize, Vec<usize>, Vec<usize>),
     // `for (T x) { ... }`: the block once per constant.
-    For(Parameter, Vec<Statement>),
+    For(Parameter, Vec<usize>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -136,14 +159,14 @@ pub struct Rule {
     pub limit: Option<Numeric>,
     pub weight: Option<Numeric>,
     pub kind: RuleKind,
-    pub condition: Option<Expression>,
-    pub statements: Vec<Statement>,
+    pub condition: Option<usize>,
+    pub statements: Vec<usize>,
 }
 
 // A variable's type together with its start value.
 #[derive(Debug, Clone)]
 pub enum VariableKind {
-    Bool(Expression),
+    Bool(usize),
     Int { min: Numeric, max: Numeric, initial: Numeric, clamp: bool },
     // `동료 동행 = 도그미트;`: the enum's name and one of its constants.
     Enum { type_name: Name, initial: Name },
@@ -161,7 +184,7 @@ pub struct VariableDeclaration {
 // The body decides the type: `const bool` has a condition, `const int` a number.
 #[derive(Debug, Clone)]
 pub enum ConstBody {
-    Condition(Expression),
+    Condition(usize),
     Number(Numeric),
 }
 
@@ -181,9 +204,9 @@ pub enum Item {
     Start(Name),
     Stage(Name, Vec<Rule>),
     // The parts are the top-level `&&` pieces with their spans, used to explain an unreachable ending.
-    Ending(Name, Option<Expression>, Vec<(Span, Expression)>),
-    Assert(Name, Assertion),
-    Checkpoint(Name, Vec<Statement>),
+    Ending(Name, Option<usize>, Vec<(Span, usize)>),
+    Assert(Name, usize),
+    Checkpoint(Name, Vec<usize>),
     Import(String, Span),
 }
 
@@ -191,16 +214,16 @@ pub enum Item {
 #[derive(Debug, Clone)]
 pub enum Assertion {
     // The condition holds in every reachable state.
-    Always(Expression),
+    Always(usize),
     // Some state reached from `start` satisfies the condition.
-    Sometimes(Expression),
+    Sometimes(usize),
     // Some play from `start` ends in this ending.
     Reachable(Reference),
     // Some play from `start` fires this rule.
     Fires(Reference),
-    Not(Box<Assertion>),
-    And(Vec<Assertion>),
-    Or(Vec<Assertion>),
+    Not(usize),
+    And(Vec<usize>),
+    Or(Vec<usize>),
 }
 
 // Which type a variable declaration starts with.
@@ -210,9 +233,9 @@ enum Declared {
     Enum(Name),
 }
 
-// Items plus the spans of every word that was read as a keyword, for highlighting.
-pub fn parse(tokens: Vec<Token>) -> Result<(Vec<Item>, Vec<Span>), Diagnostic> {
-    let mut parser = Parser { tokens, position: 0, depth: 0, keywords: Vec::new() };
+// Items, whose parts go in `tree`, plus the spans of every word that was read as a keyword, for highlighting.
+pub fn parse(tokens: Vec<Token>, tree: &mut Tree) -> Result<(Vec<Item>, Vec<Span>), Diagnostic> {
+    let mut parser = Parser { tokens, position: 0, keywords: Vec::new(), tree };
     let items = parser.file()?;
     Ok((items, parser.keywords))
 }
@@ -221,20 +244,76 @@ const DECLARATION_WORDS: [&str; 11] = ["import", "enum", "bool", "int", "clamp",
 
 const DECLARATIONS: &str = "`import`, `enum`, `bool`, `int`, `clamp int`, an enum name, `const`, `start`, `stage`, `ending`, `assert` or `checkpoint`";
 
-// How deep expressions and blocks may nest. Everything that walks a story recurses, so this keeps it all inside the stack.
-pub const NESTING: usize = 256;
-
 // The one reserved word.
 pub const STAGE: &str = "stage";
 
-struct Parser {
+struct Parser<'t> {
     tokens: Vec<Token>,
     position: usize,
-    depth: usize,
     keywords: Vec<Span>,
+    tree: &'t mut Tree,
 }
 
-impl Parser {
+// A part of an expression to read.
+enum Goal {
+    // `a && b || c`.
+    Expression,
+    // An operand with an optional comparison.
+    Comparison,
+    // What `!`, `all`, `any` and `count` apply to: one name, number or `( )`, with more of them in front if need be.
+    // It ends before any `+` or comparison.
+    Operand,
+    // `a + b - 3`.
+    Numeric,
+    // One term as a numeric of its own.
+    Single,
+    // This many times one term, which may have a `-` in front.
+    Term(i64),
+}
+
+// A part that was read.
+enum Part {
+    // With its top-level `&&` parts and their spans, when there is no `||`.
+    Expression(usize, Vec<(Span, usize)>),
+    Numeric(Numeric),
+    // A parenthesized numeric gives all of its terms.
+    Terms(Vec<(i64, Term)>),
+}
+
+// A part that was started and waits for one inside it.
+enum Open {
+    Expression { alternatives: Vec<usize>, parts: Vec<(Span, usize)>, start: usize },
+    // The operand a comparison may start with.
+    First { start: usize },
+    Comparison { start: usize, left: Option<(Numeric, Operator)> },
+    Not,
+    Quantified(bool, Parameter),
+    Parentheses,
+    // A numeric that is an operand.
+    Plain,
+    Numeric { start: usize, terms: Vec<(i64, Term)>, sign: i64 },
+    Single { start: usize },
+    NumericParentheses(i64),
+    Count(i64, Parameter),
+    Sum(i64, Parameter),
+}
+
+enum Next {
+    Read(Goal),
+    Done(Part),
+}
+
+// A block that was started, for the statement it belongs to.
+enum Block {
+    Whole,
+    For(Parameter),
+    Then(usize),
+    Else(usize, Vec<usize>),
+    // `else if`: the statement that follows is all there is in the block.
+    ElseIf(usize, Vec<usize>),
+}
+
+impl Parser<'_> {
     fn peek(&self) -> &TokenKind {
         &self.tokens[self.position].kind
     }
@@ -314,18 +393,6 @@ impl Parser {
     fn keyword(&mut self) {
         let span = self.advance().span;
         self.keywords.push(span);
-    }
-
-    // Runs a part of the grammar that can hold itself, unless it is nested too deep.
-    fn nested<T>(&mut self, part: impl FnOnce(&mut Self) -> Result<T, Diagnostic>) -> Result<T, Diagnostic> {
-        if self.depth == NESTING {
-            return Err(Diagnostic::error("nested too deep", self.span(), format!("more than {NESTING} levels")).note("split it with a `const`, or into several rules"));
-        }
-
-        self.depth += 1;
-        let out = part(self);
-        self.depth -= 1;
-        out
     }
 
     fn unexpected(&self, wanted: &str) -> Diagnostic {
@@ -619,47 +686,85 @@ impl Parser {
     }
 
     // `{ statement; ... }`, possibly empty.
-    fn block(&mut self) -> Result<Vec<Statement>, Diagnostic> {
+    fn block(&mut self) -> Result<Vec<usize>, Diagnostic> {
         self.expect_symbol("{")?;
-        let mut statements = Vec::new();
-        while !self.eat_symbol("}") {
+        let mut open = vec![(Block::Whole, Vec::new())];
+        while let Some((block, statements)) = open.last_mut() {
             if matches!(self.peek(), TokenKind::End) {
                 return Err(self.unexpected("`}`"));
             }
 
-            statements.push(self.statement()?);
-        }
+            if !self.eat_symbol("}") {
+                if self.is_keyword("if") {
+                    let condition = self.if_condition()?;
+                    open.push((Block::Then(condition), Vec::new()));
+                } else if self.is_keyword("for") {
+                    let parameter = self.binder()?;
+                    self.expect_symbol("{")?;
+                    open.push((Block::For(parameter), Vec::new()));
+                } else {
+                    let statement = self.simple_statement()?;
+                    statements.push(self.add_statement(statement));
+                }
 
-        Ok(statements)
-    }
+                continue;
+            }
 
-    fn statement(&mut self) -> Result<Statement, Diagnostic> {
-        self.nested(Self::one_statement)
-    }
+            let (block, inside) = (std::mem::replace(block, Block::Whole), std::mem::take(statements));
+            open.pop();
+            let statement = match block {
+                Block::Whole => return Ok(inside),
+                Block::For(parameter) => Statement::For(parameter, inside),
+                Block::Then(condition) if self.eat_keyword("else") => {
+                    if self.is_keyword("if") {
+                        open.push((Block::ElseIf(condition, inside), Vec::new()));
+                        let condition = self.if_condition()?;
+                        open.push((Block::Then(condition), Vec::new()));
+                    } else {
+                        self.expect_symbol("{")?;
+                        open.push((Block::Else(condition, inside), Vec::new()));
+                    }
 
-    fn one_statement(&mut self) -> Result<Statement, Diagnostic> {
-        let start = self.span().start;
-        if self.eat_keyword("if") {
-            self.expect_symbol("(")?;
-            let condition = self.expression()?;
-            self.expect_symbol(")")?;
-            let then = self.block()?;
-            let otherwise = if !self.eat_keyword("else") {
-                Vec::new()
-            } else if self.is_keyword("if") {
-                vec![self.statement()?]
-            } else {
-                self.block()?
+                    continue;
+                }
+                Block::Then(condition) => Statement::If(condition, inside, Vec::new()),
+                Block::Else(condition, then) => Statement::If(condition, then, inside),
+                Block::ElseIf(..) => unreachable!("an `else if` ends with the statement after it"),
             };
 
-            return Ok(Statement::If(condition, then, otherwise));
+            let mut statement = self.add_statement(statement);
+            while let Some((Block::ElseIf(condition, then), _)) = open.last_mut() {
+                let whole = Statement::If(*condition, std::mem::take(then), vec![statement]);
+                statement = self.add_statement(whole);
+                open.pop();
+            }
+
+            if let Some((_, statements)) = open.last_mut() {
+                statements.push(statement);
+            }
         }
 
-        if self.is_keyword("for") {
-            let parameter = self.binder()?;
-            return Ok(Statement::For(parameter, self.block()?));
-        }
+        unreachable!("the whole block is returned when it closes")
+    }
 
+    // `if (condition) {`.
+    fn if_condition(&mut self) -> Result<usize, Diagnostic> {
+        self.keyword();
+        self.expect_symbol("(")?;
+        let condition = self.expression()?;
+        self.expect_symbol(")")?;
+        self.expect_symbol("{")?;
+        Ok(condition)
+    }
+
+    fn add_statement(&mut self, statement: Statement) -> usize {
+        self.tree.statements.push(statement);
+        self.tree.statements.len() - 1
+    }
+
+    // A statement without a block.
+    fn simple_statement(&mut self) -> Result<Statement, Diagnostic> {
+        let start = self.span().start;
         let target = self.reference()?;
         if target.is_stage() {
             self.expect_symbol("=")?;
@@ -704,148 +809,244 @@ impl Parser {
 
     // `a + b - 3`.
     fn numeric(&mut self) -> Result<Numeric, Diagnostic> {
-        let start = self.span().start;
-        let terms = self.term(1)?;
-        self.addends(start, terms)
-    }
-
-    // One term as a numeric of its own.
-    fn single(&mut self) -> Result<Numeric, Diagnostic> {
-        let start = self.span().start;
-        Ok(Numeric { terms: self.term(1)?, span: start..self.previous_end() })
-    }
-
-    // The rest of a numeric that started with `terms`.
-    fn addends(&mut self, start: usize, mut terms: Vec<(i64, Term)>) -> Result<Numeric, Diagnostic> {
-        loop {
-            let sign = if self.is_symbol("+") && self.starts_term(1) {
-                1
-            } else if self.is_symbol("-") && self.starts_term(1) {
-                -1
-            } else {
-                break;
-            };
-
-            self.advance();
-            terms.extend(self.term(sign)?);
+        match self.read(Goal::Numeric)? {
+            Part::Numeric(numeric) => Ok(numeric),
+            _ => unreachable!("a numeric was asked for"),
         }
-
-        Ok(Numeric { terms, span: start..self.previous_end() })
     }
 
-    // `sign` times one term, which may have a `-` in front; a parenthesized numeric gives all of its terms.
-    fn term(&mut self, sign: i64) -> Result<Vec<(i64, Term)>, Diagnostic> {
-        self.nested(|parser| parser.one_term(sign))
+    // From loosest to tightest: `||`, `&&`, a comparison, `+` and `-`, and whatever stands in front of an operand.
+    fn expression(&mut self) -> Result<usize, Diagnostic> {
+        Ok(self.expression_with_parts()?.0)
     }
 
-    fn one_term(&mut self, sign: i64) -> Result<Vec<(i64, Term)>, Diagnostic> {
-        if self.eat_symbol("-") {
-            return self.term(-sign);
+    // The condition, plus its top-level `&&` parts with their spans when there is no `||`.
+    fn expression_with_parts(&mut self) -> Result<(usize, Vec<(Span, usize)>), Diagnostic> {
+        match self.read(Goal::Expression)? {
+            Part::Expression(expression, parts) => Ok((expression, parts)),
+            _ => unreachable!("an expression was asked for"),
+        }
+    }
+
+    // Reads one part. The parts around the one being read wait in a list, not in calls, so any depth fits.
+    fn read(&mut self, goal: Goal) -> Result<Part, Diagnostic> {
+        let mut open = Vec::new();
+        let mut next = Next::Read(goal);
+        loop {
+            next = match next {
+                Next::Read(goal) => self.start(goal, &mut open)?,
+                Next::Done(part) => match open.pop() {
+                    Some(around) => self.go_on(around, part, &mut open)?,
+                    None => return Ok(part),
+                },
+            };
+        }
+    }
+
+    fn add(&mut self, expression: Expression) -> Next {
+        self.tree.expressions.push(expression);
+        Next::Done(Part::Expression(self.tree.expressions.len() - 1, Vec::new()))
+    }
+
+    fn start(&mut self, goal: Goal, open: &mut Vec<Open>) -> Result<Next, Diagnostic> {
+        let start = self.span().start;
+        Ok(match goal {
+            Goal::Expression => {
+                open.push(Open::Expression { alternatives: Vec::new(), parts: Vec::new(), start });
+                Next::Read(Goal::Comparison)
+            }
+            Goal::Comparison => {
+                if self.is_symbol("!") || self.is_symbol("(") || self.is_keyword("all") || self.is_keyword("any") {
+                    open.push(Open::First { start });
+                    return Ok(Next::Read(Goal::Operand));
+                }
+
+                if !self.starts_term(0) {
+                    return Err(self.unexpected("a condition"));
+                }
+
+                open.push(Open::Comparison { start, left: None });
+                Next::Read(Goal::Numeric)
+            }
+            Goal::Operand => {
+                if self.eat_symbol("!") {
+                    open.push(Open::Not);
+                    return Ok(Next::Read(Goal::Operand));
+                }
+
+                for (word, all) in [("all", true), ("any", false)] {
+                    if self.is_keyword(word) {
+                        let parameter = self.binder()?;
+                        open.push(Open::Quantified(all, parameter));
+                        return Ok(Next::Read(Goal::Operand));
+                    }
+                }
+
+                if self.eat_symbol("(") {
+                    open.push(Open::Parentheses);
+                    return Ok(Next::Read(Goal::Expression));
+                }
+
+                if !self.starts_term(0) {
+                    return Err(self.unexpected("a condition"));
+                }
+
+                open.push(Open::Plain);
+                Next::Read(Goal::Single)
+            }
+            Goal::Numeric => {
+                open.push(Open::Numeric { start, terms: Vec::new(), sign: 1 });
+                Next::Read(Goal::Term(1))
+            }
+            Goal::Single => {
+                open.push(Open::Single { start });
+                Next::Read(Goal::Term(1))
+            }
+            Goal::Term(sign) => self.term(sign, open)?,
+        })
+    }
+
+    fn term(&mut self, mut sign: i64, open: &mut Vec<Open>) -> Result<Next, Diagnostic> {
+        while self.eat_symbol("-") {
+            sign = -sign;
         }
 
         if self.eat_symbol("(") {
-            let inner = self.numeric()?;
-            self.expect_symbol(")")?;
-            return Ok(inner.terms.into_iter().map(|(s, term)| (sign * s, term)).collect());
-        }
-
-        Ok(vec![(sign, self.plain_term()?)])
-    }
-
-    fn plain_term(&mut self) -> Result<Term, Diagnostic> {
-        if let TokenKind::Integer(n) = *self.peek() {
-            self.advance();
-            return Ok(Term::Integer(n));
+            open.push(Open::NumericParentheses(sign));
+            return Ok(Next::Read(Goal::Numeric));
         }
 
         // The body ends before any comparison, so `count(동료 x) 떠남[x] >= 2` compares the count.
         if self.is_keyword("count") {
             let parameter = self.binder()?;
-            return Ok(Term::Count(parameter, Box::new(self.operand()?)));
+            open.push(Open::Count(sign, parameter));
+            return Ok(Next::Read(Goal::Operand));
         }
 
         if self.is_keyword("sum") {
             let parameter = self.binder()?;
-            return Ok(Term::Sum(parameter, Box::new(self.single()?)));
+            open.push(Open::Sum(sign, parameter));
+            return Ok(Next::Read(Goal::Single));
         }
 
-        // `times(rule)` reads a rule counter, unless a variable called `times` exists; grounding decides.
-        if self.eat_keyword("times") {
+        let term = if let TokenKind::Integer(n) = *self.peek() {
+            self.advance();
+            Term::Integer(n)
+        } else if self.eat_keyword("times") {
+            // `times(rule)` reads a rule counter, unless a variable called `times` exists; grounding decides.
             self.advance();
             let target = self.reference()?;
             self.expect_symbol(")")?;
-            return Ok(Term::Times(target));
-        }
-
-        if !self.is_name_at(0) {
-            return Err(self.unexpected("a number or a name"));
-        }
-
-        Ok(Term::Name(self.reference()?))
-    }
-
-    // From loosest to tightest: `||`, `&&`, a comparison, `+` and `-`, and whatever stands in front of an operand.
-    fn expression(&mut self) -> Result<Expression, Diagnostic> {
-        Ok(self.expression_with_parts()?.0)
-    }
-
-    // The condition, plus its top-level `&&` parts with their spans when there is no `||`.
-    fn expression_with_parts(&mut self) -> Result<(Expression, Vec<(Span, Expression)>), Diagnostic> {
-        let (first, parts) = self.and_expression()?;
-        if !self.is_symbol("||") {
-            return Ok((first, parts));
-        }
-
-        let mut alternatives = vec![first];
-        while self.eat_symbol("||") {
-            alternatives.push(self.and_expression()?.0);
-        }
-
-        Ok((Expression::Or(alternatives), Vec::new()))
-    }
-
-    fn and_expression(&mut self) -> Result<(Expression, Vec<(Span, Expression)>), Diagnostic> {
-        let mut parts = Vec::new();
-        loop {
-            let start = self.span().start;
-            let part = self.comparison()?;
-            parts.push((start..self.previous_end(), part));
-            if !self.eat_symbol("&&") {
-                break;
-            }
-        }
-
-        let expression = if parts.len() == 1 { parts[0].1.clone() } else { Expression::And(parts.iter().map(|(_, p)| p.clone()).collect()) };
-        Ok((expression, parts))
-    }
-
-    // An operand with an optional comparison.
-    fn comparison(&mut self) -> Result<Expression, Diagnostic> {
-        let start = self.span().start;
-        let left = if self.is_symbol("!") || self.is_symbol("(") || self.is_keyword("all") || self.is_keyword("any") {
-            let operand = self.operand()?;
-            if !self.continues() {
-                return Ok(operand);
-            }
-
-            let terms = match operand {
-                Expression::Atom(reference) => vec![(1, Term::Name(reference))],
-                Expression::Value(numeric) => numeric.terms,
-                _ => return Err(self.not_a_number(start)),
-            };
-
-            self.addends(start, terms)?
-        } else if self.starts_term(0) {
-            self.numeric()?
+            Term::Times(target)
+        } else if self.is_name_at(0) {
+            Term::Name(self.reference()?)
         } else {
-            return Err(self.unexpected("a condition"));
+            return Err(self.unexpected("a number or a name"));
         };
 
-        let Some(operator) = self.operator() else {
-            return Ok(Self::plain(left));
+        Ok(Next::Done(Part::Terms(vec![(sign, term)])))
+    }
+
+    // Goes on with a part now that the one inside it was read.
+    fn go_on(&mut self, around: Open, inside: Part, open: &mut Vec<Open>) -> Result<Next, Diagnostic> {
+        Ok(match (around, inside) {
+            (Open::Expression { mut alternatives, mut parts, start }, Part::Expression(part, _)) => {
+                parts.push((start..self.previous_end(), part));
+                if self.eat_symbol("&&") {
+                    open.push(Open::Expression { alternatives, parts, start: self.span().start });
+                    return Ok(Next::Read(Goal::Comparison));
+                }
+
+                let last = if let [(_, only)] = parts.as_slice() {
+                    *only
+                } else {
+                    self.tree.expressions.push(Expression::And(parts.iter().map(|(_, part)| *part).collect()));
+                    self.tree.expressions.len() - 1
+                };
+
+                if alternatives.is_empty() && !self.is_symbol("||") {
+                    return Ok(Next::Done(Part::Expression(last, parts)));
+                }
+
+                alternatives.push(last);
+                if self.eat_symbol("||") {
+                    open.push(Open::Expression { alternatives, parts: Vec::new(), start: self.span().start });
+                    return Ok(Next::Read(Goal::Comparison));
+                }
+
+                self.add(Expression::Or(alternatives))
+            }
+            (Open::First { start }, Part::Expression(operand, _)) => {
+                if !self.continues() {
+                    return Ok(Next::Done(Part::Expression(operand, Vec::new())));
+                }
+
+                let terms = match &self.tree.expressions[operand] {
+                    Expression::Atom(reference) => vec![(1, Term::Name(reference.clone()))],
+                    Expression::Value(numeric) => numeric.terms.clone(),
+                    _ => return Err(self.not_a_number(start)),
+                };
+
+                open.push(Open::Comparison { start, left: None });
+                self.addends(start, terms, open)
+            }
+            (Open::Comparison { start, left: None }, Part::Numeric(left)) => match self.operator() {
+                Some(operator) => {
+                    open.push(Open::Comparison { start, left: Some((left, operator)) });
+                    Next::Read(Goal::Numeric)
+                }
+                None => self.add(Self::plain(left)),
+            },
+            (Open::Comparison { start, left: Some((left, operator)) }, Part::Numeric(right)) => {
+                let comparison = self.comparison(start, left, operator, right)?;
+                self.add(comparison)
+            }
+            (Open::Not, Part::Expression(inner, _)) => self.add(Expression::Not(inner)),
+            (Open::Quantified(all, parameter), Part::Expression(body, _)) => self.add(Expression::Quantified(all, parameter, body)),
+            (Open::Parentheses, Part::Expression(inner, _)) => {
+                self.expect_symbol(")")?;
+                Next::Done(Part::Expression(inner, Vec::new()))
+            }
+            (Open::Plain, Part::Numeric(numeric)) => self.add(Self::plain(numeric)),
+            (Open::Numeric { start, mut terms, sign }, Part::Terms(more)) => {
+                terms.extend(more.into_iter().map(|(s, term)| (sign * s, term)));
+                self.addends(start, terms, open)
+            }
+            (Open::Single { start }, Part::Terms(terms)) => Next::Done(Part::Numeric(Numeric { terms, span: start..self.previous_end() })),
+            (Open::NumericParentheses(sign), Part::Numeric(mut inner)) => {
+                self.expect_symbol(")")?;
+                inner.terms.iter_mut().for_each(|(s, _)| *s *= sign);
+                Next::Done(Part::Terms(inner.terms))
+            }
+            (Open::Count(sign, parameter), Part::Expression(body, _)) => Next::Done(Part::Terms(vec![(sign, Term::Count(parameter, body))])),
+            (Open::Sum(sign, parameter), Part::Numeric(body)) => {
+                self.tree.numerics.push(body);
+                Next::Done(Part::Terms(vec![(sign, Term::Sum(parameter, self.tree.numerics.len() - 1))]))
+            }
+            _ => unreachable!("each part gets the kind it asked for"),
+        })
+    }
+
+    // The rest of a numeric that started with `terms`.
+    fn addends(&mut self, start: usize, terms: Vec<(i64, Term)>, open: &mut Vec<Open>) -> Next {
+        let sign = if self.is_symbol("+") {
+            1
+        } else if self.is_symbol("-") {
+            -1
+        } else {
+            0
         };
 
-        let right = self.numeric()?;
+        if sign == 0 || !self.starts_term(1) {
+            return Next::Done(Part::Numeric(Numeric { terms, span: start..self.previous_end() }));
+        }
+
+        self.advance();
+        open.push(Open::Numeric { start, terms, sign });
+        Next::Read(Goal::Term(1))
+    }
+
+    fn comparison(&self, start: usize, left: Numeric, operator: Operator, right: Numeric) -> Result<Expression, Diagnostic> {
         // As in C++, `a < b == c` compares the result of `a < b`, and here a condition is never compared.
         if self.continues() {
             return Err(self.not_a_number(start));
@@ -877,37 +1078,6 @@ impl Parser {
             .note("`!`, `all` and `any` apply before a comparison; write `( )` around a comparison inside them, and join comparisons with `&&`")
     }
 
-    // What `!`, `all`, `any` and `count` apply to: one name, number or `( )`, with more of them in front if need be.
-    // It ends before any `+` or comparison.
-    fn operand(&mut self) -> Result<Expression, Diagnostic> {
-        self.nested(Self::one_operand)
-    }
-
-    fn one_operand(&mut self) -> Result<Expression, Diagnostic> {
-        if self.eat_symbol("!") {
-            return Ok(Expression::Not(Box::new(self.operand()?)));
-        }
-
-        for (word, all) in [("all", true), ("any", false)] {
-            if self.is_keyword(word) {
-                let parameter = self.binder()?;
-                return Ok(Expression::Quantified(all, parameter, Box::new(self.operand()?)));
-            }
-        }
-
-        if self.eat_symbol("(") {
-            let inner = self.expression()?;
-            self.expect_symbol(")")?;
-            return Ok(inner);
-        }
-
-        if !self.starts_term(0) {
-            return Err(self.unexpected("a condition"));
-        }
-
-        Ok(Self::plain(self.single()?))
-    }
-
     // A numeric that is one name is that name, whatever its type.
     fn plain(numeric: Numeric) -> Expression {
         match numeric.as_name() {
@@ -916,40 +1086,73 @@ impl Parser {
         }
     }
 
+    fn add_assertion(&mut self, assertion: Assertion) -> usize {
+        self.tree.assertions.push(assertion);
+        self.tree.assertions.len() - 1
+    }
+
+    // Several assertions as one.
+    fn joined(&mut self, mut parts: Vec<usize>, join: fn(Vec<usize>) -> Assertion) -> usize {
+        match parts.pop() {
+            Some(only) if parts.is_empty() => only,
+            Some(last) => {
+                parts.push(last);
+                self.add_assertion(join(parts))
+            }
+            None => unreachable!("an assertion has at least one part"),
+        }
+    }
+
     // `||`, `&&` and `!` bind as in conditions.
-    fn assertion(&mut self) -> Result<Assertion, Diagnostic> {
-        let mut alternatives = vec![self.assertion_conjunction()?];
-        while self.eat_symbol("||") {
-            alternatives.push(self.assertion_conjunction()?);
+    fn assertion(&mut self) -> Result<usize, Diagnostic> {
+        // For each open `( )`: what `||` and `&&` joined so far, and the `!` in front of the next part.
+        #[derive(Default)]
+        struct Level {
+            alternatives: Vec<usize>,
+            parts: Vec<usize>,
+            flips: usize,
         }
 
-        Ok(if alternatives.len() == 1 { alternatives.pop().unwrap() } else { Assertion::Or(alternatives) })
+        let (mut outer, mut level) = (Vec::new(), Level::default());
+        loop {
+            while self.eat_symbol("!") {
+                level.flips += 1;
+            }
+
+            if self.eat_symbol("(") {
+                outer.push(std::mem::take(&mut level));
+                continue;
+            }
+
+            let mut part = self.claim()?;
+            loop {
+                for _ in 0..std::mem::take(&mut level.flips) {
+                    part = self.add_assertion(Assertion::Not(part));
+                }
+
+                level.parts.push(part);
+                if self.eat_symbol("&&") {
+                    break;
+                }
+
+                let conjunction = self.joined(std::mem::take(&mut level.parts), Assertion::And);
+                level.alternatives.push(conjunction);
+                if self.eat_symbol("||") {
+                    break;
+                }
+
+                part = self.joined(std::mem::take(&mut level.alternatives), Assertion::Or);
+                level = match outer.pop() {
+                    Some(around) => around,
+                    None => return Ok(part),
+                };
+                self.expect_symbol(")")?;
+            }
+        }
     }
 
-    fn assertion_conjunction(&mut self) -> Result<Assertion, Diagnostic> {
-        let mut parts = vec![self.assertion_unary()?];
-        while self.eat_symbol("&&") {
-            parts.push(self.assertion_unary()?);
-        }
-
-        Ok(if parts.len() == 1 { parts.pop().unwrap() } else { Assertion::And(parts) })
-    }
-
-    fn assertion_unary(&mut self) -> Result<Assertion, Diagnostic> {
-        self.nested(Self::one_assertion)
-    }
-
-    fn one_assertion(&mut self) -> Result<Assertion, Diagnostic> {
-        if self.eat_symbol("!") {
-            return Ok(Assertion::Not(Box::new(self.assertion_unary()?)));
-        }
-
-        if self.eat_symbol("(") {
-            let inner = self.assertion()?;
-            self.expect_symbol(")")?;
-            return Ok(inner);
-        }
-
+    // One `always(...)`, `sometimes(...)`, `reachable(...)` or `fires(...)`.
+    fn claim(&mut self) -> Result<usize, Diagnostic> {
         const WANTED: &str = "`always(...)`, `sometimes(...)`, `reachable(...)` or `fires(...)`";
         let word = match self.peek() {
             TokenKind::Word(word) if self.is_symbol_at(1, "(") => word.clone(),
@@ -970,7 +1173,7 @@ impl Parser {
         };
 
         self.expect_symbol(")")?;
-        Ok(out)
+        Ok(self.add_assertion(out))
     }
 
     fn operator(&mut self) -> Option<Operator> {

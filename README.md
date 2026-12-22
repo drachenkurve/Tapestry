@@ -306,7 +306,7 @@ Times are the median of five runs, start of the program included.
 The language server stops at 10,000,000 states, so that saving stays quick.
 Every independent flag doubles the states, so each one also doubles the time and the memory.
 
-One story may have up to 100,000 variables and 4,000,000 rule instances, conditions and effects once its parameters are filled in, and may nest 256 levels deep.
+One story may have up to 100,000 variables and 20,000,000 rule instances, conditions and effects once its parameters are filled in.
 
 ## Editor support
 

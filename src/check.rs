@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::hash::Hasher;
 
 use crate::diagnostic::Diagnostic;
-use crate::model::{Change, Check, Condition, Model, Number, RangeError, State, StepBuffers, ValueKind};
+use crate::model::{Change, Check, Code, Model, RangeError, Rule, State, StepBuffers, ValueKind};
 use crate::parse::Span;
 use crate::search::{Choices, Graph, Search, Visit, explore, on_threads, real_state};
 use crate::store::{FxHasher, SHARDS, States};
@@ -157,13 +157,13 @@ impl Visit for Findings<'_> {
         }
 
         for (i, condition) in model.always.iter().enumerate() {
-            if from_start && self.always_broken[i].is_none() && !condition.evaluate(state) {
+            if from_start && self.always_broken[i].is_none() && !condition.holds(state) {
                 self.always_broken[i] = Some(at);
             }
         }
 
         for (i, condition) in model.sometimes.iter().enumerate() {
-            if from_start && self.sometimes_at[i].is_none() && condition.evaluate(state) {
+            if from_start && self.sometimes_at[i].is_none() && condition.holds(state) {
                 self.sometimes_at[i] = Some(at);
             }
         }
@@ -295,36 +295,28 @@ pub fn check_unmasked(model: &Model) -> (Vec<Diagnostic>, Summary) {
 // For each stage, the variables that nothing reads from there on.
 // Endings and asserts can look at any state, so what they read is never forgotten.
 fn forgotten_from(model: &Model) -> Vec<Vec<usize>> {
-    fn follow(changes: &[Change], model: &Model, read: &mut [usize], next: &mut HashSet<usize>) {
-        for change in changes {
-            match change {
-                // Whether the result stays in range depends on the old value.
-                Change::Add { variable, .. } if !model.variables[*variable].clamp => read[*variable] += 1,
-                Change::Move(stage) => {
-                    next.insert(*stage);
-                }
-                Change::If(_, then, otherwise) => {
-                    follow(then, model, read, next);
-                    follow(otherwise, model, read, next);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let mut everywhere = vec![0; model.variables.len()];
-    for c in model.endings.iter().map(|e| &e.condition).chain(&model.always).chain(&model.sometimes) {
-        count_condition(c, &mut everywhere);
-    }
-
+    let mut everywhere = vec![false; model.variables.len()];
+    mark(judging(model), &mut everywhere);
     let mut read = vec![everywhere; model.stages.len()];
     let mut next = vec![HashSet::new(); model.stages.len()];
     for (at, stage) in model.stages.iter().enumerate() {
         for &rule in stage.rules.iter().chain(&stage.fallback) {
             let rule = &model.rules[rule];
-            count_condition(&rule.condition, &mut read[at]);
-            count_changes(&rule.changes, &mut read[at]);
-            follow(&rule.changes, model, &mut read[at], &mut next[at]);
+            mark(rule_codes(rule), &mut read[at]);
+            if let Some((counter, _)) = rule.limit {
+                read[at][counter] = true;
+            }
+
+            for change in &rule.changes {
+                match change {
+                    // Whether the result stays in range depends on the old value.
+                    Change::Add { variable, .. } if !model.variables[*variable].clamp => read[at][*variable] = true,
+                    Change::Move(stage) => {
+                        next[at].insert(*stage);
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -335,8 +327,8 @@ fn forgotten_from(model: &Model) -> Vec<Vec<usize>> {
         for at in 0..next.len() {
             for &later in &next[at] {
                 for v in 0..model.variables.len() {
-                    if read[later][v] > 0 && read[at][v] == 0 {
-                        read[at][v] = 1;
+                    if read[later][v] && !read[at][v] {
+                        read[at][v] = true;
                         settled = false;
                     }
                 }
@@ -344,33 +336,22 @@ fn forgotten_from(model: &Model) -> Vec<Vec<usize>> {
         }
     }
 
-    read.iter().map(|read| (0..read.len()).filter(|&v| read[v] == 0).collect()).collect()
+    read.iter().map(|read| (0..read.len()).filter(|&v| !read[v]).collect()).collect()
 }
 
 // For each variable, the rule whose `limit` is the only thing that reads it, if any.
 fn counter_owners(model: &Model) -> Vec<Option<usize>> {
-    let reads = reads(model);
+    let read = reads(model);
     let mut owners = vec![None; model.variables.len()];
     for (index, rule) in model.rules.iter().enumerate() {
-        for change in &rule.changes {
-            if let Change::Add { variable, .. } = change
-                && model.variables[*variable].hidden
-                && model.variables[*variable].name.starts_with("times(")
-                && reads[*variable] == 1
-                && condition_reads(&rule.condition, *variable)
-            {
-                owners[*variable] = Some(index);
-            }
+        if let Some((counter, _)) = rule.limit
+            && !read[counter]
+        {
+            owners[counter] = Some(index);
         }
     }
 
     owners
-}
-
-fn condition_reads(condition: &Condition, variable: usize) -> bool {
-    let mut read = vec![0; variable + 1];
-    count_condition(condition, &mut read);
-    read[variable] > 0
 }
 
 // Counters behind the choices of an abstract state that it could not decide.
@@ -419,9 +400,9 @@ fn witness(model: &Model, graph: &Graph, mask: &[bool], owners: &[Option<usize>]
 
 fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Result<(Vec<Diagnostic>, Summary), Vec<usize>> {
     let mask = search.mask;
-    let mut ending_reads = vec![0; model.variables.len()];
-    model.endings.iter().for_each(|e| count_condition(&e.condition, &mut ending_reads));
-    let told_apart: Vec<usize> = (0..ending_reads.len()).filter(|&v| ending_reads[v] > 0).collect();
+    let mut ending_reads = vec![false; model.variables.len()];
+    mark(model.endings.iter().map(|e| &e.condition), &mut ending_reads);
+    let told_apart: Vec<usize> = (0..ending_reads.len()).filter(|&v| ending_reads[v]).collect();
     let (graph, findings) = explore(model, search, || Findings::new(model, &told_apart));
     let complete = graph.truncated.is_none() && graph.undecided.is_none();
     let endless_at = if complete { endless(&findings.edges, &findings.terminal) } else { Ok(None) };
@@ -469,7 +450,7 @@ fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Res
     // Rules and endings an assert talks about keep quiet about never firing or being unreachable; the assert decides.
     let (mut asserted_rules, mut asserted_endings) = (HashSet::new(), HashSet::new());
     for assert in &model.asserts {
-        for leaf in assert.check.leaves() {
+        for leaf in &assert.checks {
             match leaf {
                 Check::Fires(schema) => {
                     asserted_rules.insert(*schema);
@@ -492,12 +473,12 @@ fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Res
                 _ => unreachable!(),
             };
 
-            if assert.check.evaluate(&holds) {
+            if assert.evaluate(holds) {
                 continue;
             }
 
             let mut diagnostic = Diagnostic::error(format!("assert `{}` failed", assert.name), assert.span.clone(), "does not hold");
-            for leaf in assert.check.leaves() {
+            for leaf in &assert.checks {
                 diagnostic = match leaf {
                     Check::Always(i) => match findings.always_broken[*i] {
                         Some(at) => diagnostic.note("`always` is broken").note(trace(model, &graph, at)).note(describe(at)),
@@ -652,63 +633,34 @@ fn counter_cost(model: &Model, graph: &Graph, threads: usize) -> Option<Diagnost
     Some(diagnostic.note("states that differ only in how often a rule fired are searched apart; if no check needs that, drop the `limit`"))
 }
 
-fn count_number(n: &Number, read: &mut [usize]) {
-    match n {
-        Number::Constant(_) => {}
-        Number::Variable(v) => {
-            if let Some(count) = read.get_mut(*v) {
-                *count += 1;
-            }
-        }
-        Number::Sum(terms) => terms.iter().for_each(|(_, t)| count_number(t, read)),
-        Number::Count(conditions) => conditions.iter().for_each(|c| count_condition(c, read)),
-    }
+// Marks every variable the codes look at.
+fn mark<'a>(codes: impl Iterator<Item = &'a Code>, read: &mut [bool]) {
+    codes.flat_map(Code::reads).for_each(|variable| read[variable] = true);
 }
 
-fn count_condition(c: &Condition, read: &mut [usize]) {
-    match c {
-        Condition::Constant(_) | Condition::Stage(..) => {}
-        Condition::Compare(left, _, right) => {
-            count_number(left, read);
-            count_number(right, read);
-        }
-        Condition::Not(inner) => count_condition(inner, read),
-        Condition::And(parts) | Condition::Or(parts) => parts.iter().for_each(|p| count_condition(p, read)),
-    }
+// The condition of a rule, and every number and condition in its effects.
+fn rule_codes(rule: &Rule) -> impl Iterator<Item = &Code> {
+    std::iter::once(&rule.condition).chain(rule.changes.iter().filter_map(|change| match change {
+        Change::Add { amount: code, .. } | Change::Set { value: code, .. } | Change::Unless(code, _) => Some(code),
+        Change::Move(_) | Change::Skip(_) => None,
+    }))
 }
 
-fn count_changes(list: &[Change], read: &mut [usize]) {
-    for change in list {
-        match change {
-            Change::Add { amount: n, .. } | Change::Set { value: n, .. } => count_number(n, read),
-            Change::Move(_) => {}
-            Change::If(c, then, otherwise) => {
-                count_condition(c, read);
-                count_changes(then, read);
-                count_changes(otherwise, read);
-            }
-        }
-    }
+// The conditions of endings and asserts.
+fn judging(model: &Model) -> impl Iterator<Item = &Code> {
+    model.endings.iter().map(|e| &e.condition).chain(&model.always).chain(&model.sometimes)
 }
 
-// How often each variable is read by rules, endings and asserts.
-fn reads(model: &Model) -> Vec<usize> {
-    let mut read = vec![0; model.variables.len()];
-    for rule in &model.rules {
-        count_condition(&rule.condition, &mut read);
-        count_changes(&rule.changes, &mut read);
-    }
-
-    for c in model.endings.iter().map(|e| &e.condition).chain(&model.always).chain(&model.sometimes) {
-        count_condition(c, &mut read);
-    }
-
+// Which variables rules, endings and asserts read; a counter's own `limit` does not count.
+fn reads(model: &Model) -> Vec<bool> {
+    let mut read = vec![false; model.variables.len()];
+    mark(model.rules.iter().flat_map(rule_codes).chain(judging(model)), &mut read);
     read
 }
 
 // Variables that nothing reads: no condition, effect amount, ending or assert looks at them.
 fn unread(model: &Model) -> Vec<Diagnostic> {
-    let read: Vec<bool> = reads(model).into_iter().map(|n| n > 0).collect();
+    let read = reads(model);
 
     // An indexed declaration counts as read if any of its instances is.
     let mut read_declarations = HashSet::new();
@@ -748,7 +700,7 @@ fn explain_unreachable(model: &Model, graph: &Graph, ends: &[usize], ending: usi
         return vec![Diagnostic::information("no play from `start` ever ends", target.span.clone(), "nothing to reach")];
     }
 
-    let holds_at = |state: usize| target.condition.evaluate(&graph.states.get(state));
+    let holds_at = |state: usize| target.condition.holds(&graph.states.get(state));
     if let Some(&shadowed) = ends.iter().find(|&&s| holds_at(s)) {
         let winner = model.ending(&graph.states.get(shadowed)).unwrap_or(ending);
         return vec![
@@ -764,7 +716,7 @@ fn explain_unreachable(model: &Model, graph: &Graph, ends: &[usize], ending: usi
     let never: Vec<Diagnostic> = target
         .parts
         .iter()
-        .filter(|(_, part)| !ends.iter().any(|&s| part.evaluate(&graph.states.get(s))))
+        .filter(|(_, part)| !ends.iter().any(|&s| part.holds(&graph.states.get(s))))
         .map(|(span, _)| Diagnostic::information("this part never holds when a play from `start` ends", span.clone(), "never true at an end of play"))
         .collect();
 

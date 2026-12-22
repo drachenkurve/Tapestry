@@ -1,93 +1,117 @@
 use crate::diagnostic::Diagnostic;
 use crate::parse::{Operator, Span};
 
-// A grounded integer expression: constants, variables, sums and counts of conditions.
-#[derive(Debug, Clone)]
-pub enum Number {
-    Constant(i64),
-    Variable(usize),
-    Sum(Vec<(i64, Number)>),
-    Count(Vec<Condition>),
-}
-
-impl Number {
-    pub fn evaluate(&self, state: &[i64]) -> i64 {
-        match self {
-            Number::Constant(n) => *n,
-            Number::Variable(variable) => state[variable + 1],
-            Number::Sum(terms) => terms.iter().map(|(sign, term)| sign * term.evaluate(state)).sum(),
-            Number::Count(conditions) => conditions.iter().filter(|c| c.evaluate(state)).count() as i64,
-        }
-    }
-
-    // The value, or None when it reads a masked variable, whose value the abstract state does not know.
-    pub fn evaluate_masked(&self, state: &[i64], mask: &[bool]) -> Option<i64> {
-        match self {
-            Number::Constant(n) => Some(*n),
-            Number::Variable(variable) if mask[*variable] => None,
-            Number::Variable(variable) => Some(state[variable + 1]),
-            Number::Sum(terms) => terms.iter().map(|(sign, term)| term.evaluate_masked(state, mask).map(|v| sign * v)).sum(),
-            Number::Count(conditions) => conditions.iter().map(|c| c.evaluate_masked(state, mask)).try_fold(0, |n, c| c.map(|c| n + i64::from(c))),
-        }
-    }
-}
-
-// A grounded condition; parameters and consts are already expanded.
-#[derive(Debug, Clone)]
-pub enum Condition {
+// One step of a grounded expression. Steps work on a running number and on an answer, the last condition that was decided.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Op {
+    // Adds this many times a variable.
+    Add(i64, u32),
+    AddConstant(i64),
+    // Answers how the running number compares with a constant, and goes back to 0.
+    Test(Operator, i64),
+    // The same for one variable, without the running number.
+    TestVariable(u32, Operator, i64),
+    // Whether the play is in this stage, or whether it is not.
+    Stage(u32, bool),
     Constant(bool),
-    Compare(Number, Operator, Number),
-    Stage(usize, bool),
-    Not(Box<Condition>),
-    And(Vec<Condition>),
-    Or(Vec<Condition>),
+    Flip,
+    // Goes on at another step if the answer is this.
+    SkipIf(bool, u32),
+    // Puts the running number aside while a condition is decided, and `Count` takes it back, plus this much if the condition holds.
+    Save,
+    Count(i64),
 }
 
-impl Condition {
-    pub fn evaluate(&self, state: &[i64]) -> bool {
-        match self {
-            Condition::Constant(b) => *b,
-            Condition::Compare(left, operator, right) => operator.evaluate(left.evaluate(state), right.evaluate(state)),
-            Condition::Stage(stage, equal) => (state[0] == *stage as i64) == *equal,
-            Condition::Not(inner) => !inner.evaluate(state),
-            Condition::And(parts) => parts.iter().all(|c| c.evaluate(state)),
-            Condition::Or(parts) => parts.iter().any(|c| c.evaluate(state)),
+// A grounded expression as a row of steps; parameters and consts are already filled in.
+// A row in place of a tree: it is worked out in one loop, however deep the written expression nests.
+#[derive(Debug, Clone)]
+pub struct Code(pub Vec<Op>);
+
+// Running numbers put aside; most expressions need very few at once.
+#[derive(Default)]
+struct Saved {
+    few: [i64; 4],
+    count: usize,
+    more: Vec<i64>,
+}
+
+impl Saved {
+    fn push(&mut self, number: i64) {
+        match self.few.get_mut(self.count) {
+            Some(place) => *place = number,
+            None => self.more.push(number),
         }
+
+        self.count += 1;
     }
 
-    fn decide(parts: &[Condition], state: &[i64], mask: &[bool], deciding: bool) -> Option<bool> {
-        let mut unknown = false;
-        for part in parts {
-            match part.evaluate_masked(state, mask) {
-                Some(value) if value == deciding => return Some(deciding),
-                Some(_) => {}
-                None => unknown = true,
+    fn pop(&mut self) -> i64 {
+        self.count -= 1;
+        match self.few.get(self.count) {
+            Some(number) => *number,
+            None => self.more.pop().unwrap_or(0),
+        }
+    }
+}
+
+impl Code {
+    // The value of a number.
+    pub fn value(&self, state: &[i64]) -> i64 {
+        self.run(state).0
+    }
+
+    // Whether a condition holds.
+    pub fn holds(&self, state: &[i64]) -> bool {
+        self.run(state).1
+    }
+
+    fn run(&self, state: &[i64]) -> (i64, bool) {
+        let (mut number, mut answer, mut at) = (0, true, 0);
+        let mut saved = Saved::default();
+        while let Some(op) = self.0.get(at) {
+            at += 1;
+            match *op {
+                Op::Add(times, variable) => number += times * state[variable as usize + 1],
+                Op::AddConstant(n) => number += n,
+                Op::Test(operator, n) => {
+                    answer = operator.evaluate(number, n);
+                    number = 0;
+                }
+                Op::TestVariable(variable, operator, n) => answer = operator.evaluate(state[variable as usize + 1], n),
+                Op::Stage(stage, equal) => answer = (state[0] == i64::from(stage)) == equal,
+                Op::Constant(constant) => answer = constant,
+                Op::Flip => answer = !answer,
+                Op::SkipIf(when, to) => {
+                    if answer == when {
+                        at = to as usize;
+                    }
+                }
+                Op::Save => saved.push(std::mem::take(&mut number)),
+                Op::Count(times) => number = saved.pop() + if answer { times } else { 0 },
             }
         }
 
-        if unknown { None } else { Some(!deciding) }
+        (number, answer)
     }
 
-    // Three-valued: None when the answer depends on a masked variable.
-    pub fn evaluate_masked(&self, state: &[i64], mask: &[bool]) -> Option<bool> {
-        match self {
-            Condition::Compare(left, operator, right) => Some(operator.evaluate(left.evaluate_masked(state, mask)?, right.evaluate_masked(state, mask)?)),
-            Condition::Not(inner) => inner.evaluate_masked(state, mask).map(|b| !b),
-            // `&&`: one false part decides; otherwise an unknown part leaves it unknown. `||` the same with true.
-            Condition::And(parts) => Self::decide(parts, state, mask, false),
-            Condition::Or(parts) => Self::decide(parts, state, mask, true),
-            _ => Some(self.evaluate(state)),
-        }
+    // The variables it looks at, some of them more than once.
+    pub fn reads(&self) -> impl Iterator<Item = usize> {
+        self.0.iter().filter_map(|op| match op {
+            Op::Add(_, variable) | Op::TestVariable(variable, ..) => Some(*variable as usize),
+            _ => None,
+        })
     }
 }
 
-// A grounded effect.
+// One step of a grounded effect.
 #[derive(Debug, Clone)]
 pub enum Change {
-    Add { variable: usize, amount: Number, span: Span },
-    Set { variable: usize, value: Number, span: Span },
+    Add { variable: usize, amount: Code, span: Span },
+    Set { variable: usize, value: Code, span: Span },
     Move(usize),
-    If(Condition, Vec<Change>, Vec<Change>),
+    // Goes on at another step if the condition does not hold.
+    Unless(Code, usize),
+    Skip(usize),
 }
 
 // The type of a value: a bool is stored as 0 or 1, an enum value as the position of its constant.
@@ -135,7 +159,9 @@ pub struct Rule {
     pub name: String,
     pub schema: usize,
     pub stage: usize,
-    pub condition: Condition,
+    pub condition: Code,
+    // The counter of its `limit` and the most it may reach; the rule applies only below that.
+    pub limit: Option<(usize, i64)>,
     pub changes: Vec<Change>,
     pub weight: u32,
     // The choice that turns an offer down, which does not count as the offer firing.
@@ -146,9 +172,9 @@ pub struct Rule {
 pub struct NamedCondition {
     pub name: String,
     pub span: Span,
-    pub condition: Condition,
+    pub condition: Code,
     // Top-level `&&` pieces with their source spans, for explaining an unreachable ending.
-    pub parts: Vec<(Span, Condition)>,
+    pub parts: Vec<(Span, Code)>,
 }
 
 // A starting state; the first one comes from `start`, the others from `checkpoint`.
@@ -169,48 +195,47 @@ pub struct Model {
     pub endings: Vec<NamedCondition>,
     pub asserts: Vec<Assert>,
     // Conditions under `always(...)` and `sometimes(...)`, indexed by Check.
-    pub always: Vec<Condition>,
-    pub sometimes: Vec<Condition>,
+    pub always: Vec<Code>,
+    pub sometimes: Vec<Code>,
     pub checkpoints: Vec<Checkpoint>,
 }
 
-// A grounded `assert`: a claim about the search results.
+// One step of a grounded `assert`: a claim about the search results, or what joins the claims before it.
 #[derive(Debug, Clone)]
 pub enum Check {
     Always(usize),
     Sometimes(usize),
     Reachable(usize),
     Fires(usize),
-    Not(Box<Check>),
-    And(Vec<Check>),
-    Or(Vec<Check>),
-}
-
-impl Check {
-    pub fn evaluate(&self, leaf: &impl Fn(&Check) -> bool) -> bool {
-        match self {
-            Check::Not(inner) => !inner.evaluate(leaf),
-            Check::And(parts) => parts.iter().all(|c| c.evaluate(leaf)),
-            Check::Or(parts) => parts.iter().any(|c| c.evaluate(leaf)),
-            _ => leaf(self),
-        }
-    }
-
-    // Every `always`, `sometimes`, `reachable` and `fires` inside, in order.
-    pub fn leaves(&self) -> Vec<&Check> {
-        match self {
-            Check::Not(inner) => inner.leaves(),
-            Check::And(parts) | Check::Or(parts) => parts.iter().flat_map(Check::leaves).collect(),
-            _ => vec![self],
-        }
-    }
+    Not,
+    // This many claims before it.
+    And(usize),
+    Or(usize),
 }
 
 #[derive(Debug)]
 pub struct Assert {
     pub name: String,
     pub span: Span,
-    pub check: Check,
+    // Each `Not`, `And` and `Or` comes after what it applies to.
+    pub checks: Vec<Check>,
+}
+
+impl Assert {
+    pub fn evaluate(&self, claim: impl Fn(&Check) -> bool) -> bool {
+        let mut answers = Vec::new();
+        for check in &self.checks {
+            let answer = match check {
+                Check::Not => !answers.pop().unwrap_or(false),
+                Check::And(count) => answers.drain(answers.len() - count..).all(|one| one),
+                Check::Or(count) => answers.drain(answers.len() - count..).any(|one| one),
+                _ => claim(check),
+            };
+            answers.push(answer);
+        }
+
+        answers.pop().unwrap_or(false)
+    }
 }
 
 // State layout: [stage, variable 0, variable 1, ...].
@@ -245,10 +270,24 @@ pub struct StepBuffers {
 }
 
 impl Model {
+    fn applies(&self, rule: usize, state: &[i64]) -> bool {
+        let rule = &self.rules[rule];
+        rule.limit.is_none_or(|(counter, most)| state[counter + 1] < most) && rule.condition.holds(state)
+    }
+
+    // The same without knowing the masked counters: None when it depends on one.
+    // A masked counter is read by nothing but the `limit` of its rule.
+    fn applies_masked(&self, rule: usize, state: &[i64], mask: &[bool]) -> Option<bool> {
+        match self.rules[rule].limit {
+            Some((counter, _)) if mask[counter] => if self.rules[rule].condition.holds(state) { None } else { Some(false) },
+            _ => Some(self.applies(rule, state)),
+        }
+    }
+
     // What `rule` does in a real state if it is one of `steps`' choices there; None when it is not.
     pub fn step(&self, state: &State, rule: usize) -> Option<Result<State, RangeError>> {
         let stage = &self.stages[state[0] as usize];
-        let holds = |r: &usize| self.rules[*r].condition.evaluate(state);
+        let holds = |r: &usize| self.applies(*r, state);
         let applies = holds(&rule) && (stage.rules.contains(&rule) || (stage.fallback.contains(&rule) && !stage.rules.iter().any(holds)));
         applies.then(|| self.apply(&self.rules[rule].changes, state))
     }
@@ -262,7 +301,7 @@ impl Model {
         held.clear();
         let mut judge = |rules: &[usize], main: bool| {
             let before = held.len();
-            held.extend(rules.iter().filter_map(|&rule| match self.rules[rule].condition.evaluate_masked(state, mask) {
+            held.extend(rules.iter().filter_map(|&rule| match self.applies_masked(rule, state, mask) {
                 Some(false) => None,
                 holds => Some((rule, main, holds == Some(true))),
             }));
@@ -307,7 +346,7 @@ impl Model {
         for group in [&stage.rules, &stage.fallback] {
             let out: Vec<Step> = group
                 .iter()
-                .filter(|&&rule| self.rules[rule].condition.evaluate(state))
+                .filter(|&&rule| self.applies(rule, state))
                 .map(|&rule| Step { rule, next: self.apply(&self.rules[rule].changes, state) })
                 .collect();
 
@@ -327,19 +366,27 @@ impl Model {
     }
 
     fn apply_into(&self, changes: &[Change], next: &mut State) -> Result<(), RangeError> {
-        for change in changes {
+        let mut at = 0;
+        while let Some(change) = changes.get(at) {
+            at += 1;
             let (variable, value, span) = match change {
                 Change::Move(stage) => {
                     next[0] = *stage as i64;
                     continue;
                 }
-                Change::If(condition, then, otherwise) => {
-                    let branch = if condition.evaluate(next) { then } else { otherwise };
-                    self.apply_into(branch, next)?;
+                Change::Unless(condition, to) => {
+                    if !condition.holds(next) {
+                        at = *to;
+                    }
+
                     continue;
                 }
-                Change::Add { variable, amount, span } => (*variable, next[variable + 1] + amount.evaluate(next), span),
-                Change::Set { variable, value, span } => (*variable, value.evaluate(next), span),
+                Change::Skip(to) => {
+                    at = *to;
+                    continue;
+                }
+                Change::Add { variable, amount, span } => (*variable, next[variable + 1] + amount.value(next), span),
+                Change::Set { variable, value, span } => (*variable, value.value(next), span),
             };
 
             let declared = &self.variables[variable];
@@ -363,7 +410,7 @@ impl Model {
     }
 
     pub fn ending(&self, state: &State) -> Option<usize> {
-        self.endings.iter().position(|ending| ending.condition.evaluate(state))
+        self.endings.iter().position(|ending| ending.condition.holds(state))
     }
 
     pub fn rule_label(&self, rule: usize) -> String {

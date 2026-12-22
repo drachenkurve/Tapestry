@@ -72,13 +72,6 @@ fn parse_arguments(raw: &[String]) -> Result<Arguments, String> {
 }
 
 fn main() -> ExitCode {
-    search::with_stack(run_command).unwrap_or_else(|error| {
-        complain(&format!("error: cannot start a thread: {error}\n"));
-        ExitCode::FAILURE
-    })
-}
-
-fn run_command() -> ExitCode {
     let raw: Result<Vec<String>, _> = std::env::args_os().skip(1).map(|word| word.into_string()).collect();
     let arguments = match raw.map_err(|word| format!("`{}` is not valid Unicode", word.display())).and_then(|raw| parse_arguments(&raw)) {
         Ok(a) => a,
@@ -177,5 +170,5 @@ fn report(diagnostics: &[Diagnostic], map: &SourceMap) {
 
 fn load(path: &Path, map: &mut SourceMap) -> Result<Model, Vec<Diagnostic>> {
     let loaded = load::load(path, map, &load::read_disk).map_err(|d| vec![d])?;
-    ground::ground(&loaded.items)
+    ground::ground(&loaded.items, &loaded.tree)
 }
