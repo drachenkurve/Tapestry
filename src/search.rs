@@ -63,15 +63,14 @@ pub trait Visit: Send {
     fn edges(&self) -> usize;
 }
 
-// States taken at a time; also how far a search can go past its limit.
+// States taken at a time.
 const BATCH: usize = if cfg!(test) { 64 } else { 1 << 15 };
 // Rules tried at a time, which bounds the memory of a batch when a stage has very many.
 const BATCH_RULES: usize = 1 << 22;
 // The same for a story with very many variables: how many words of packed states a batch may find.
 const BATCH_WORDS: usize = 1 << 27;
-// States are numbered in 31 bits and edges in 32, and the last batch can still go past these.
-pub const STATE_LIMIT: usize = 2_000_000_000;
-const EDGE_LIMIT: usize = u32::MAX as usize - 2 * BATCH_RULES;
+// A state has 31 bits for its number plus one: tables and edges use the last bit as a mark.
+pub const STATE_LIMIT: usize = i32::MAX as usize;
 // Below this many bytes a search does not look at how much memory is left.
 const SMALL: usize = 1 << 30;
 // Fewer states than this are not worth a thread.
@@ -168,6 +167,11 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
         let mut packed = Vec::new();
         graph.states.pack(&first, &mut packed);
         if graph.states.find(hash(&packed), &packed).is_none() {
+            graph.truncated = too_many(&graph, 1, search.limit);
+            if graph.truncated.is_some() {
+                return (graph, visited);
+            }
+
             graph.states.add(&packed);
             graph.steps.push((ROOT, checkpoint_index as u32));
             if !masked.is_empty() {
@@ -210,6 +214,11 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
             on_threads(shares, |i, share| gather(model, &graph, &masked, &forget, i as u32, share));
             if let Some(at) = shares.iter().find_map(|share| share.undecided) {
                 graph.undecided = Some(at);
+                return (graph, visited);
+            }
+
+            graph.truncated = too_many(&graph, shares.iter().map(|share| share.steps.len()).sum(), search.limit);
+            if graph.truncated.is_some() {
                 return (graph, visited);
             }
 
@@ -258,21 +267,18 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
     (graph, visited)
 }
 
+// Whether this many new states would be more than the limit.
+fn too_many(graph: &Graph, new: usize, limit: usize) -> Option<String> {
+    (graph.states.len() + new > limit).then(|| format!("state space is larger than {limit} states"))
+}
+
 // Why a search cannot go on, if it cannot.
 fn stop(graph: &Graph, search: &Search, all_real: bool, edges: usize) -> Option<String> {
     if search.stop.load(Ordering::Relaxed) {
         return Some("the search was called off".to_string());
     }
 
-    let (states, limit) = (graph.states.len(), search.limit);
-    if states > limit {
-        return Some(format!("state space is larger than {limit} states"));
-    }
-
-    if edges > EDGE_LIMIT {
-        return Some(format!("state space has more than {EDGE_LIMIT} steps between states"));
-    }
-
+    let states = graph.states.len();
     // The packed state, its place in a table, the step to it, its masked counters and its edges.
     // Arrays double as they grow, so half as much again has to stay free.
     let real = if all_real { 0 } else { graph.real.size() };

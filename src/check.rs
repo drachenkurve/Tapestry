@@ -21,13 +21,18 @@ pub struct Summary {
 // The distinct edges of the search, grouped by the state they leave.
 #[derive(Default)]
 struct Edges {
-    // Where each state's edges end in `to`; they start where those of the state before end.
-    end: Vec<u32>,
+    // Where the edges of each group of states start in `to`.
+    start: Vec<usize>,
+    // How many edges each state has: at most one to every state, so 32 bits hold it.
+    count: Vec<u32>,
     // The state an edge leads to, with `SURE` set when it exists for every real state behind the abstract one.
+    // An array holds at most 2^63 - 1 bytes, which is 2^61 - 1 edges.
     to: Vec<u32>,
 }
 
 const SURE: u32 = 1 << 31;
+// States that share one place in `Edges::start`; the counts before a state in its group are added up to find its own.
+const GROUP: usize = 16;
 // From here on, sorting the edges of a state is faster than comparing each with the others.
 const MANY_CHOICES: usize = 32;
 
@@ -42,7 +47,7 @@ impl Edges {
             different.sort_unstable_by_key(|to| (to & !SURE, to & SURE == 0));
             different.dedup_by_key(|to| *to & !SURE);
             self.to.extend(different);
-            self.end.push(self.to.len() as u32);
+            self.finish(first);
             return;
         }
 
@@ -53,19 +58,36 @@ impl Edges {
             }
         }
 
-        self.end.push(self.to.len() as u32);
+        self.finish(first);
     }
 
-    // Adds the edges of the states after these. The search stops before there are more than 32 bits can count.
+    // The next state has the edges from `first` on.
+    fn finish(&mut self, first: usize) {
+        self.push(first, (self.to.len() - first) as u32);
+    }
+
+    fn push(&mut self, first: usize, count: u32) {
+        if self.count.len().is_multiple_of(GROUP) {
+            self.start.push(first);
+        }
+
+        self.count.push(count);
+    }
+
+    // Adds the edges of the states after these.
     fn join(&mut self, later: &Edges) {
-        let before = self.to.len() as u32;
+        let mut first = self.to.len();
         self.to.extend_from_slice(&later.to);
-        self.end.extend(later.end.iter().map(|end| before + end));
+        for &count in &later.count {
+            self.push(first, count);
+            first += count as usize;
+        }
     }
 
     fn of(&self, state: usize) -> &[u32] {
-        let start = if state == 0 { 0 } else { self.end[state - 1] };
-        &self.to[start as usize..self.end[state] as usize]
+        let group = state / GROUP;
+        let start = self.start[group] + self.count[group * GROUP..state].iter().map(|&count| count as usize).sum::<usize>();
+        &self.to[start..start + self.count[state] as usize]
     }
 
     // Which states can reach a terminal one, by any edge or only by sure ones.
@@ -82,25 +104,25 @@ impl Edges {
         }
 
         // The rest needs the edges by the state they lead to.
-        let mut start = vec![0u32; terminal.len() + 1];
-        self.to.iter().filter(|to| follows(**to)).for_each(|to| start[(to & !SURE) as usize + 1] += 1);
+        // First where those of each state end; every one put in place moves that back, down to where they start.
+        let mut start = vec![0usize; terminal.len() + 1];
+        self.to.iter().filter(|to| follows(**to)).for_each(|to| start[(to & !SURE) as usize] += 1);
         for i in 0..terminal.len() {
             start[i + 1] += start[i];
         }
 
-        let mut fill = start.clone();
-        let mut back = vec![0u32; start[terminal.len()] as usize];
+        let mut back = vec![0u32; start[terminal.len()]];
         for from in 0..terminal.len() {
             for to in self.of(from).iter().filter(|to| follows(**to)) {
-                let place = &mut fill[(to & !SURE) as usize];
-                back[*place as usize] = from as u32;
-                *place += 1;
+                let place = &mut start[(to & !SURE) as usize];
+                *place -= 1;
+                back[*place] = from as u32;
             }
         }
 
         let mut queue: Vec<usize> = (0..terminal.len()).filter(|&i| can_stop[i]).collect();
         while let Some(state) = queue.pop() {
-            for &previous in &back[start[state] as usize..start[state + 1] as usize] {
+            for &previous in &back[start[state]..start[state + 1]] {
                 if !can_stop[previous as usize] {
                     can_stop[previous as usize] = true;
                     queue.push(previous as usize);

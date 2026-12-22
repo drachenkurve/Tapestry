@@ -384,7 +384,8 @@ Times are the median of at least five runs, start of the program included.
 | 16 | 0.08 s | 0.34 s | 3.24 s |
 | Peak memory, any number of threads | 16 MB | 83 MB | 516 MB |
 
-`check` stops with an error when free memory runs short, or above 2,000,000,000 states.
+`check` stops with an error when free memory runs short, or above 2^31 - 1 (2,147,483,647) states.
+It can count up to 2^61 - 1 steps between states, so memory always runs short first.
 The language server stops at 10,000,000 states, so that saving stays quick.
 Every independent flag doubles the states, so each one also doubles the time and the memory.
 

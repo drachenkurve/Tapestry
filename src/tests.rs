@@ -1652,6 +1652,12 @@ fn a_search_stops_at_its_limit() {
     let source = "int[0, 1000] 캡 = 0; start 메가톤; stage 메가톤 { rule 줍기 when 캡 < 1000 { 캡 += 1; } } ending 끝 when 캡 == 1000;";
     let (diagnostics, _) = check::check(&model(source).1.unwrap(), 4, 100);
     assert_eq!(diagnostics.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["state space is larger than 100 states"]);
+    // The limit itself still fits.
+    assert_eq!(check::check(&model(source).1.unwrap(), 4, 1001).0.len(), 0);
+    assert_eq!(check::check(&model(source).1.unwrap(), 4, 1000).0.len(), 1);
+    let source = format!("{source} checkpoint 다른 {{ 캡 = 5; }}").replace("캡 += 1;", "캡 = 1000;");
+    assert_eq!(check::check(&model(&source).1.unwrap(), 4, 3).0.iter().filter(|d| d.message.starts_with("state space")).count(), 0);
+    assert_eq!(check::check(&model(&source).1.unwrap(), 4, 2).0[0].message, "state space is larger than 2 states");
 }
 
 #[test]
