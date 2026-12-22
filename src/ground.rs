@@ -25,7 +25,48 @@ struct Assertions {
 }
 
 // Rule and const parameters bound to enum constants, shared by every part inside them.
-type Bindings = Rc<HashMap<String, usize>>;
+// The innermost is the first, and each shares the ones around it, so an instance costs one entry however many there are.
+#[derive(Clone, Default)]
+struct Bindings<'a>(Option<Rc<Binding<'a>>>);
+
+struct Binding<'a> {
+    name: &'a str,
+    constant: usize,
+    around: Bindings<'a>,
+}
+
+impl<'a> Bindings<'a> {
+    fn new(parameters: &'a [Parameter], constants: impl IntoIterator<Item = usize>) -> Self {
+        parameters.iter().zip(constants).fold(Bindings::default(), |around, (parameter, constant)| around.with(parameter, constant))
+    }
+
+    fn with(self, parameter: &'a Parameter, constant: usize) -> Self {
+        Bindings(Some(Rc::new(Binding { name: &parameter.name.text, constant, around: self })))
+    }
+
+    fn get(&self, name: &str) -> Option<usize> {
+        let mut next = &self.0;
+        while let Some(binding) = next {
+            if binding.name == name {
+                return Some(binding.constant);
+            }
+
+            next = &binding.around.0;
+        }
+
+        None
+    }
+}
+
+// One after another: dropping each inside the one before would overflow the stack in a deep story.
+impl Drop for Bindings<'_> {
+    fn drop(&mut self) {
+        let mut next = self.0.take();
+        while let Some(mut binding) = next.and_then(Rc::into_inner) {
+            next = binding.around.0.take();
+        }
+    }
+}
 
 // What a name stands for where a value is expected.
 enum Found<'a> {
@@ -34,7 +75,7 @@ enum Found<'a> {
     Variable(usize, ValueKind),
     Bool(bool),
     // A const with its parameters bound to the arguments.
-    Const(&'a str, &'a ConstBody, Bindings),
+    Const(&'a str, &'a ConstBody, Bindings<'a>),
 }
 
 impl Found<'_> {
@@ -51,12 +92,12 @@ impl Found<'_> {
 // What is left to do for one grounded expression, the next thing last. Every part inside another waits here, not in a call.
 enum Task<'a> {
     // Adds the steps of a condition.
-    Condition(usize, Bindings),
+    Condition(usize, Bindings<'a>),
     // Adds the steps that add this many times an int expression, or one term of it, to the running number.
-    Number(&'a Numeric, Bindings, i64),
-    Term(&'a Term, Bindings, i64),
+    Number(&'a Numeric, Bindings<'a>, i64),
+    Term(&'a Term, Bindings<'a>, i64),
     // The same for a name of any type.
-    Name(&'a Reference, Bindings, i64),
+    Name(&'a Reference, Bindings<'a>, i64),
     Emit(Op),
     // The number between these two is compared with 0.
     Open,
@@ -70,9 +111,9 @@ enum Task<'a> {
 
 // The same for the statements of one rule or checkpoint.
 enum Step<'a> {
-    Statement(usize, Bindings),
+    Statement(usize, Bindings<'a>),
     // The end of a `then`, whose `Change::Unless` is at this place.
-    Else(usize, &'a [usize], Bindings),
+    Else(usize, &'a [usize], Bindings<'a>),
     Land(usize),
 }
 
@@ -198,9 +239,10 @@ fn build(items: &[Item], tree: &Tree) -> Result<Model, Vec<Diagnostic>> {
     let rules = g.ground_rules();
     let endings = g.endings(items);
     let mut assertions = Assertions::default();
+    let mut names = HashSet::new();
     for item in items {
         if let Item::Assert(name, assertion) = item {
-            if assertions.asserts.iter().any(|a| a.name == name.text) {
+            if !names.insert(&name.text) {
                 g.errors.push(duplicate("assert", name));
                 continue;
             }
@@ -254,8 +296,9 @@ fn build(items: &[Item], tree: &Tree) -> Result<Model, Vec<Diagnostic>> {
 
     // A checkpoint starts from the `start` state and applies its effects once.
     let mut errors = Vec::new();
+    let mut names = HashSet::from(["start"]);
     for (name, changes) in checkpoint_changes {
-        if model.checkpoints.iter().any(|c| c.name == name.text) {
+        if !names.insert(&name.text) {
             errors.push(duplicate("checkpoint", name));
             continue;
         }
@@ -490,7 +533,7 @@ impl<'a> Grounder<'a> {
     }
 
     // Arguments as constants, checked against the expected enums.
-    fn arguments(&mut self, reference: &Reference, enumerations: &[usize], bindings: &Bindings) -> Option<Vec<usize>> {
+    fn arguments(&mut self, reference: &Reference, enumerations: &[usize], bindings: &Bindings<'a>) -> Option<Vec<usize>> {
         if reference.arguments.len() != enumerations.len() {
             self.errors.push(Diagnostic::error(
                 format!("`{}` takes {} argument(s), got {}", reference.name.text, enumerations.len(), reference.arguments.len()),
@@ -502,7 +545,7 @@ impl<'a> Grounder<'a> {
 
         let mut out = Vec::new();
         for (argument, &enumeration) in reference.arguments.iter().zip(enumerations) {
-            let Some(constant) = bindings.get(&argument.text).or_else(|| self.constant_index.get(&argument.text)).copied() else {
+            let Some(constant) = bindings.get(&argument.text).or_else(|| self.constant_index.get(&argument.text).copied()) else {
                 self.errors.push(unknown("name", argument));
                 return None;
             };
@@ -528,7 +571,7 @@ impl<'a> Grounder<'a> {
     }
 
     // A declared variable as its index and kind.
-    fn variable(&mut self, reference: &Reference, bindings: &Bindings) -> Option<(usize, ValueKind)> {
+    fn variable(&mut self, reference: &Reference, bindings: &Bindings<'a>) -> Option<(usize, ValueKind)> {
         let declaration = self.declarations.get(&reference.name.text)?;
         let (base, indices, kind) = (declaration.base, declaration.indices.clone(), declaration.kind);
         let arguments = self.arguments(reference, &indices, bindings)?;
@@ -542,7 +585,7 @@ impl<'a> Grounder<'a> {
 
     // What a name means where a value is expected: a parameter, a variable, a const, an enum constant, or `true` and `false`, the first that fits.
     // A parameter hides everything declared outside, as in C++.
-    fn find(&mut self, reference: &Reference, bindings: &Bindings) -> Option<Found<'a>> {
+    fn find(&mut self, reference: &Reference, bindings: &Bindings<'a>) -> Option<Found<'a>> {
         if self.reject_stage_prefix(reference) {
             return None;
         }
@@ -553,7 +596,7 @@ impl<'a> Grounder<'a> {
         }
 
         let n = reference.name.text.as_str();
-        if let Some(&constant) = bindings.get(n) {
+        if let Some(constant) = bindings.get(n) {
             if !reference.arguments.is_empty() {
                 self.errors.push(Diagnostic::error(format!("`{n}` is a parameter and takes no arguments"), reference.span.clone(), "here"));
                 return None;
@@ -591,8 +634,7 @@ impl<'a> Grounder<'a> {
             }
 
             let arguments = self.arguments(reference, &types, bindings)?;
-            let inner = entry.parameters.iter().map(|p| p.name.text.clone()).zip(arguments).collect();
-            return Some(Found::Const(entry.name, entry.body, Rc::new(inner)));
+            return Some(Found::Const(entry.name, entry.body, Bindings::new(entry.parameters, arguments)));
         }
 
         if let Some(&constant) = self.constant_index.get(n)
@@ -627,7 +669,7 @@ impl<'a> Grounder<'a> {
     }
 
     // The bindings with the parameter bound, once per constant of its enum; none when that is too many.
-    fn each(&mut self, parameter: &Parameter, bindings: &Bindings) -> Vec<Bindings> {
+    fn each(&mut self, parameter: &'a Parameter, bindings: &Bindings<'a>) -> Vec<Bindings<'a>> {
         let Some(enumeration) = self.enumeration_of(&parameter.type_name) else {
             return Vec::new();
         };
@@ -636,19 +678,14 @@ impl<'a> Grounder<'a> {
             return Vec::new();
         }
 
-        let bind = |&constant: &usize| {
-            let mut inner = HashMap::clone(bindings);
-            inner.insert(parameter.name.text.clone(), constant);
-            Rc::new(inner)
-        };
-        self.enumerations[enumeration].constants.iter().map(bind).collect()
+        self.enumerations[enumeration].constants.iter().map(|&constant| bindings.clone().with(parameter, constant)).collect()
     }
 
-    fn condition(&mut self, expression: usize, bindings: &Bindings) -> Code {
+    fn condition(&mut self, expression: usize, bindings: &Bindings<'a>) -> Code {
         self.code([Task::Condition(expression, bindings.clone())])
     }
 
-    fn number(&mut self, numeric: &'a Numeric, bindings: &Bindings) -> Code {
+    fn number(&mut self, numeric: &'a Numeric, bindings: &Bindings<'a>) -> Code {
         self.code([Task::Number(numeric, bindings.clone(), 1)])
     }
 
@@ -726,9 +763,9 @@ impl<'a> Grounder<'a> {
         }
     }
 
-    fn condition_tasks(&mut self, expression: usize, bindings: Bindings, skips: &mut Vec<Vec<usize>>, tasks: &mut Vec<Task<'a>>) {
+    fn condition_tasks(&mut self, expression: usize, bindings: Bindings<'a>, skips: &mut Vec<Vec<usize>>, tasks: &mut Vec<Task<'a>>) {
         // `&&` stops at the first part that fails, `||` at the first that holds.
-        let mut join = |all: bool, parts: Vec<(usize, Bindings)>| {
+        let mut join = |all: bool, parts: Vec<(usize, Bindings<'a>)>| {
             let landing = skips.len();
             skips.push(Vec::new());
             for (i, (part, bindings)) in parts.into_iter().enumerate() {
@@ -772,7 +809,7 @@ impl<'a> Grounder<'a> {
         }
     }
 
-    fn term_tasks(&mut self, term: &'a Term, bindings: Bindings, times: i64, tasks: &mut Vec<Task<'a>>) {
+    fn term_tasks(&mut self, term: &'a Term, bindings: Bindings<'a>, times: i64, tasks: &mut Vec<Task<'a>>) {
         match term {
             Term::Integer(n) => tasks.push(Task::Emit(Op::AddConstant(times * n))),
             Term::Name(reference) => self.int(reference, &bindings, times, tasks),
@@ -790,7 +827,7 @@ impl<'a> Grounder<'a> {
     }
 
     // A name that must be an int.
-    fn int(&mut self, reference: &Reference, bindings: &Bindings, times: i64, tasks: &mut Vec<Task<'a>>) {
+    fn int(&mut self, reference: &Reference, bindings: &Bindings<'a>, times: i64, tasks: &mut Vec<Task<'a>>) {
         let Some(found) = self.find(reference, bindings) else {
             return;
         };
@@ -803,7 +840,7 @@ impl<'a> Grounder<'a> {
     }
 
     // `times(rule)` reads a rule counter, unless a variable called `times` exists: then it is that variable, indexed.
-    fn times(&mut self, reference: &Reference, bindings: &Bindings, times: i64, tasks: &mut Vec<Task<'a>>) {
+    fn times(&mut self, reference: &Reference, bindings: &Bindings<'a>, times: i64, tasks: &mut Vec<Task<'a>>) {
         if self.declarations.contains_key("times") && reference.stage.is_none() && reference.arguments.is_empty() {
             let name = Name { text: "times".to_string(), span: reference.span.clone() };
             let as_variable = Reference { stage: None, name, arguments: vec![reference.name.clone()], indexed: true, span: reference.span.clone() };
@@ -832,7 +869,7 @@ impl<'a> Grounder<'a> {
     }
 
     // `==` and `!=` compare two ints or two values of one enum; ordering compares only ints; bools are never compared.
-    fn compare(&mut self, left: &'a Numeric, operator: Operator, right: &'a Numeric, bindings: Bindings, tasks: &mut Vec<Task<'a>>) {
+    fn compare(&mut self, left: &'a Numeric, operator: Operator, right: &'a Numeric, bindings: Bindings<'a>, tasks: &mut Vec<Task<'a>>) {
         // A single name keeps its own type, anything longer must be all ints.
         let mut kinds = Vec::new();
         for side in [left, right] {
@@ -1159,9 +1196,9 @@ impl<'a> Grounder<'a> {
 
             let name = declaration.name.text.as_str();
             let first = types.iter().map(|&t| self.enumerations[t].constants[0]);
-            let bindings = declaration.parameters.iter().map(|p| p.name.text.clone()).zip(first).collect();
+            let bindings = Bindings::new(&declaration.parameters, first);
             let mut tasks = Vec::new();
-            self.found_tasks(Found::Const(name, &declaration.body, Rc::new(bindings)), 1, &mut tasks);
+            self.found_tasks(Found::Const(name, &declaration.body, bindings), 1, &mut tasks);
             self.code(tasks);
         }
 
@@ -1238,7 +1275,7 @@ impl<'a> Grounder<'a> {
             let weight = self.schemas[schema].weight;
             self.at = written.name.span.clone();
             for arguments in self.combinations(&types) {
-                let bindings: Bindings = Rc::new(written.parameters.iter().map(|p| p.name.text.clone()).zip(arguments.iter().copied()).collect());
+                let bindings = Bindings::new(&written.parameters, arguments.iter().copied());
                 let mut condition = written.condition.map_or(Code(vec![Op::Constant(true)]), |c| self.condition(c, &bindings));
                 let mut changes = self.statements(&written.statements, &bindings);
                 let mut limit = None;
@@ -1278,7 +1315,7 @@ impl<'a> Grounder<'a> {
     }
 
     // The statements of a rule or checkpoint, with every `if` as skips over the block that is not taken.
-    fn statements(&mut self, statements: &'a [usize], bindings: &Bindings) -> Vec<Change> {
+    fn statements(&mut self, statements: &'a [usize], bindings: &Bindings<'a>) -> Vec<Change> {
         let tree = self.tree;
         let mut out = Vec::new();
         let mut left: Vec<Step> = statements.iter().rev().map(|&s| Step::Statement(s, bindings.clone())).collect();
@@ -1326,10 +1363,10 @@ impl<'a> Grounder<'a> {
     }
 
     // `x = value` for any variable, `x += n` and `x -= n` for an int.
-    fn assign(&mut self, reference: &Reference, assignment: &'a Assignment, span: &Span, bindings: &Bindings) -> Option<Change> {
+    fn assign(&mut self, reference: &Reference, assignment: &'a Assignment, span: &Span, bindings: &Bindings<'a>) -> Option<Change> {
         let n = reference.name.text.as_str();
-        if bindings.contains_key(n) || !self.declarations.contains_key(n) {
-            let error = if bindings.contains_key(n) {
+        if bindings.get(n).is_some() || !self.declarations.contains_key(n) {
+            let error = if bindings.get(n).is_some() {
                 Diagnostic::error(format!("`{n}` is a parameter and cannot be changed"), reference.span.clone(), "parameter")
             } else if self.consts.contains_key(n) {
                 Diagnostic::error(format!("`{n}` is a const and cannot be changed"), reference.span.clone(), "const")
@@ -1382,12 +1419,13 @@ impl<'a> Grounder<'a> {
 
     fn endings(&mut self, items: &[Item]) -> Vec<NamedCondition> {
         let mut out: Vec<NamedCondition> = Vec::new();
+        let mut names = HashSet::new();
         for item in items {
             let Item::Ending(name, expression, parts) = item else {
                 continue;
             };
 
-            if out.iter().any(|n| n.name == name.text) {
+            if !names.insert(&name.text) {
                 self.errors.push(duplicate("ending", name));
                 continue;
             }

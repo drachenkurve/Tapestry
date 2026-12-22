@@ -28,6 +28,16 @@ pub struct Source {
     pub path: PathBuf,
     pub text: String,
     pub base: usize,
+    // Where each line starts.
+    lines: Vec<usize>,
+}
+
+impl Source {
+    // The zero-based line at a place in the text, and where that line starts.
+    pub fn line_at(&self, local: usize) -> (usize, usize) {
+        let line = self.lines.partition_point(|&start| start <= local) - 1;
+        (line, self.lines[line])
+    }
 }
 
 // All loaded files; each file owns the offsets [base, base + length].
@@ -39,12 +49,14 @@ pub struct SourceMap {
 impl SourceMap {
     pub fn add(&mut self, path: &Path, text: impl Into<String>) -> usize {
         let base = self.files.last().map_or(0, |file| file.base + file.text.len() + 1);
-        self.files.push(Source { path: path.to_path_buf(), text: text.into(), base });
+        let text = text.into();
+        let lines = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+        self.files.push(Source { path: path.to_path_buf(), text, base, lines });
         base
     }
 
     pub fn file_of(&self, offset: usize) -> Option<usize> {
-        self.files.iter().rposition(|file| file.base <= offset).or(if self.files.is_empty() { None } else { Some(0) })
+        self.files.partition_point(|file| file.base <= offset).checked_sub(1)
     }
 
     fn locate(&self, offset: usize) -> Option<&Source> {
@@ -56,8 +68,7 @@ impl SourceMap {
         let index = self.file_of(offset)?;
         let file = &self.files[index];
         let local = offset.saturating_sub(file.base).min(file.text.len());
-        let line_start = file.text[..local].rfind('\n').map_or(0, |i| i + 1);
-        let line = file.text[..local].matches('\n').count();
+        let (line, line_start) = file.line_at(local);
         let column = file.text[line_start..local].encode_utf16().count();
         Some((index, line as u32, column as u32))
     }
@@ -66,7 +77,7 @@ impl SourceMap {
     pub fn offset(&self, file: usize, line: u32, character: u32) -> usize {
         let source = &self.files[file];
         let text = source.text.as_str();
-        let line_start = if line == 0 { 0 } else { text.match_indices('\n').nth(line as usize - 1).map_or(text.len(), |(i, _)| i + 1) };
+        let line_start = source.lines.get(line as usize).copied().unwrap_or(text.len());
         let mut units = 0;
         let mut local = line_start;
         for c in text[line_start..].chars() {
@@ -127,11 +138,11 @@ impl Diagnostic {
 
         let text = file.text.as_str();
         let start = (self.span.start - file.base).min(text.len());
-        let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+        let (line_index, line_start) = file.line_at(start);
         let line_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
         let line = text[line_start..line_end].trim_end_matches('\r');
         let end = self.span.end.saturating_sub(file.base).min(line_start + line.len()).max(start);
-        let line_number = text[..start].matches('\n').count() + 1;
+        let line_number = line_index + 1;
         let column = text[line_start..start].chars().count() + 1;
         let padding = display_width(&text[line_start..start]);
         let carets = display_width(&text[start..end]).max(1);
