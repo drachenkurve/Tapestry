@@ -18,7 +18,7 @@ tapestry dot story.tap [--limit STATES] > graph.dot
 tapestry lsp
 ```
 
-- `check`: exhaustive search over every play (default command); for each ending reached, prints how many distinct end states from `start` land on it.
+- `check`: exhaustive search over every play (default command); for each ending reached, prints how many different end states from `start` land on it, told apart by the variables the endings read.
 - `run`: random plays, picking among the choices by rule `weight`; prints how plays end and the final range of each `int`.
 - `play`: step through by hand; type a choice number, `u` to undo, `0` to quit.
 - `dot`: the whole state graph for GraphViz; endings are double circles, dead ends red.
@@ -278,11 +278,12 @@ Diagnostics use the four levels of the Language Server Protocol.
 - warning: variable is never read (read it in an `assert` if it is only a marker)
 - information: why an ending is unreachable (a part that never holds when a play ends, or parts that never hold together)
 - hint: an earlier ending always matches first
-- hint: rule counters multiply the states (at least 4 times, in a search of 100,000 states or more), with the rules that cost the most
+- hint: rule counters multiply the states (at least 4 times, in a search of 1,000,000 states or more), with the rules that cost the most
 
 A `limit` that nothing else reads often changes nothing but the number of states.
 So the search first leaves those counters out, and brings back the ones that turn out to matter (counterexample-guided abstraction refinement).
 The results are the same as with every counter kept; only the printed number of states is smaller.
+It also forgets a variable once nothing later can read it, so plays that differ only in the past are searched as one.
 
 Checkpoints are explored too, for what breaks a play: their dead ends, loops and range errors are reported with `trace: checkpoint <name>`.
 
@@ -290,7 +291,7 @@ Checkpoints are explored too, for what breaks a play: their dead ends, loops and
 
 `editors/vscode` holds a VS Code extension that runs `tapestry lsp`:
 
-- name and type errors while typing; the full search on save
+- name and type errors while typing; on save, the full search of the stories that changed
 - go to definition, find references and rename across `import`ed files
 - outline, completion, hover
 - highlighting that follows the contextual keywords

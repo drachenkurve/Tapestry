@@ -12,7 +12,7 @@ const STATE_LIMIT: usize = 10_000_000;
 pub struct Summary {
     pub states: usize,
     pub reached: Vec<String>,
-    // For each reached ending, how many distinct end states from `start` land on it.
+    // For each reached ending, how many different end states from `start` land on it, told apart by what the endings read.
     pub end_states: Vec<usize>,
 }
 
@@ -129,7 +129,7 @@ impl Edges {
 struct Findings {
     dead_end: Option<usize>,
     ending_at: Vec<Option<usize>>,
-    // Distinct end states from `start` per ending, told apart only by what the writer declared.
+    // Different end states from `start` per ending, told apart only by what the endings read.
     end_states: Vec<States>,
     // First state from `start` that breaks each `always`, and that satisfies each `sometimes`.
     always_broken: Vec<Option<usize>>,
@@ -149,13 +149,17 @@ struct Findings {
 // Breadth-first, so each reported trace is a shortest one.
 // The `start` checkpoint is explored first; only it decides whether an ending is reachable.
 // `mask` has one entry per variable; `visit` also learns whether a real state behind the abstract one may stop while it cannot tell.
-pub fn explore(model: &Model, mask: &[bool], limit: usize, mut visit: impl FnMut(usize, &State, &Choices, bool, bool)) -> Graph {
+// `forgotten` lists, for each stage, the variables nothing reads from there on: they go back to their start value, so states that differ only in them are one.
+pub fn explore(model: &Model, mask: &[bool], forgotten: &[Vec<usize>], limit: usize, mut visit: impl FnMut(usize, &State, &Choices, bool, bool)) -> Graph {
     let mut graph = Graph { states: States::new(model), steps: Vec::new(), truncated: false, real: Vec::new(), undecided: None };
     let masked: Vec<usize> = (0..mask.len()).filter(|&v| mask[v]).collect();
+    let forget = |state: &mut State| forgotten[state[0] as usize].iter().for_each(|&v| state[v + 1] = model.variables[v].initial);
     let mut head = 0;
     for (checkpoint_index, checkpoint) in model.checkpoints.iter().enumerate() {
-        if graph.states.find(&checkpoint.state).is_none() {
-            graph.states.push(&checkpoint.state);
+        let mut first = checkpoint.state.clone();
+        forget(&mut first);
+        if graph.states.find(&first).is_none() {
+            graph.states.push(&first);
             graph.steps.push((ROOT, checkpoint_index as u32));
             graph.real.extend(masked.iter().map(|&v| checkpoint.state[v + 1]));
         }
@@ -170,12 +174,15 @@ pub fn explore(model: &Model, mask: &[bool], limit: usize, mut visit: impl FnMut
             head += 1;
 
             let current = graph.states.get(at);
-            let (steps, maybe_stop) = model.masked_steps(&current, mask);
+            let (steps, maybe_stop) = model.masked_steps(&current, mask, &masked);
 
             let mut choices = Vec::new();
             for step in steps {
                 let next = match step.next {
-                    Ok(next) => next,
+                    Ok(mut next) => {
+                        forget(&mut next);
+                        next
+                    }
                     Err(error) => {
                         choices.push((step.rule, step.sure, Err(error)));
                         continue;
@@ -190,7 +197,13 @@ pub fn explore(model: &Model, mask: &[bool], limit: usize, mut visit: impl FnMut
                         if step.sure {
                             graph.real.extend_from_within(at * masked.len()..(at + 1) * masked.len());
                         } else {
-                            match model.step(&real_state(&graph, &masked, at), step.rule) {
+                            let real = model.step(&real_state(&graph, &masked, at), step.rule).map(|real| {
+                                real.map(|mut real| {
+                                    forget(&mut real);
+                                    real
+                                })
+                            });
+                            match real {
                                 Some(Ok(real)) if real[0] == next[0] && (0..mask.len()).all(|v| mask[v] || real[v + 1] == next[v + 1]) => {
                                     graph.real.extend(masked.iter().map(|&v| real[v + 1]));
                                 }
@@ -244,9 +257,10 @@ pub fn trace(model: &Model, graph: &Graph, mut at: usize) -> String {
 // Once nothing is masked, the search is the plain one, so the answer is always the same as without abstraction.
 pub fn check(model: &Model) -> (Vec<Diagnostic>, Summary) {
     let owners = counter_owners(model);
+    let forgotten = forgotten_from(model);
     let mut mask: Vec<bool> = owners.iter().map(Option::is_some).collect();
     loop {
-        match check_masked(model, &mask, &owners) {
+        match check_masked(model, &mask, &forgotten, &owners) {
             Ok(result) => return result,
             Err(_) if !mask.contains(&true) => unreachable!("with nothing masked every choice is sure and every state is real"),
             Err(needed) => {
@@ -260,11 +274,66 @@ pub fn check(model: &Model) -> (Vec<Diagnostic>, Summary) {
     }
 }
 
-// The search with nothing masked, where `check` ends at worst; tests compare the two.
+// The search with nothing masked and nothing forgotten; tests compare `check` with it.
 #[cfg(test)]
 pub fn check_unmasked(model: &Model) -> (Vec<Diagnostic>, Summary) {
     let nothing = vec![false; model.variables.len()];
-    check_masked(model, &nothing, &vec![None; model.variables.len()]).unwrap_or_else(|_| unreachable!("nothing is masked"))
+    check_masked(model, &nothing, &vec![Vec::new(); model.stages.len()], &vec![None; model.variables.len()]).unwrap_or_else(|_| unreachable!("nothing is masked"))
+}
+
+// For each stage, the variables that nothing reads from there on.
+// Endings and asserts can look at any state, so what they read is never forgotten.
+fn forgotten_from(model: &Model) -> Vec<Vec<usize>> {
+    fn follow(changes: &[Change], model: &Model, read: &mut [usize], next: &mut HashSet<usize>) {
+        for change in changes {
+            match change {
+                // Whether the result stays in range depends on the old value.
+                Change::Add { variable, .. } if !model.variables[*variable].clamp => read[*variable] += 1,
+                Change::Move(stage) => {
+                    next.insert(*stage);
+                }
+                Change::If(_, then, otherwise) => {
+                    follow(then, model, read, next);
+                    follow(otherwise, model, read, next);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut everywhere = vec![0; model.variables.len()];
+    for c in model.endings.iter().map(|e| &e.condition).chain(&model.always).chain(&model.sometimes) {
+        count_condition(c, &mut everywhere);
+    }
+
+    let mut read = vec![everywhere; model.stages.len()];
+    let mut next = vec![HashSet::new(); model.stages.len()];
+    for (at, stage) in model.stages.iter().enumerate() {
+        for &rule in stage.rules.iter().chain(&stage.fallback) {
+            let rule = &model.rules[rule];
+            count_condition(&rule.condition, &mut read[at]);
+            count_changes(&rule.changes, &mut read[at]);
+            follow(&rule.changes, model, &mut read[at], &mut next[at]);
+        }
+    }
+
+    // What a later stage reads is still needed here.
+    let mut settled = false;
+    while !settled {
+        settled = true;
+        for at in 0..next.len() {
+            for &later in &next[at] {
+                for v in 0..model.variables.len() {
+                    if read[later][v] > 0 && read[at][v] == 0 {
+                        read[at][v] = 1;
+                        settled = false;
+                    }
+                }
+            }
+        }
+    }
+
+    read.iter().map(|read| (0..read.len()).filter(|&v| read[v] == 0).collect()).collect()
 }
 
 // For each variable, the rule whose `limit` is the only thing that reads it, if any.
@@ -295,7 +364,8 @@ fn condition_reads(condition: &Condition, variable: usize) -> bool {
 
 // Counters behind the choices of an abstract state that it could not decide.
 fn undecided(model: &Model, mask: &[bool], owners: &[Option<usize>], state: &State) -> Vec<usize> {
-    let (steps, _) = model.masked_steps(state, mask);
+    let masked: Vec<usize> = (0..mask.len()).filter(|&v| mask[v]).collect();
+    let (steps, _) = model.masked_steps(state, mask, &masked);
     let unsure: HashSet<usize> = steps.iter().filter(|s| !s.sure).map(|s| s.rule).collect();
     let of = |rules: &HashSet<usize>| -> Vec<usize> { (0..owners.len()).filter(|&v| mask[v] && owners[v].is_some_and(|r| rules.contains(&r))).collect() };
     let counters = of(&unsure);
@@ -306,6 +376,20 @@ fn undecided(model: &Model, mask: &[bool], owners: &[Option<usize>], state: &Sta
     // A rule that failed although the abstract state was sure about it: keep every counter of this stage.
     let stage = &model.stages[state[0] as usize];
     of(&stage.rules.iter().chain(&stage.fallback).copied().collect())
+}
+
+// The state at the end of the search path to `at`, with the values the search forgot, for showing it.
+fn played(model: &Model, graph: &Graph, mut at: usize) -> State {
+    let mut rules = Vec::new();
+    while let Some((previous, rule)) = graph.parent(at) {
+        rules.push(rule);
+        at = previous;
+    }
+
+    rules.iter().rev().fold(model.checkpoints[graph.steps[at].1 as usize].state.clone(), |state, &rule| match model.step(&state, rule) {
+        Some(Ok(next)) => next,
+        _ => unreachable!("every step of a search path can be played"),
+    })
 }
 
 // The real state behind abstract state `at`: the abstract one with its masked counters filled in.
@@ -325,10 +409,13 @@ fn witness(model: &Model, graph: &Graph, mask: &[bool], owners: &[Option<usize>]
     }
 }
 
-fn check_masked(model: &Model, mask: &[bool], owners: &[Option<usize>]) -> Result<(Vec<Diagnostic>, Summary), Vec<usize>> {
+fn check_masked(model: &Model, mask: &[bool], forgotten: &[Vec<usize>], owners: &[Option<usize>]) -> Result<(Vec<Diagnostic>, Summary), Vec<usize>> {
+    let mut ending_reads = vec![0; model.variables.len()];
+    model.endings.iter().for_each(|e| count_condition(&e.condition, &mut ending_reads));
+    let told_apart: Vec<usize> = (0..ending_reads.len()).filter(|&v| ending_reads[v] > 0).collect();
     let mut findings = Findings {
         ending_at: vec![None; model.endings.len()],
-        end_states: model.endings.iter().map(|_| States::visible(model)).collect(),
+        end_states: model.endings.iter().map(|_| States::of(model, told_apart.iter().copied())).collect(),
         always_broken: vec![None; model.always.len()],
         sometimes_at: vec![None; model.sometimes.len()],
         range_hits: vec![None; model.rules.len()],
@@ -338,7 +425,7 @@ fn check_masked(model: &Model, mask: &[bool], owners: &[Option<usize>]) -> Resul
     };
 
     let mut edges = Edges::default();
-    let graph = explore(model, mask, STATE_LIMIT, |at, state, choices, from_start, maybe_stop| {
+    let graph = explore(model, mask, forgotten, STATE_LIMIT, |at, state, choices, from_start, maybe_stop| {
         // A state whose every choice goes out of range is stuck, and that is reported as a range error.
         let stuck = choices.iter().all(|(_, _, next)| next.is_err());
         findings.terminal.push(stuck);
@@ -385,7 +472,7 @@ fn check_masked(model: &Model, mask: &[bool], owners: &[Option<usize>]) -> Resul
         match model.ending(state) {
             Some(ending) if from_start => {
                 findings.ending_at[ending].get_or_insert(at);
-                findings.end_states[ending].insert(&model.visible(state));
+                findings.end_states[ending].insert(&std::iter::once(state[0]).chain(told_apart.iter().map(|&v| state[v + 1])).collect());
             }
             Some(_) => {}
             None => {
@@ -422,7 +509,7 @@ fn check_masked(model: &Model, mask: &[bool], owners: &[Option<usize>]) -> Resul
             .note("narrow int ranges or split the story into smaller files"));
     }
 
-    let describe = |at: usize| format!("state: {}", model.describe_state(&graph.states.get(at)));
+    let describe = |at: usize| format!("state: {}", model.describe_state(&played(model, &graph, at)));
     if let Some(at) = findings.dead_end {
         let stage = &model.stages[graph.states.get(at)[0] as usize];
         diagnostics.push(Diagnostic::error("dead end: no rule applies and no ending matches", stage.span.clone(), "play gets stuck in this stage")
@@ -541,7 +628,7 @@ fn check_masked(model: &Model, mask: &[bool], owners: &[Option<usize>]) -> Resul
 }
 
 // Below this many states a search is fast whatever splits it.
-const COSTLY_STATES: usize = 100_000;
+const COSTLY_STATES: usize = if cfg!(test) { 100_000 } else { 1_000_000 };
 // Hidden counters that multiply the states by at least this much are worth a hint.
 const COSTLY_FACTOR: f64 = 4.0;
 

@@ -1280,6 +1280,40 @@ fn stage_is_the_only_reserved_word() {
 }
 
 #[test]
+fn what_nothing_reads_any_more_is_forgotten() {
+    let source = |last: &str| format!("
+        int(0..9) 캡 = 0;
+        bool 들름 = false;
+        start 메가톤;
+        stage 메가톤 {{
+            rule 약탈 requires 캡 < 9 {{ 캡 += 1; }}
+            rule 떠나기 {{ stage = 황무지; }}
+        }}
+
+        stage 황무지 {{ rule 쉬기 requires !들름 {{ 들름 = true; }} }}
+        ending 끝 requires 들름;
+        {last}
+    ");
+
+    // Only in 메가톤 do the caps matter: 10 states there, and 2 after it instead of 20.
+    let (diagnostics, summary) = run(&source(""));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let summary = summary.unwrap();
+    assert_eq!((summary.states, summary.end_states), (12, vec![1]));
+
+    // An assert can look at any state, so it keeps what it reads, and the count of end states stays the same.
+    let summary = run(&source("assert 부자가_아님: always(캡 <= 9);")).1.unwrap();
+    assert_eq!((summary.states, summary.end_states), (30, vec![1]));
+
+    // A report shows the values the play really has.
+    let (diagnostics, _) = run(&source("assert 안_들름: always(!들름);"));
+    let source = source("assert 안_들름: always(!들름);").replace("rule 떠나기 {", "rule 떠나기 requires 캡 >= 2 {");
+    let state = |list: &[Diagnostic]| list.iter().flat_map(|d| d.notes.clone()).find(|n| n.starts_with("state:")).unwrap();
+    assert!(state(&diagnostics).contains("캡 = 0"));
+    assert!(state(&run(&source).0).contains("캡 = 2"), "{}", state(&run(&source).0));
+}
+
+#[test]
 fn clamp_goes_before_int_only() {
     assert_eq!(messages("clamp bool 떠남 = false;"), ["expected `int` after `clamp`, found `bool`"]);
     assert_eq!(messages("int(0..3) 캡 = 0 clamp;"), ["expected `;`, found `clamp`"]);

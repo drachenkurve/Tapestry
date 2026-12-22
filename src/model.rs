@@ -255,7 +255,8 @@ impl Model {
 
     // `steps` over an abstract state: masked variables are unknown and stay at their start value.
     // The flag is true when a real state behind this one may have no choice that stays in range, so may stop, while this one cannot tell.
-    pub fn masked_steps(&self, state: &State, mask: &[bool]) -> (Vec<MaskedStep>, bool) {
+    // `masked` lists the variables `mask` marks.
+    pub fn masked_steps(&self, state: &State, mask: &[bool], masked: &[usize]) -> (Vec<MaskedStep>, bool) {
         let stage = &self.stages[state[0] as usize];
         let judge = |rules: &[usize]| -> Vec<(usize, Option<bool>)> {
             rules.iter().map(|&rule| (rule, self.rules[rule].condition.evaluate_masked(state, mask))).filter(|(_, holds)| *holds != Some(false)).collect()
@@ -264,7 +265,7 @@ impl Model {
         // A masked variable keeps its value: the abstract state does not track it.
         let step = |&(rule, holds): &(usize, Option<bool>), sure: bool| {
             let next = self.apply(&self.rules[rule].changes, state).map(|mut next| {
-                mask.iter().enumerate().filter(|(_, masked)| **masked).for_each(|(v, _)| next[v + 1] = state[v + 1]);
+                masked.iter().for_each(|v| next[v + 1] = state[v + 1]);
                 next
             });
             MaskedStep { rule, sure: sure && holds == Some(true), next }
@@ -357,12 +358,6 @@ impl Model {
             ValueKind::Int => value.to_string(),
             ValueKind::Enum(enumeration) => self.enums[enumeration][value as usize].clone(),
         }
-    }
-
-    // The stage and the declared variables, without the hidden rule counters and offer decisions.
-    pub fn visible(&self, state: &State) -> State {
-        let hidden = self.variables.iter().map(|v| v.hidden);
-        std::iter::once(state[0]).chain(state[1..].iter().zip(hidden).filter(|(_, hidden)| !hidden).map(|(value, _)| *value)).collect()
     }
 
     pub fn ending(&self, state: &State) -> Option<usize> {

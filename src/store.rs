@@ -56,14 +56,13 @@ const BLOCK_STATES: usize = 1 << 14;
 
 impl States {
     pub fn new(model: &Model) -> Self {
-        let stages = (0, model.stages.len() as i64 - 1);
-        Self::with_ranges(std::iter::once(stages).chain(model.variables.iter().map(|v| (v.min, v.max))))
+        Self::of(model, 0..model.variables.len())
     }
 
-    // For states as `Model::visible` gives them.
-    pub fn visible(model: &Model) -> Self {
+    // For states that hold only the stage and some of the variables.
+    pub fn of(model: &Model, variables: impl Iterator<Item = usize>) -> Self {
         let stages = (0, model.stages.len() as i64 - 1);
-        Self::with_ranges(std::iter::once(stages).chain(model.variables.iter().filter(|v| !v.hidden).map(|v| (v.min, v.max))))
+        Self::with_ranges(std::iter::once(stages).chain(variables.map(|v| (model.variables[v].min, model.variables[v].max))))
     }
 
     pub fn with_ranges(ranges: impl Iterator<Item = (i64, i64)>) -> Self {
