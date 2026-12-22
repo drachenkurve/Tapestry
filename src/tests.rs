@@ -502,6 +502,23 @@ fn include_splices_another_file() {
 }
 
 #[test]
+fn enum_of_only_duplicate_constants_reports_without_panicking() {
+    let source = "
+        enum 동료 { 도그미트 }
+        enum 개 { 도그미트 }
+        개 친구 = 도그미트;
+        const bool 짖음(개 x) = true;
+        start 황무지;
+        stage 황무지 {
+            rule 산책 requires 친구 { }
+        }
+    ";
+
+    let found = messages(source);
+    assert!(has(&found, "constant `도그미트` is declared twice"), "{found:?}");
+}
+
+#[test]
 fn missing_root_file_reports_without_panicking() {
     let mut map = SourceMap::default();
     let errors = load(Path::new("no-such-file.tap"), &mut map).unwrap_err();
@@ -1226,10 +1243,11 @@ fn broken_sources_never_crash() {
         let mut words: Vec<&str> = source.split_inclusive([' ', '\n']).collect();
         for _ in 0..=random(3) {
             let at = random(words.len() as u64) as usize;
-            match random(4) {
+            match random(5) {
                 0 => drop(words.remove(at)),
                 1 => words.insert(at, extra[random(extra.len() as u64) as usize]),
                 2 => words[at] = extra[random(extra.len() as u64) as usize],
+                3 => words[at] = words[random(words.len() as u64) as usize],
                 _ => {
                     let other = random(words.len() as u64) as usize;
                     words.swap(at, other);

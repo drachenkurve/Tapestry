@@ -235,10 +235,11 @@ impl<'a> Grounder<'a> {
         for constant in constants {
             if self.constant_index.contains_key(&constant.text) {
                 self.errors.push(duplicate("constant", constant));
-                continue;
+            } else {
+                self.constant_index.insert(constant.text.clone(), self.constants.len());
             }
 
-            self.constant_index.insert(constant.text.clone(), self.constants.len());
+            // A duplicate still belongs to its enum, so that no enum is ever empty.
             members.push(self.constants.len());
             self.constants.push(Constant { name: constant.text.clone(), enumeration, position: members.len() - 1 });
         }
