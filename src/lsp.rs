@@ -16,22 +16,27 @@ use serde_json::Value;
 use crate::check;
 use crate::diagnostic::{Diagnostic, Level, SourceMap};
 use crate::ground;
-use crate::index::{Index, SymbolKind};
+use crate::index::Index;
 use crate::lexer::{self, TokenKind};
-use crate::load::{self, Files as _};
+use crate::load::{self, Files as _, Outline};
+use crate::memory;
 use crate::model::Model;
-use crate::parse::{STAGE, Span};
+use crate::names::SymbolKind;
 use crate::search;
+use crate::syntax::{STAGE, Span};
 
-pub const KEYWORDS: [&str; 31] = [
-    "import", "enum", "bool", "int", "const", "start", "stage", "rule", "default", "offer", "limit", "weight", "requires", "clamp", "ending", "assert",
-    "checkpoint", "all", "any", "count", "sum", "times", "if", "else", "for", "true", "false", "always", "sometimes", "reachable", "fires",
+pub const KEYWORDS: [&str; 37] = [
+    "import", "export", "enum", "bool", "int", "const", "start", "stage", "rule", "default", "offer", "limit", "weight", "when", "clamp", "ending", "assert",
+    "checkpoint", "all", "any", "count", "sum", "min", "max", "math", "times", "if", "else", "foreach", "print", "return", "true", "false", "always", "sometimes",
+    "reachable", "fires",
 ];
 
 const TOKEN_TYPES: [&str; 12] = ["keyword", "type", "enumMember", "variable", "property", "function", "namespace", "method", "event", "macro", "class", "parameter"];
 
 // An editor searches on every save, so it gives up on a loose story much earlier than `tapestry check`.
 const STATE_LIMIT: usize = 10_000_000;
+// The same for how many bytes a story may take, while a line is only half written.
+const ROOM: usize = 1 << 28;
 
 // Bit 0: declaration, bit 1: read only.
 const TOKEN_MODIFIERS: [&str; 2] = ["declaration", "readonly"];
@@ -43,9 +48,9 @@ fn token_type(kind: SymbolKind) -> (u32, u32) {
         SymbolKind::Constant => (2, 0),
         SymbolKind::Bool => (3, 0),
         SymbolKind::Variable => (4, 0),
-        SymbolKind::ConstInt => (4, 2),
-        SymbolKind::ConstBool => (5, 0),
-        SymbolKind::Stage => (6, 0),
+        SymbolKind::ConstInt | SymbolKind::ConstBool | SymbolKind::Local => (4, 2),
+        SymbolKind::Function => (5, 0),
+        SymbolKind::Stage | SymbolKind::Module => (6, 0),
         SymbolKind::Rule => (7, 0),
         SymbolKind::Ending => (8, 0),
         SymbolKind::Assertion => (9, 0),
@@ -60,14 +65,15 @@ fn outline_kind(kind: SymbolKind) -> lsp::SymbolKind {
         SymbolKind::Constant => lsp::SymbolKind::ENUM_MEMBER,
         SymbolKind::Bool => lsp::SymbolKind::BOOLEAN,
         SymbolKind::Variable => lsp::SymbolKind::NUMBER,
-        SymbolKind::ConstInt => lsp::SymbolKind::CONSTANT,
-        SymbolKind::ConstBool => lsp::SymbolKind::FUNCTION,
+        SymbolKind::ConstInt | SymbolKind::ConstBool | SymbolKind::Local => lsp::SymbolKind::CONSTANT,
+        SymbolKind::Function => lsp::SymbolKind::FUNCTION,
         SymbolKind::Stage => lsp::SymbolKind::NAMESPACE,
         SymbolKind::Rule => lsp::SymbolKind::METHOD,
         SymbolKind::Ending => lsp::SymbolKind::EVENT,
         SymbolKind::Assertion => lsp::SymbolKind::CONSTANT,
         SymbolKind::Checkpoint => lsp::SymbolKind::OBJECT,
         SymbolKind::Parameter => lsp::SymbolKind::VARIABLE,
+        SymbolKind::Module => lsp::SymbolKind::MODULE,
     }
 }
 
@@ -77,9 +83,9 @@ fn completion_kind(kind: SymbolKind) -> lsp::CompletionItemKind {
         SymbolKind::Constant => lsp::CompletionItemKind::ENUM_MEMBER,
         SymbolKind::Bool | SymbolKind::Parameter => lsp::CompletionItemKind::VARIABLE,
         SymbolKind::Variable => lsp::CompletionItemKind::FIELD,
-        SymbolKind::ConstInt => lsp::CompletionItemKind::CONSTANT,
-        SymbolKind::ConstBool => lsp::CompletionItemKind::FUNCTION,
-        SymbolKind::Stage => lsp::CompletionItemKind::MODULE,
+        SymbolKind::ConstInt | SymbolKind::ConstBool | SymbolKind::Local => lsp::CompletionItemKind::CONSTANT,
+        SymbolKind::Function => lsp::CompletionItemKind::FUNCTION,
+        SymbolKind::Stage | SymbolKind::Module => lsp::CompletionItemKind::MODULE,
         SymbolKind::Rule => lsp::CompletionItemKind::METHOD,
         SymbolKind::Ending | SymbolKind::Assertion | SymbolKind::Checkpoint => lsp::CompletionItemKind::EVENT,
     }
@@ -88,14 +94,14 @@ fn completion_kind(kind: SymbolKind) -> lsp::CompletionItemKind {
 // Edits that follow each other faster than this are analyzed once, together.
 const QUIET: Duration = Duration::from_millis(20);
 
-// One root file with everything it includes, as last analyzed.
+// One root file with every file it uses, as last analyzed.
 struct Analysis {
     root: PathBuf,
     map: SourceMap,
     // None when a file could not be read or parsed.
     index: Option<Index>,
     diagnostics: Vec<Diagnostic>,
-    // None when there are errors.
+    // None when there are errors, or no `start`.
     model: Option<Arc<Model>>,
 }
 
@@ -108,10 +114,10 @@ impl Analysis {
         let (index, diagnostics, model) = match load::load(&root, &mut map, files) {
             Err(diagnostic) => (None, vec![diagnostic], None),
             Ok(loaded) => {
-                let index = Some(Index::build(&loaded.items, &loaded.tree, loaded.keywords));
-                match ground::ground(&loaded.items, &loaded.tree) {
-                    Ok(model) => (index, Vec::new(), Some(Arc::new(model))),
-                    Err(diagnostics) => (index, diagnostics, None),
+                let index = Index::new(&loaded);
+                match ground::ground(&loaded, &index, ROOM.min(memory::available() / 2)) {
+                    Ok(model) => (Some(index), Vec::new(), model.map(Arc::new)),
+                    Err(diagnostics) => (Some(index), diagnostics, None),
                 }
             }
         };
@@ -212,8 +218,8 @@ struct Server {
     files: Files,
     // Every `.tap` file in the folders.
     on_disk: Vec<PathBuf>,
-    // What each file imports, with the text that says so.
-    imports: HashMap<PathBuf, (String, Vec<PathBuf>)>,
+    // What each file uses, with the text that says so.
+    outlines: HashMap<PathBuf, (String, Outline)>,
     analyses: Vec<Analysis>,
     // The last full search of each root, with the files it was made from.
     checked: HashMap<PathBuf, (Sources, Vec<Diagnostic>)>,
@@ -276,7 +282,7 @@ pub fn run(connection: &Connection) -> Result<(), Box<dyn Error + Sync + Send>> 
         folders: folders.iter().filter_map(path_of).map(|folder| normalize(&folder)).collect(),
         files: Files::default(),
         on_disk: Vec::new(),
-        imports: HashMap::new(),
+        outlines: HashMap::new(),
         analyses: Vec::new(),
         checked: HashMap::new(),
         running: None,
@@ -412,22 +418,40 @@ impl Server {
     // Analyzes the stories whose files are not as they were.
     fn analyze(&mut self) {
         let files = self.files();
-        let mut before = std::mem::take(&mut self.imports);
+        let mut before = std::mem::take(&mut self.outlines);
         for file in &files {
             let known = before.remove(file);
             let read = self.files.with(file, |text| match known {
-                Some((same, imports)) if same == text => (same, imports),
-                _ => (text.to_string(), load::includes(file, text)),
+                Some((same, outline)) if same == text => (same, outline),
+                _ => (text.to_string(), load::outline(text)),
             });
             if let Ok(read) = read {
-                self.imports.insert(file.clone(), read);
+                self.outlines.insert(file.clone(), read);
             }
         }
 
-        let imported: HashSet<PathBuf> = self.imports.values().flat_map(|(_, imports)| imports).map(|path| self.files.canonical(path)).collect();
-        let mut roots: Vec<PathBuf> = files.iter().filter(|f| !imported.contains(*f)).cloned().collect();
-        if roots.is_empty() {
-            roots = files;
+        // A story begins in each file with a `start`; the files that no story uses are looked at on their own.
+        // Those nearest the top come first, because the ones below may be written to be used from there.
+        let starts = |file: &PathBuf| self.outlines.get(file).is_some_and(|(_, outline)| outline.starts);
+        let (mut roots, mut rest): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(starts);
+        rest.sort_by_key(|file| file.components().count());
+        let stories = roots.len();
+        let mut reached = HashSet::new();
+        for (i, root) in std::mem::take(&mut roots).into_iter().chain(rest).enumerate() {
+            if i >= stories && reached.contains(&root) {
+                continue;
+            }
+
+            let folder = load::folder_of(&root);
+            let (mut seen, mut left) = (HashSet::new(), vec![root.clone()]);
+            while let Some(file) = left.pop() {
+                if seen.insert(file.clone()) {
+                    left.extend(self.outlines.get(&file).iter().flat_map(|(_, outline)| &outline.uses).map(|path| self.files.canonical(&folder.join(path))));
+                }
+            }
+
+            reached.extend(seen);
+            roots.push(root);
         }
 
         let mut before: HashMap<PathBuf, Analysis> = std::mem::take(&mut self.analyses).into_iter().map(|a| (a.root.clone(), a)).collect();
@@ -639,7 +663,12 @@ impl Server {
 
     fn hover(&self, position: &lsp::TextDocumentPositionParams) -> Option<lsp::Hover> {
         let (analysis, index, symbol) = self.occurrence_at(position)?;
-        let declared = &index.symbols[symbol];
+        let declared = &index.names.symbols[symbol];
+        if declared.kind == SymbolKind::Module {
+            let value = format!("module `{}`", declared.name);
+            return Some(lsp::Hover { contents: lsp::HoverContents::Markup(lsp::MarkupContent { kind: lsp::MarkupKind::Markdown, value }), range: None });
+        }
+
         let file = analysis.map.file_of(declared.span.start)?;
         let source = &analysis.map.files[file];
         let local = declared.span.start - source.base;
@@ -652,13 +681,46 @@ impl Server {
 
     fn definition(&self, position: &lsp::TextDocumentPositionParams) -> Option<lsp::GotoDefinitionResponse> {
         let (analysis, index, symbol) = self.occurrence_at(position)?;
-        Some(lsp::GotoDefinitionResponse::Scalar(self.location(&analysis.map, &index.symbols[symbol].span)))
+        Some(lsp::GotoDefinitionResponse::Scalar(self.location(&analysis.map, &index.names.symbols[symbol].span)))
     }
 
     fn references(&self, request: &lsp::ReferenceParams) -> Option<Vec<lsp::Location>> {
         let (analysis, index, symbol) = self.occurrence_at(&request.text_document_position)?;
         let include_declaration = request.context.include_declaration;
-        Some(index.uses_of(symbol).filter(|o| include_declaration || !o.declaration).map(|o| self.location(&analysis.map, &o.span)).collect())
+        Some(self.everywhere(analysis, index, symbol).into_iter().filter(|(_, declaration)| include_declaration || !declaration).map(|(place, _)| place).collect())
+    }
+
+    // Every place a symbol is written in any story that holds its file, and whether it is the declaration.
+    fn everywhere(&self, analysis: &Analysis, index: &Index, symbol: usize) -> Vec<(lsp::Location, bool)> {
+        let declared = &index.names.symbols[symbol];
+        let mut out: Vec<(lsp::Location, bool)> = Vec::new();
+        let mut seen = HashSet::new();
+        let place = analysis.map.file_of(declared.span.start).map(|file| (&analysis.map.files[file].path, declared.span.start - analysis.map.files[file].base));
+        let Some((path, offset)) = place else {
+            return out;
+        };
+
+        let path = self.files.canonical(path);
+        for other in &self.analyses {
+            let Some(index) = &other.index else {
+                continue;
+            };
+
+            let Some(file) = other.map.files.iter().find(|f| self.files.canonical(&f.path) == path) else {
+                continue;
+            };
+
+            let start = file.base + offset;
+            let same = index.names.symbols.iter().position(|s| s.span.start == start && s.kind == declared.kind);
+            for occurrence in same.into_iter().flat_map(|symbol| index.uses_of(symbol)) {
+                let place = self.location(&other.map, &occurrence.span);
+                if seen.insert((place.uri.as_str().to_string(), place.range.start.line, place.range.start.character)) {
+                    out.push((place, occurrence.declaration));
+                }
+            }
+        }
+
+        out
     }
 
     // `lsp_types::Uri` hashes only its text, so clippy's mutable-key warning is a false positive; WorkspaceEdit needs this map.
@@ -673,9 +735,18 @@ impl Server {
             return Err("no name here".to_string());
         };
 
+        let declared = &index.names.symbols[symbol];
+        if declared.kind == SymbolKind::Module {
+            return Err("a module has the name of its file; rename the file".to_string());
+        }
+
+        // A story that does not parse can use the name in places nobody knows.
+        if declared.exported && let Some(broken) = self.analyses.iter().find(|other| other.index.is_none()) {
+            return Err(format!("`{}` has errors; fix them first, or its uses of the name would be missed", broken.root.display()));
+        }
+
         let mut changes: HashMap<lsp::Uri, Vec<lsp::TextEdit>> = HashMap::new();
-        for occurrence in index.uses_of(symbol) {
-            let place = self.location(&analysis.map, &occurrence.span);
+        for (place, _) in self.everywhere(analysis, index, symbol) {
             changes.entry(place.uri).or_default().push(lsp::TextEdit { range: place.range, new_text: request.new_name.clone() });
         }
 
@@ -688,7 +759,7 @@ impl Server {
         let in_file = |span: &Span| analysis.map.file_of(span.start) == Some(file);
         #[allow(deprecated)]
         let entry = |symbol: usize, children: Option<Vec<lsp::DocumentSymbol>>| {
-            let declared = &index.symbols[symbol];
+            let declared = &index.names.symbols[symbol];
             let range = range_of(&analysis.map, &declared.span);
             lsp::DocumentSymbol {
                 name: declared.name.clone(),
@@ -704,9 +775,9 @@ impl Server {
 
         // Constants follow their enum and rules follow their stage.
         let mut out: Vec<lsp::DocumentSymbol> = Vec::new();
-        for (i, declared) in index.symbols.iter().enumerate().filter(|(_, declared)| in_file(&declared.span)) {
+        for (i, declared) in index.names.symbols.iter().enumerate().filter(|(_, declared)| in_file(&declared.span)) {
             match declared.kind {
-                SymbolKind::Parameter => {}
+                SymbolKind::Parameter | SymbolKind::Local | SymbolKind::Module => {}
                 SymbolKind::Constant | SymbolKind::Rule => {
                     if let Some(children) = out.last_mut().and_then(|owner| owner.children.as_mut()) {
                         children.push(entry(i, None));
@@ -726,11 +797,11 @@ impl Server {
             .map(|k| lsp::CompletionItem { label: k.to_string(), kind: Some(lsp::CompletionItemKind::KEYWORD), ..Default::default() })
             .collect();
 
-        if let Some((analysis, _)) = self.locate(uri)
+        if let Some((analysis, file)) = self.locate(uri)
             && let Some(index) = &analysis.index
         {
             let mut seen = HashSet::new();
-            for declared in index.symbols.iter().filter(|s| s.kind != SymbolKind::Parameter) {
+            for declared in index.names.visible(file).filter(|s| !matches!(s.kind, SymbolKind::Parameter | SymbolKind::Local)) {
                 if seen.insert(declared.name.clone()) {
                     items.push(lsp::CompletionItem {
                         label: declared.name.clone(),
@@ -750,7 +821,7 @@ impl Server {
         let index = analysis.index.as_ref()?;
         let mut spans: Vec<(Span, u32, u32)> = index.keywords.iter().map(|span| (span.clone(), 0, 0)).collect();
         spans.extend(index.occurrences.iter().map(|o| {
-            let (token, modifiers) = token_type(index.symbols[o.symbol].kind);
+            let (token, modifiers) = token_type(index.names.symbols[o.symbol].kind);
             (o.span.clone(), token, modifiers | u32::from(o.declaration))
         }));
         spans.retain(|(span, ..)| analysis.map.file_of(span.start) == Some(file));
@@ -828,12 +899,17 @@ mod tests {
     }
 
     impl Client {
+        // The next message; one that never comes fails the test instead of holding it up.
+        fn receive(&self) -> Message {
+            self.connection.receiver.recv_timeout(std::time::Duration::from_secs(60)).unwrap()
+        }
+
         fn request(&mut self, method: &str, params: Value) -> Response {
             self.next_id += 1;
             let id = RequestId::from(self.next_id);
             self.connection.sender.send(Message::Request(Request::new(id.clone(), method.to_string(), params))).unwrap();
             loop {
-                match self.connection.receiver.recv().unwrap() {
+                match self.receive() {
                     Message::Response(response) if response.id == id => return response,
                     _ => {}
                 }
@@ -847,7 +923,7 @@ mod tests {
         // Waits until a diagnostic that starts like this is published for a file.
         fn wait_for(&self, uri: &lsp::Uri, message: &str) {
             loop {
-                if let Message::Notification(n) = self.connection.receiver.recv().unwrap()
+                if let Message::Notification(n) = self.receive()
                     && n.method == "textDocument/publishDiagnostics"
                 {
                     let p: lsp::PublishDiagnosticsParams = serde_json::from_value(n.params).unwrap();
@@ -867,8 +943,8 @@ mod tests {
     fn server_answers_over_a_connection() {
         let directory = std::env::temp_dir().join(format!("tapestry-lsp-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(directory.join("flags.tap"), "bool 텐페니_사망 = false;\nbool 타워_완료 = false;\nbool 계약_완료 = false;\n").unwrap();
-        let main = "import \"flags.tap\";\nstart 텐페니_타워;\nstage 텐페니_타워 {\n    rule 구울_입주_협상 requires !텐페니_사망 && !타워_완료 { 타워_완료 = true; }\n    rule 텐페니_처형 requires !텐페니_사망 && !계약_완료 { 텐페니_사망 = true; 계약_완료 = true; }\n}\nending 둘_다_완료 requires 타워_완료 && 계약_완료;\n";
+        std::fs::write(directory.join("flags.tap"), "export bool 텐페니_사망 = false;\nexport bool 타워_완료 = false;\nexport bool 계약_완료 = false;\n").unwrap();
+        let main = "import flags;\nstart 텐페니_타워;\nstage 텐페니_타워 {\n    rule 구울_입주_협상 when !텐페니_사망 && !타워_완료 { 타워_완료 = true; }\n    rule 텐페니_처형 when !텐페니_사망 && !계약_완료 { 텐페니_사망 = true; 계약_완료 = true; }\n}\nending 둘_다_완료 when 타워_완료 && 계약_완료;\n";
         std::fs::write(directory.join("main.tap"), main).unwrap();
         let folder = uri_of(&normalize(&directory));
         let main_uri = uri_of(&normalize(&directory.join("main.tap")));
@@ -882,15 +958,15 @@ mod tests {
         // The full search runs at startup and finds Holloway's Tenpenny dead end.
         client.wait_for(&main_uri, "dead end");
 
-        // `텐페니_사망` on line 4, column 30, is declared in the included file.
-        let hover = client.request("textDocument/hover", position(&main_uri, 3, 30));
+        // `텐페니_사망` on line 4, column 26, is declared in the used file.
+        let hover = client.request("textDocument/hover", position(&main_uri, 3, 26));
         assert!(hover.response_result.unwrap().to_string().contains("bool `텐페니_사망`"));
-        let definition: lsp::Location = serde_json::from_value(client.request("textDocument/definition", position(&main_uri, 3, 30)).response_result.unwrap()).unwrap();
+        let definition: lsp::Location = serde_json::from_value(client.request("textDocument/definition", position(&main_uri, 3, 26)).response_result.unwrap()).unwrap();
         assert!(definition.uri.as_str().ends_with("flags.tap"), "{}", definition.uri.as_str());
-        assert_eq!(definition.range.start, lsp::Position { line: 0, character: 5 });
+        assert_eq!(definition.range.start, lsp::Position { line: 0, character: 12 });
 
         let references: Vec<lsp::Location> = serde_json::from_value(
-            client.request("textDocument/references", json!({ "textDocument": { "uri": main_uri }, "position": { "line": 3, "character": 30 }, "context": { "includeDeclaration": true } })).response_result.unwrap(),
+            client.request("textDocument/references", json!({ "textDocument": { "uri": main_uri }, "position": { "line": 3, "character": 26 }, "context": { "includeDeclaration": true } })).response_result.unwrap(),
         )
         .unwrap();
         assert_eq!(references.len(), 4);
@@ -899,9 +975,9 @@ mod tests {
         let first = &tokens.data[0];
         assert_eq!((first.delta_line, first.delta_start, first.length, first.token_type), (0, 0, 6, 0));
 
-        let refused = client.request("textDocument/rename", json!({ "textDocument": { "uri": main_uri }, "position": { "line": 3, "character": 30 }, "newName": "stage" }));
+        let refused = client.request("textDocument/rename", json!({ "textDocument": { "uri": main_uri }, "position": { "line": 3, "character": 26 }, "newName": "stage" }));
         assert!(refused.response_result.is_err(), "{refused:?}");
-        let refused = client.request("textDocument/rename", json!({ "textDocument": { "uri": main_uri }, "position": { "line": 3, "character": 30 }, "newName": "두 단어" }));
+        let refused = client.request("textDocument/rename", json!({ "textDocument": { "uri": main_uri }, "position": { "line": 3, "character": 26 }, "newName": "두 단어" }));
         assert!(refused.response_result.is_err());
 
         // Typing an unknown name shows up before saving.
@@ -911,7 +987,7 @@ mod tests {
 
         // A long search neither holds up an answer nor outlives the text it is for.
         let names: Vec<String> = (0..22).map(|i| format!("황무지_{i}")).collect();
-        let long = format!("enum 장소 {{ {} }}\nbool 방문[장소] = false;\nstart 메가톤;\nstage 메가톤 {{ rule 탐험(장소 x) requires !방문[x] {{ 방문[x] = true; }} }}\nending 끝;\n", names.join(", "));
+        let long = format!("enum 장소 {{ {} }}\nbool 방문[장소] = false;\nstart 메가톤;\nstage 메가톤 {{ rule 탐험(장소 x) when !방문[x] {{ 방문[x] = true; }} }}\nending 끝;\n", names.join(", "));
         std::fs::write(directory.join("main.tap"), &long).unwrap();
         client.notify("textDocument/didChange", json!({ "textDocument": { "uri": main_uri, "version": 3 }, "contentChanges": [{ "text": long }] }));
         client.notify("textDocument/didSave", json!({ "textDocument": { "uri": main_uri } }));
@@ -921,6 +997,27 @@ mod tests {
         client.notify("textDocument/didChange", json!({ "textDocument": { "uri": main_uri, "version": 4 }, "contentChanges": [{ "text": main }] }));
         client.notify("textDocument/didSave", json!({ "textDocument": { "uri": main_uri } }));
         client.wait_for(&main_uri, "dead end");
+
+        // A name is renamed in every story that uses its file, and completion offers only what a file can see.
+        std::fs::create_dir_all(directory.join("공용")).unwrap();
+        std::fs::write(directory.join("공용/가.tap"), "import 공용.나;\nconst int 둘 = 하나 + 1;\n").unwrap();
+        std::fs::write(directory.join("공용/나.tap"), "export const int 하나 = 1;\n").unwrap();
+        std::fs::write(directory.join("second.tap"), "import flags;\nimport 공용.가;\nstart 곳;\nstage 곳 { }\nending 끝 when !텐페니_사망;\n").unwrap();
+        std::fs::write(directory.join("flags.tap"), "export bool 텐페니_사망 = false;\nexport bool 타워_완료 = false;\nexport bool 계약_완료 = false;\nbool 비밀 = false;\n").unwrap();
+        client.notify("workspace/didChangeWatchedFiles", json!({ "changes": [] }));
+        let renamed = client.request("textDocument/rename", json!({ "textDocument": { "uri": main_uri }, "position": { "line": 3, "character": 26 }, "newName": "텐페니_없음" })).response_result.unwrap();
+        let places: Vec<usize> = renamed["changes"].as_object().unwrap().values().map(|edits| edits.as_array().unwrap().len()).collect();
+        assert_eq!((places.len(), places.iter().sum::<usize>()), (3, 5), "{renamed}");
+        let refused = client.request("textDocument/rename", json!({ "textDocument": { "uri": main_uri }, "position": { "line": 0, "character": 7 }, "newName": "다른_이름" }));
+        assert!(refused.response_result.is_err(), "{refused:?}");
+        let module: lsp::Location = serde_json::from_value(client.request("textDocument/definition", position(&main_uri, 0, 7)).response_result.unwrap()).unwrap();
+        assert!(module.uri.as_str().ends_with("flags.tap"));
+        // A file in a folder is read as a part of the story above it, where its paths start.
+        let inner_uri = uri_of(&normalize(&directory.join("공용/가.tap")));
+        let inner: lsp::Location = serde_json::from_value(client.request("textDocument/definition", position(&inner_uri, 1, 15)).response_result.unwrap()).unwrap();
+        assert_eq!(inner.uri, uri_of(&normalize(&directory.join("공용/나.tap"))));
+        let offered = client.request("textDocument/completion", position(&main_uri, 3, 26)).response_result.unwrap().to_string();
+        assert!(offered.contains("타워_완료") && offered.contains("\"flags\"") && !offered.contains("비밀"), "{offered}");
 
         client.request("shutdown", Value::Null);
         client.notify("exit", Value::Null);

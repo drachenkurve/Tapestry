@@ -2,19 +2,21 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::diagnostic::Diagnostic;
+use crate::index::Index;
 use crate::lexer::{INT, INT_NOTE};
-use crate::model::{Assert, Change, Check, Checkpoint, Code, Model, NamedCondition, Op, Rule, Schema, Stage, State, ValueKind, Variable};
-use crate::parse::{
-    Assertion, Assignment, ConstBody, Expression, Item, Name, Numeric, Operator, Parameter, Reference, Rule as WrittenRule, RuleKind,
-    Span, Statement, Term, Tree, VariableDeclaration, VariableKind,
+use crate::load::Loaded;
+use crate::model::{Assert, Change, Check, Checkpoint, Code, Ending, Model, Op, Part, Places, Reason, Rule, Schema, Stage, State, ValueKind, Variable, clamp, combine, run};
+use crate::names::{Names, Space, SymbolKind, duplicate};
+use crate::syntax::{
+    Arithmetic, Brackets, ConstDeclaration, ExpressionKind, Fold, FunctionDeclaration, ItemKind, Name, Operator, Parameter, Path, Piece, Reference, Rule as WrittenRule, RuleKind, Span,
+    Statement, Tree, VariableDeclaration, VariableKind,
 };
 
-// How many variables, and how many rule instances, conditions and effects in all, one story may ground to.
-// Every parameter and index multiplies them, so without a bound a few words could take all the memory.
-const VARIABLES: usize = if cfg!(test) { 10_000 } else { 100_000 };
-const PARTS: usize = if cfg!(test) { 1_000_000 } else { 20_000_000 };
-// What a rule instance or a variable counts for: each holds names and lists of its own.
-const INSTANCE: usize = 8;
+// About how many bytes a step of an expression, and a rule instance or variable with its names and lists, take.
+const STEP: usize = 32;
+const INSTANCE: usize = 512;
+// Stands for a value that is only known where a function is called, while the function is looked through on its own.
+const UNKNOWN: u32 = u32::MAX;
 
 // Grounded asserts plus the state conditions their `always` and `sometimes` refer to.
 #[derive(Default)]
@@ -24,46 +26,61 @@ struct Assertions {
     sometimes: Vec<Code>,
 }
 
-// Rule and const parameters bound to enum constants, shared by every part inside them.
+// Parameters and local consts, shared by every part inside them.
 // The innermost is the first, and each shares the ones around it, so an instance costs one entry however many there are.
 #[derive(Clone, Default)]
 struct Bindings<'a>(Option<Rc<Binding<'a>>>);
 
 struct Binding<'a> {
     name: &'a str,
-    constant: usize,
+    bound: Bound<'a>,
     around: Bindings<'a>,
 }
 
+// What a parameter or a local const stands for.
+#[derive(Clone)]
+enum Bound<'a> {
+    Constant(usize),
+    // The argument of an `int` parameter or the value of a const in a function, with the names in scope where it is written.
+    Written(usize, ValueKind, Bindings<'a>),
+    // A place after the variables.
+    Local(usize, ValueKind),
+    Unknown,
+}
+
 impl<'a> Bindings<'a> {
-    fn new(parameters: &'a [Parameter], constants: impl IntoIterator<Item = usize>) -> Self {
-        parameters.iter().zip(constants).fold(Bindings::default(), |around, (parameter, constant)| around.with(parameter, constant))
+    fn new(parameters: &'a [Parameter], bounds: impl IntoIterator<Item = Bound<'a>>) -> Self {
+        parameters.iter().zip(bounds).fold(Bindings::default(), |around, (parameter, bound)| around.with(&parameter.name.text, bound))
     }
 
-    fn with(self, parameter: &'a Parameter, constant: usize) -> Self {
-        Bindings(Some(Rc::new(Binding { name: &parameter.name.text, constant, around: self })))
+    fn constants(parameters: &'a [Parameter], constants: &[usize]) -> Self {
+        Bindings::new(parameters, constants.iter().map(|&constant| Bound::Constant(constant)))
     }
 
-    fn get(&self, name: &str) -> Option<usize> {
-        let mut next = &self.0;
-        while let Some(binding) = next {
-            if binding.name == name {
-                return Some(binding.constant);
-            }
+    fn with(self, name: &'a str, bound: Bound<'a>) -> Self {
+        Bindings(Some(Rc::new(Binding { name, bound, around: self })))
+    }
 
-            next = &binding.around.0;
-        }
+    fn iter(&self) -> impl Iterator<Item = &Binding<'a>> {
+        std::iter::successors(self.0.as_deref(), |binding| binding.around.0.as_deref())
+    }
 
-        None
+    fn get(&self, name: &str) -> Option<&Bound<'a>> {
+        self.iter().find(|binding| binding.name == name).map(|binding| &binding.bound)
     }
 }
 
 // One after another: dropping each inside the one before would overflow the stack in a deep story.
 impl Drop for Bindings<'_> {
     fn drop(&mut self) {
-        let mut next = self.0.take();
-        while let Some(mut binding) = next.and_then(Rc::into_inner) {
-            next = binding.around.0.take();
+        let (mut next, mut more) = (self.0.take(), Vec::new());
+        while let Some(binding) = next.take().or_else(|| more.pop()) {
+            if let Some(mut binding) = Rc::into_inner(binding) {
+                next = binding.around.0.take();
+                if let Bound::Written(.., inside) = &mut binding.bound {
+                    more.extend(inside.0.take());
+                }
+            }
         }
     }
 }
@@ -74,46 +91,113 @@ enum Found<'a> {
     Constant(usize, usize),
     Variable(usize, ValueKind),
     Bool(bool),
-    // A const with its parameters bound to the arguments.
-    Const(&'a str, &'a ConstBody, Bindings<'a>),
+    // A const, or a function with its parameters bound to the arguments.
+    Definition(usize, Definition<'a>, Bindings<'a>),
+    Written(usize, ValueKind, Bindings<'a>),
+    Unknown,
+}
+
+// What a name with a value of its own stands for.
+#[derive(Clone, Copy)]
+enum Definition<'a> {
+    Const(&'a ConstDeclaration),
+    Function(&'a FunctionDeclaration),
+}
+
+impl<'a> Definition<'a> {
+    fn of(item: &'a ItemKind) -> Option<Self> {
+        match item {
+            ItemKind::Const(declaration) => Some(Definition::Const(declaration)),
+            ItemKind::Function(declaration) => Some(Definition::Function(declaration)),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'a Name {
+        match self {
+            Definition::Const(declaration) => &declaration.name,
+            Definition::Function(declaration) => &declaration.name,
+        }
+    }
+
+    fn parameters(self) -> &'a [Parameter] {
+        match self {
+            Definition::Const(_) => &[],
+            Definition::Function(declaration) => &declaration.parameters,
+        }
+    }
+
+    fn kind(self) -> ValueKind {
+        kind_of(match self {
+            Definition::Const(declaration) => declaration.is_bool,
+            Definition::Function(declaration) => declaration.is_bool,
+        })
+    }
+
+    fn body(self, tree: &'a Tree) -> &'a Span {
+        match self {
+            Definition::Const(declaration) => &tree.expressions[declaration.body].span,
+            Definition::Function(declaration) => &declaration.block,
+        }
+    }
+}
+
+fn kind_of(is_bool: bool) -> ValueKind {
+    if is_bool { ValueKind::Bool } else { ValueKind::Int }
 }
 
 impl Found<'_> {
     fn kind(&self) -> ValueKind {
         match self {
             Found::Constant(enumeration, _) => ValueKind::Enum(*enumeration),
-            Found::Variable(_, kind) => *kind,
-            Found::Bool(_) | Found::Const(_, ConstBody::Condition(_), _) => ValueKind::Bool,
-            Found::Const(_, ConstBody::Number(_), _) => ValueKind::Int,
+            Found::Variable(_, kind) | Found::Written(_, kind, _) => *kind,
+            Found::Bool(_) => ValueKind::Bool,
+            Found::Definition(_, definition, _) => definition.kind(),
+            Found::Unknown => ValueKind::Int,
         }
     }
 }
 
 // What is left to do for one grounded expression, the next thing last. Every part inside another waits here, not in a call.
 enum Task<'a> {
-    // Adds the steps of a condition.
-    Condition(usize, Bindings<'a>),
-    // Adds the steps that add this many times an int expression, or one term of it, to the running number.
-    Number(&'a Numeric, Bindings<'a>, i64),
-    Term(&'a Term, Bindings<'a>, i64),
-    // The same for a name of any type.
-    Name(&'a Reference, Bindings<'a>, i64),
+    // Adds the steps of a condition; the flag says that `!`, `all` or `any` stands right in front.
+    Condition(usize, Bindings<'a>, bool),
+    // Adds the steps that add an int expression to the running number, or take it away if this is -1.
+    Number(usize, Bindings<'a>, i64),
+    // The same for a value of any type but bool.
+    Value(usize, Bindings<'a>, i64),
     Emit(Op),
+    // A number between these two is worked out on its own and added this many times.
+    Begin,
+    Join(i64),
+    // Makes one number of the last two that were begun, or of the last three.
+    // The flag says that a mistake with constants is certain, whatever the parameters are.
+    Combine(Arithmetic, &'a Span, bool),
+    Clamp(&'a Span, bool),
     // The number between these two is compared with 0.
     Open,
     Close(Operator),
     // Goes to the place `Land` marks if the answer so far is this.
     SkipIf(bool, usize),
+    // Goes there whatever the answer is.
+    Skip(usize),
     Land(usize),
-    // The end of a const's body.
-    Leave(&'a str),
+    // The steps of a const or a function.
+    Body(Definition<'a>, Bindings<'a>),
+    // What is left of a block of a function that gives this type and ends at this place; the flag says that the function ends with it.
+    Block(&'a [usize], Bindings<'a>, ValueKind, usize, bool),
+    // The end of a const's value in a function: it is only kept here if it can fail.
+    Attempt,
+    // The end of a const or a function.
+    Leave(usize, Definition<'a>),
 }
 
-// The same for the statements of one rule or checkpoint.
+// The same for the statements of one rule, checkpoint or ending.
 enum Step<'a> {
-    Statement(usize, Bindings<'a>),
+    // What is left of a block, the names in scope, and how many of them are local consts.
+    Block(&'a [usize], Bindings<'a>, usize),
     // The end of a `then`, whose `Change::Unless` is at this place.
-    Else(usize, &'a [usize], Bindings<'a>),
+    Else(usize, &'a [usize], Bindings<'a>, usize),
     Land(usize),
 }
 
@@ -135,13 +219,6 @@ struct Declaration {
     kind: ValueKind,
 }
 
-#[derive(Clone, Copy)]
-struct ConstEntry<'a> {
-    name: &'a str,
-    parameters: &'a [Parameter],
-    body: &'a ConstBody,
-}
-
 struct SchemaEntry<'a> {
     stage: usize,
     written: &'a WrittenRule,
@@ -153,111 +230,147 @@ struct SchemaEntry<'a> {
     weight: u32,
 }
 
+// Everything declared is found by its symbol.
 struct Grounder<'a> {
     tree: &'a Tree,
+    names: &'a Names,
     enumerations: Vec<Enumeration>,
-    enumeration_index: HashMap<String, usize>,
+    enumeration_index: HashMap<usize, usize>,
     constants: Vec<Constant>,
-    constant_index: HashMap<String, usize>,
-    declarations: HashMap<String, Declaration>,
-    consts: HashMap<String, ConstEntry<'a>>,
-    // Consts that were worked out already, a bool as 0 or 1.
-    const_values: HashMap<&'a str, i64>,
+    constant_index: HashMap<usize, usize>,
+    declarations: HashMap<usize, Declaration>,
+    definitions: HashMap<usize, Definition<'a>>,
+    // Those without parameters that came out as one constant, a bool as 0 or 1.
+    constant_values: HashMap<usize, i64>,
     variables: Vec<Variable>,
+    // The largest absolute value of each local const in scope.
+    locals: Vec<u128>,
     stages: Vec<Stage>,
-    stage_index: HashMap<String, usize>,
+    stage_index: HashMap<usize, usize>,
     schemas: Vec<SchemaEntry<'a>>,
-    // The consts around the part being grounded; meeting one of them again means it refers to itself.
-    expanding: HashSet<&'a str>,
-    // While every const is looked through once for mistakes: the ones that are done.
-    checked: Option<HashSet<&'a str>>,
+    schema_index: HashMap<usize, usize>,
+    // While every const and function is looked through once on its own, the ones it uses are not.
+    checking: bool,
+    // The expression whose value has to be known before the search: no variable can be read in it.
+    fixed: Option<Span>,
     errors: Vec<Diagnostic>,
-    // The declaration being grounded, and how many parts there are so far.
+    // The declaration being grounded, about how many bytes the story takes so far, and how many it may take.
+    // Every parameter and index multiplies them, so a few words could ask for more than there is.
     at: Span,
-    parts: usize,
-    // Set once a bound is passed; from then on nothing more is grounded, and this is the one error reported.
+    bytes: usize,
+    room: usize,
+    // Set once there is no more room; from then on nothing more is grounded, and this is the one error reported.
     too_large: Option<Diagnostic>,
 }
 
-pub fn ground(items: &[Item], tree: &Tree) -> Result<Model, Vec<Diagnostic>> {
-    // A rule or const with parameters is grounded once per instance, so one mistake can be found many times.
-    build(items, tree).map_err(|mut errors| {
+// None for a file without `start`: its names and types are checked, but there is no story to search.
+// `room` is about how many bytes the story may take.
+pub fn ground(loaded: &Loaded, index: &Index, room: usize) -> Result<Option<Model>, Vec<Diagnostic>> {
+    // A rule or function with parameters is grounded once per instance, so one mistake can be found many times.
+    build(loaded, index, room).map_err(|mut errors| {
         let mut seen = HashSet::new();
         errors.retain(|e| seen.insert((e.message.clone(), e.span.clone())));
         errors
     })
 }
 
-fn build(items: &[Item], tree: &Tree) -> Result<Model, Vec<Diagnostic>> {
-    let mut g = Grounder::new(tree);
-    for item in items {
-        if let Item::Enum(name, constants) = item {
+fn build(loaded: &Loaded, index: &Index, room: usize) -> Result<Option<Model>, Vec<Diagnostic>> {
+    let names = &index.names;
+    let mut g = Grounder {
+        tree: &loaded.tree,
+        names,
+        enumerations: Vec::new(),
+        enumeration_index: HashMap::new(),
+        constants: Vec::new(),
+        constant_index: HashMap::new(),
+        declarations: HashMap::new(),
+        definitions: HashMap::new(),
+        constant_values: HashMap::new(),
+        variables: Vec::new(),
+        locals: Vec::new(),
+        stages: Vec::new(),
+        stage_index: HashMap::new(),
+        schemas: Vec::new(),
+        schema_index: HashMap::new(),
+        checking: false,
+        fixed: None,
+        errors: names.errors.clone(),
+        at: 0..0,
+        bytes: 0,
+        room,
+        too_large: None,
+    };
+
+    for item in loaded.items() {
+        if let ItemKind::Enum(name, constants) = &item.kind {
             g.declare_enum(name, constants);
         }
     }
 
-    for item in items {
-        if let Item::Const(declaration) = item
-            && !g.taken(&declaration.name)
+    for item in loaded.items() {
+        if let Some(definition) = Definition::of(&item.kind)
+            && let Some(symbol) = names.declared(definition.name())
         {
-            let entry = ConstEntry { name: &declaration.name.text, parameters: &declaration.parameters, body: &declaration.body };
-            g.consts.insert(declaration.name.text.clone(), entry);
+            g.definitions.insert(symbol, definition);
         }
     }
 
-    for item in items {
-        match item {
-            Item::Variable(declaration) => g.declare_variable(declaration),
-            Item::Stage(name, _) => {
-                if g.stage_index.contains_key(&name.text) {
-                    g.errors.push(duplicate("stage", name));
-                    continue;
+    g.drop_circles(loaded, index);
+    for item in loaded.items() {
+        match &item.kind {
+            ItemKind::Variable(declaration) => g.declare_variable(declaration),
+            ItemKind::Stage(name, _) => {
+                if let Some(symbol) = names.declared(name) {
+                    g.stage_index.insert(symbol, g.stages.len());
+                    g.stages.push(Stage { name: names.label(symbol), span: name.span.clone(), rules: Vec::new(), fallback: Vec::new() });
                 }
-
-                g.stage_index.insert(name.text.clone(), g.stages.len());
-                g.stages.push(Stage { name: name.text.clone(), span: name.span.clone(), rules: Vec::new(), fallback: Vec::new() });
             }
             _ => {}
         }
     }
 
     let mut start = None;
-    for item in items {
-        if let Item::Start(name) = item {
-            if start.is_some() {
-                g.errors.push(Diagnostic::error("`start` is declared twice", name.span.clone(), "second `start`"));
-                continue;
+    for (module, item) in loaded.modules.iter().enumerate().flat_map(|(i, module)| module.items.iter().map(move |item| (i, item))) {
+        if let ItemKind::Start(path) = &item.kind {
+            if module != 0 {
+                g.errors.push(Diagnostic::error("`start` is only allowed in the file that is checked", path.span(), "in a used file").note("move it to the file that uses this one"));
+            } else if start.is_some() {
+                g.errors.push(Diagnostic::error("`start` is declared twice", path.span(), "second `start`"));
+            } else {
+                start = Some(g.stage(path));
             }
-
-            start = Some(g.stage(name));
         }
     }
 
     // Counters must exist before any condition can read them through `times`.
-    let schemas = g.declare_schemas(items);
-    g.check_consts(items);
+    let schemas = g.declare_schemas(loaded);
+    g.check_definitions(loaded);
     let rules = g.ground_rules();
-    let endings = g.endings(items);
+    let (endings, ending_index) = g.endings(loaded);
     let mut assertions = Assertions::default();
-    let mut names = HashSet::new();
-    for item in items {
-        if let Item::Assert(name, assertion) = item {
-            if !names.insert(&name.text) {
-                g.errors.push(duplicate("assert", name));
-                continue;
-            }
-
+    for item in loaded.items() {
+        if let ItemKind::Assert(name, claim) = &item.kind
+            && let Some(symbol) = names.declared(name)
+        {
             g.at = name.span.clone();
-            let checks = g.checks(*assertion, &endings, &mut assertions);
-            assertions.asserts.push(Assert { name: name.text.clone(), span: name.span.clone(), checks });
+            let checks = g.checks(*claim, &ending_index, &mut assertions);
+            assertions.asserts.push(Assert { name: names.label(symbol), span: name.span.clone(), checks });
         }
     }
 
     let mut checkpoint_changes = Vec::new();
-    for item in items {
-        if let Item::Checkpoint(name, statements) = item {
+    for item in loaded.items() {
+        if let ItemKind::Checkpoint(name, statements) = &item.kind
+            && let Some(symbol) = names.declared(name)
+        {
             g.at = name.span.clone();
-            checkpoint_changes.push((name, g.statements(statements, &Bindings::default())));
+            let label = names.label(symbol);
+            if label == "start" {
+                g.errors.push(duplicate("checkpoint", name));
+            }
+
+            let changes = g.statements(statements, &Bindings::default(), false);
+            checkpoint_changes.push((label, changes));
         }
     }
 
@@ -266,17 +379,13 @@ fn build(items: &[Item], tree: &Tree) -> Result<Model, Vec<Diagnostic>> {
         return Err(vec![error]);
     }
 
-    if start.is_none() {
-        g.errors.push(Diagnostic::error("missing `start`", 0..0, "here").note("add `start <stage>` to name the first stage"));
-    }
-
-    let Some(Some(start)) = start else {
-        return Err(g.errors);
-    };
-
     if !g.errors.is_empty() {
         return Err(g.errors);
     }
+
+    let Some(Some(start)) = start else {
+        return Ok(None);
+    };
 
     let mut state: State = vec![start as i64];
     state.extend(g.variables.iter().map(|v| v.initial));
@@ -291,21 +400,16 @@ fn build(items: &[Item], tree: &Tree) -> Result<Model, Vec<Diagnostic>> {
         asserts: assertions.asserts,
         always: assertions.always,
         sometimes: assertions.sometimes,
-        checkpoints: vec![Checkpoint { name: "start".to_string(), state: state.clone() }],
+        checkpoints: vec![Checkpoint { name: "start".to_string(), state: state.clone(), printed: Vec::new() }],
     };
 
     // A checkpoint starts from the `start` state and applies its effects once.
     let mut errors = Vec::new();
-    let mut names = HashSet::from(["start"]);
     for (name, changes) in checkpoint_changes {
-        if !names.insert(&name.text) {
-            errors.push(duplicate("checkpoint", name));
-            continue;
-        }
-
-        match model.apply(&changes, &state) {
-            Ok(checkpoint_state) => model.checkpoints.push(Checkpoint { name: name.text.clone(), state: checkpoint_state }),
-            Err(error) => errors.push(error.diagnostic(&model)),
+        let mut next = state.clone();
+        match model.apply_into(&changes, &mut next, &mut |_, _, _| Ok(())) {
+            Ok(()) => model.checkpoints.push(Checkpoint { name, state: next, printed: model.printed(&changes, &state) }),
+            Err(fault) => errors.push(fault.diagnostic(Some(&model))),
         }
     }
 
@@ -313,79 +417,37 @@ fn build(items: &[Item], tree: &Tree) -> Result<Model, Vec<Diagnostic>> {
         return Err(errors);
     }
 
-    Ok(model)
-}
-
-fn duplicate(what: &str, name: &Name) -> Diagnostic {
-    Diagnostic::error(format!("{what} `{}` is declared twice", name.text), name.span.clone(), "second declaration")
-}
-
-fn unknown(what: &str, name: &Name) -> Diagnostic {
-    Diagnostic::error(format!("unknown {what} `{}`", name.text), name.span.clone(), "not declared")
+    Ok(Some(model))
 }
 
 impl<'a> Grounder<'a> {
-    fn new(tree: &'a Tree) -> Self {
-        Grounder {
-            tree,
-            enumerations: Vec::new(),
-            enumeration_index: HashMap::new(),
-            constants: Vec::new(),
-            constant_index: HashMap::new(),
-            declarations: HashMap::new(),
-            consts: HashMap::new(),
-            const_values: HashMap::new(),
-            variables: Vec::new(),
-            stages: Vec::new(),
-            stage_index: HashMap::new(),
-            schemas: Vec::new(),
-            expanding: HashSet::new(),
-            checked: None,
-            errors: Vec::new(),
-            at: 0..0,
-            parts: 0,
-            too_large: None,
-        }
-    }
-
-    // Makes room for `more` parts; false when the story is too large.
-    fn grow(&mut self, more: usize) -> bool {
-        self.parts = self.parts.saturating_add(more);
-        if self.parts > PARTS && self.too_large.is_none() {
-            self.too_large = Some(self.too_many(format!("more than {PARTS} rule instances, conditions and effects")));
+    // Asks for room before it is used; false when the story is too large.
+    fn grow(&mut self, bytes: usize) -> bool {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > self.room && self.too_large.is_none() {
+            let label = format!("would take more than {} MB", self.room >> 20);
+            let error = Diagnostic::error("the story is too large", self.at.clone(), label);
+            self.too_large = Some(error.note("every parameter, index and fold multiplies the instances; use fewer, or smaller enums"));
         }
 
         self.too_large.is_none()
     }
 
-    fn too_many(&self, label: String) -> Diagnostic {
-        Diagnostic::error("the story is too large", self.at.clone(), label).note("every parameter, index and quantifier multiplies the instances; use fewer, or smaller enums")
-    }
-
-    // The new variable's index.
-    fn add_variable(&mut self, variable: Variable) -> usize {
-        if self.variables.len() < VARIABLES {
-            self.variables.push(variable);
-        } else if self.too_large.is_none() {
-            self.too_large = Some(self.too_many(format!("more than {VARIABLES} variables, counting one for each `limit` and two for each `offer`")));
-        }
-
-        self.variables.len() - 1
+    // What a lookup found; a mistake in it is reported.
+    fn known<T>(&mut self, found: Result<T, Diagnostic>) -> Option<T> {
+        found.map_err(|error| self.errors.push(error)).ok()
     }
 
     fn declare_enum(&mut self, name: &Name, constants: &[Name]) {
-        if self.enumeration_index.contains_key(&name.text) {
-            self.errors.push(duplicate("enum", name));
+        let Some(symbol) = self.names.declared(name) else {
             return;
-        }
+        };
 
         let enumeration = self.enumerations.len();
         let mut members = Vec::new();
         for constant in constants {
-            if self.constant_index.contains_key(&constant.text) {
-                self.errors.push(duplicate("constant", constant));
-            } else {
-                self.constant_index.insert(constant.text.clone(), self.constants.len());
+            if let Some(symbol) = self.names.declared(constant) {
+                self.constant_index.insert(symbol, self.constants.len());
             }
 
             // A duplicate still belongs to its enum, so that no enum is ever empty.
@@ -393,101 +455,127 @@ impl<'a> Grounder<'a> {
             self.constants.push(Constant { name: constant.text.clone(), enumeration, position: members.len() - 1 });
         }
 
-        self.enumeration_index.insert(name.text.clone(), enumeration);
+        self.enumeration_index.insert(symbol, enumeration);
         self.enumerations.push(Enumeration { name: name.text.clone(), constants: members });
     }
 
-    // Variables and consts share one namespace.
-    fn taken(&mut self, name: &Name) -> bool {
-        let hit = self.declarations.contains_key(&name.text) || self.consts.contains_key(&name.text);
-        if hit {
-            self.errors.push(duplicate("name", name));
+    // Reports each const or function that needs its own value, and forgets it, so that nothing goes around in a circle.
+    fn drop_circles(&mut self, loaded: &'a Loaded, index: &Index) {
+        let uses = |definition: Definition<'a>| index.within(definition.body(self.tree)).iter().filter(|o| self.definitions.contains_key(&o.symbol));
+        // Whether each one met so far is still on the way from the first one.
+        let mut open: HashMap<usize, bool> = HashMap::new();
+        let mut circles = Vec::new();
+        for item in loaded.items() {
+            let Some(definition) = Definition::of(&item.kind) else {
+                continue;
+            };
+
+            let Some(first) = self.names.declared(definition.name()).filter(|first| !open.contains_key(first)) else {
+                continue;
+            };
+
+            open.insert(first, true);
+            let mut way = vec![(first, uses(definition))];
+            while let Some((symbol, left)) = way.last_mut() {
+                let Some(next) = left.next() else {
+                    open.insert(*symbol, false);
+                    way.pop();
+                    continue;
+                };
+
+                match open.get(&next.symbol) {
+                    Some(true) => circles.push((next.symbol, next.span.clone())),
+                    Some(false) => {}
+                    None => {
+                        open.insert(next.symbol, true);
+                        way.push((next.symbol, uses(self.definitions[&next.symbol])));
+                    }
+                }
+            }
         }
 
-        hit
+        for (symbol, span) in circles {
+            if let Some(definition) = self.definitions.remove(&symbol) {
+                let what = if let Definition::Const(_) = definition { "const" } else { "function" };
+                self.errors.push(Diagnostic::error(format!("{what} `{}` refers to itself", definition.name().text), span, "recursive use"));
+            }
+        }
     }
 
     fn declare_variable(&mut self, declaration: &'a VariableDeclaration) {
         let name = &declaration.name;
         self.at = name.span.clone();
-        if self.taken(name) {
+        let Some(symbol) = self.names.declared(name) else {
             return;
-        }
+        };
 
         let indices: Vec<usize> = declaration.indices.iter().filter_map(|t| self.enumeration_of(t)).collect();
         // A wrong range or start value is reported, but the variable is still declared so its uses are not reported as unknown.
-        let (kind, min, max, initial, clamp) = match &declaration.kind {
-            VariableKind::Bool(initial) => {
-                let on = self.constant_bool(*initial, &declaration.initial_span).unwrap_or(false);
-                (ValueKind::Bool, 0, 1, i64::from(on), false)
-            }
-            VariableKind::Int { min, max, initial, clamp } => {
-                let numbers = (self.constant_number(min), self.constant_number(max), self.constant_number(initial));
-                if let (Some(min), Some(max), Some(initial)) = numbers {
-                    if min > max {
-                        self.errors.push(Diagnostic::error(format!("range of `{}` is empty", name.text), name.span.clone(), "min is above max"));
-                    } else if initial < min || initial > max {
-                        self.errors.push(Diagnostic::error(format!("start value of `{}` is outside {min}..{max}", name.text), declaration.initial_span.clone(), "out of range"));
-                    }
+        let (kind, min, max, clamp) = match &declaration.kind {
+            VariableKind::Bool => (ValueKind::Bool, 0, 1, false),
+            VariableKind::Int { min, max, clamp } => {
+                let bounds = [min, max].map(|&bound| self.constant(bound, ValueKind::Int));
+                if let [Some(min), Some(max)] = bounds
+                    && min > max
+                {
+                    self.errors.push(Diagnostic::error(format!("range of `{}` is empty", name.text), name.span.clone(), "min is above max"));
                 }
 
-                (ValueKind::Int, numbers.0.unwrap_or(0), numbers.1.unwrap_or(0), numbers.2.unwrap_or(0), *clamp)
+                (ValueKind::Int, bounds[0].unwrap_or(INT.start().to_owned()), bounds[1].unwrap_or(INT.end().to_owned()), *clamp)
             }
-            VariableKind::Enum { type_name, initial } => {
+            VariableKind::Enum(type_name) => {
                 let Some(enumeration) = self.enumeration_of(type_name) else {
                     return;
                 };
 
-                let position = match self.constant_index.get(&initial.text) {
-                    Some(&c) if self.constants[c].enumeration == enumeration => self.constants[c].position,
-                    Some(_) => {
-                        self.errors.push(self.not_a(initial, enumeration));
-                        0
-                    }
-                    None => {
-                        self.errors.push(unknown("constant", initial));
-                        0
-                    }
-                };
-
-                let size = self.enumerations[enumeration].constants.len();
-                (ValueKind::Enum(enumeration), 0, size as i64 - 1, position as i64, false)
+                (ValueKind::Enum(enumeration), 0, self.enumerations[enumeration].constants.len() as i64 - 1, false)
             }
         };
 
-        self.declarations.insert(name.text.clone(), Declaration { base: self.variables.len(), indices: indices.clone(), kind });
+        let initial = self.constant(declaration.initial, kind).unwrap_or(min);
+        if (initial < min || initial > max) && min <= max {
+            let span = self.tree.expressions[declaration.initial].span.clone();
+            self.errors.push(Diagnostic::error(format!("start value of `{}` is outside [{min}, {max}]", name.text), span, "out of range"));
+        }
+
+        self.declarations.insert(symbol, Declaration { base: self.variables.len(), indices: indices.clone(), kind });
+        let label = self.names.label(symbol);
         for arguments in self.combinations(&indices) {
-            let instance = self.instance_name(&name.text, &arguments, "[]");
-            self.add_variable(Variable { name: instance, kind, hidden: false, min, max, initial, clamp, declaration: name.span.clone() });
+            let instance = self.instance_name(&label, &arguments, "[]");
+            self.variables.push(Variable { name: instance, kind, hidden: false, min, max, initial, clamp, declaration: name.span.clone() });
         }
     }
 
-    fn enumeration_of(&mut self, name: &Name) -> Option<usize> {
-        let index = self.enumeration_index.get(&name.text).copied();
-        if index.is_none() {
-            self.errors.push(unknown("enum", name));
-        }
-
-        index
+    fn enumeration_of(&mut self, path: &Path) -> Option<usize> {
+        let symbol = self.known(self.names.find(path, &[Space::Type], "enum"))?;
+        self.enumeration_index.get(&symbol).copied()
     }
 
-    fn parameter_types(&mut self, parameters: &[Parameter]) -> Vec<usize> {
+    // The enum of each parameter, or None for an `int`; None in all if one of them is wrong.
+    fn parameter_types(&mut self, parameters: &[Parameter]) -> Option<Vec<Option<usize>>> {
         for (i, parameter) in parameters.iter().enumerate() {
             if parameters[..i].iter().any(|p| p.name.text == parameter.name.text) {
                 self.errors.push(duplicate("parameter", &parameter.name));
             }
         }
 
-        parameters.iter().filter_map(|p| self.enumeration_of(&p.type_name)).collect()
+        let types: Vec<Option<usize>> = parameters.iter().map(|p| p.type_name.as_ref().and_then(|path| self.enumeration_of(path))).collect();
+        types.iter().zip(parameters).all(|(found, p)| found.is_some() || p.type_name.is_none()).then_some(types)
     }
 
-    fn stage(&mut self, name: &Name) -> Option<usize> {
-        let index = self.stage_index.get(&name.text).copied();
-        if index.is_none() {
-            self.errors.push(unknown("stage", name));
+    // The same where each value makes an instance of its own, so an `int` cannot stand there.
+    fn enum_types(&mut self, parameters: &[Parameter]) -> Option<Vec<usize>> {
+        let types = self.parameter_types(parameters)?;
+        for parameter in parameters.iter().filter(|p| p.type_name.is_none()) {
+            self.errors.push(Diagnostic::error("only a function takes an `int` parameter", parameter.name.span.clone(), "here").note("name an enum: there is one instance for each of its constants"));
         }
 
-        index
+        types.into_iter().collect()
+    }
+
+    fn stage(&mut self, path: &Path) -> Option<usize> {
+        let symbol = self.known(self.names.find(path, &[Space::Stage], "stage"))?;
+        self.stage_index.get(&symbol).copied()
     }
 
     // Every combination of constants for the given enums, first enum slowest; none when that is too many.
@@ -528,134 +616,200 @@ impl<'a> Grounder<'a> {
         }
     }
 
-    fn not_a(&self, name: &Name, enumeration: usize) -> Diagnostic {
-        Diagnostic::error(format!("`{}` is not a `{}`", name.text, self.enumerations[enumeration].name), name.span.clone(), "wrong type")
+    fn not_a(&self, name: &str, span: &Span, enumeration: usize) -> Diagnostic {
+        Diagnostic::error(format!("`{name}` is not a `{}`", self.enumerations[enumeration].name), span.clone(), "wrong type")
+    }
+
+    // The name an expression is made of, if it is nothing else.
+    fn name_of(&self, expression: usize) -> Option<&'a Reference> {
+        let tree = self.tree;
+        if let ExpressionKind::Name(reference) = &tree.expressions[expression].kind { Some(reference) } else { None }
+    }
+
+    fn count_arguments(&mut self, reference: &Reference, wanted: usize) -> bool {
+        let got = reference.arguments.len();
+        if got != wanted {
+            self.errors.push(Diagnostic::error(format!("`{}` takes {wanted} argument(s), got {got}", reference.path.name.text), reference.span.clone(), "wrong number of arguments"));
+        }
+
+        got == wanted
     }
 
     // Arguments as constants, checked against the expected enums.
     fn arguments(&mut self, reference: &Reference, enumerations: &[usize], bindings: &Bindings<'a>) -> Option<Vec<usize>> {
-        if reference.arguments.len() != enumerations.len() {
-            self.errors.push(Diagnostic::error(
-                format!("`{}` takes {} argument(s), got {}", reference.name.text, enumerations.len(), reference.arguments.len()),
-                reference.span.clone(),
-                "wrong number of arguments",
-            ));
+        if !self.count_arguments(reference, enumerations.len()) {
             return None;
         }
 
-        let mut out = Vec::new();
-        for (argument, &enumeration) in reference.arguments.iter().zip(enumerations) {
-            let Some(constant) = bindings.get(&argument.text).or_else(|| self.constant_index.get(&argument.text).copied()) else {
-                self.errors.push(unknown("name", argument));
-                return None;
-            };
+        reference.arguments.iter().zip(enumerations).map(|(&argument, &enumeration)| self.argument(argument, enumeration, bindings)).collect()
+    }
 
-            if self.constants[constant].enumeration != enumeration {
-                self.errors.push(self.not_a(argument, enumeration));
-                return None;
+    // One argument that has to be a constant of an enum, or a parameter that stands for one.
+    fn argument(&mut self, argument: usize, enumeration: usize, bindings: &Bindings<'a>) -> Option<usize> {
+        let span = &self.tree.expressions[argument].span;
+        let Some(Reference { path, .. }) = self.name_of(argument).filter(|name| name.brackets == Brackets::None && !name.is_stage()) else {
+            self.errors.push(Diagnostic::error(format!("expected a constant of `{}`", self.enumerations[enumeration].name), span.clone(), "not a constant"));
+            return None;
+        };
+
+        let constant = match path.alone().and_then(|name| bindings.get(name)) {
+            Some(Bound::Constant(constant)) => Some(*constant),
+            Some(_) => None,
+            None => {
+                let symbol = self.known(self.names.find(path, &[Space::Constant, Space::Value], "name"))?;
+                if self.names.symbols[symbol].kind != SymbolKind::Constant {
+                    self.errors.push(Diagnostic::error(format!("`{}` is not a constant", path.name.text), span.clone(), "not a constant").note("only a constant of the enum or a parameter can stand here"));
+                    return None;
+                }
+
+                self.constant_index.get(&symbol).copied()
             }
+        };
 
-            out.push(constant);
+        let constant = constant.filter(|&constant| self.constants[constant].enumeration == enumeration);
+        if constant.is_none() {
+            self.errors.push(self.not_a(&path.name.text, span, enumeration));
         }
 
-        Some(out)
+        constant
     }
 
-    fn reject_stage_prefix(&mut self, reference: &Reference) -> bool {
-        if let Some(stage) = &reference.stage {
-            self.errors.push(Diagnostic::error("a stage prefix is only allowed inside `times(...)` and `fires(...)`", stage.span.clone(), "here"));
-            return true;
-        }
-
-        false
-    }
-
-    // A declared variable as its index and kind.
-    fn variable(&mut self, reference: &Reference, bindings: &Bindings<'a>) -> Option<(usize, ValueKind)> {
-        let declaration = self.declarations.get(&reference.name.text)?;
-        let (base, indices, kind) = (declaration.base, declaration.indices.clone(), declaration.kind);
-        let arguments = self.arguments(reference, &indices, bindings)?;
-        let mut offset = 0;
-        for (&enumeration, &constant) in indices.iter().zip(&arguments) {
-            offset = offset * self.enumerations[enumeration].constants.len() + self.constants[constant].position;
-        }
-
-        Some((base + offset, kind))
-    }
-
-    // What a name means where a value is expected: a parameter, a variable, a const, an enum constant, or `true` and `false`, the first that fits.
-    // A parameter hides everything declared outside, as in C++.
-    fn find(&mut self, reference: &Reference, bindings: &Bindings<'a>) -> Option<Found<'a>> {
-        if self.reject_stage_prefix(reference) {
-            return None;
-        }
-
+    // What a name means where a value is expected: a parameter, a variable, a const, a function, an enum constant, or `true` and `false`, the first that fits.
+    // A parameter hides everything declared outside, as in C#.
+    fn find(&mut self, reference: &'a Reference, bindings: &Bindings<'a>) -> Option<Found<'a>> {
+        let (path, span) = (&reference.path, &reference.span);
         if reference.is_stage() {
-            self.errors.push(Diagnostic::error("`stage` is not a value of its own", reference.span.clone(), "the current stage").note("compare it, as in `stage == <name>`"));
+            self.errors.push(Diagnostic::error("`stage` is not a value of its own", span.clone(), "the current stage").note("compare it, as in `stage == <name>`"));
             return None;
         }
 
-        let n = reference.name.text.as_str();
-        if let Some(constant) = bindings.get(n) {
-            if !reference.arguments.is_empty() {
-                self.errors.push(Diagnostic::error(format!("`{n}` is a parameter and takes no arguments"), reference.span.clone(), "here"));
+        let n = path.name.text.as_str();
+        if let Some(bound) = path.alone().and_then(|name| bindings.get(name)) {
+            if reference.brackets != Brackets::None {
+                let what = if let Bound::Local(..) = bound { "const" } else { "parameter" };
+                self.errors.push(Diagnostic::error(format!("`{n}` is a {what} and takes no arguments"), span.clone(), "here"));
                 return None;
             }
 
-            let c = &self.constants[constant];
-            return Some(Found::Constant(c.enumeration, c.position));
+            return Some(match bound {
+                Bound::Constant(constant) => {
+                    let c = &self.constants[*constant];
+                    Found::Constant(c.enumeration, c.position)
+                }
+                Bound::Written(value, kind, around) => Found::Written(*value, *kind, around.clone()),
+                Bound::Local(place, kind) => Found::Variable(*place, *kind),
+                Bound::Unknown => Found::Unknown,
+            });
         }
 
-        if self.declarations.contains_key(n) {
-            if !reference.arguments.is_empty() && !reference.indexed {
-                self.errors.push(Diagnostic::error(format!("`{n}` is a variable; index it with `[ ]`"), reference.span.clone(), "use `[ ]`")
-                    .note(format!("write `{n}[{}]`", reference.arguments.iter().map(|a| a.text.as_str()).collect::<Vec<_>>().join(", "))));
-                return None;
+        let spaces = [Space::Value, Space::Constant];
+        let Some(symbol) = self.known(self.names.look(path, &spaces))? else {
+            if let (Some("true" | "false"), true) = (path.alone(), reference.brackets == Brackets::None) {
+                return Some(Found::Bool(n == "true"));
             }
 
-            let (variable, kind) = self.variable(reference, bindings)?;
-            return Some(Found::Variable(variable, kind));
-        }
+            let error = self.names.unknown(path, &spaces, "name");
+            self.errors.push(match n {
+                "always" | "sometimes" | "reachable" | "fires" => error.note(format!("`{n}(...)` is a claim about the whole story; it stands only in an `assert`, not inside another claim")),
+                "min" | "max" | "clamp" => error.note(format!("the function is `math.{n}(...)`")),
+                "all" | "any" | "count" | "sum" => error.note(format!("write `{n}(T x)` with an enum and a name, then what it applies to")),
+                _ => error,
+            });
+            return None;
+        };
 
-        if let Some(&entry) = self.consts.get(n) {
-            if reference.indexed {
-                self.errors.push(Diagnostic::error(format!("`{n}` is a const; call it with `( )`"), reference.span.clone(), "use `( )`"));
-                return None;
+        match self.names.symbols[symbol].kind {
+            kind @ (SymbolKind::ConstInt | SymbolKind::ConstBool | SymbolKind::Function) => {
+                let (what, wanted, how) = if kind == SymbolKind::Function { ("function", Brackets::Round, "call it with `( )`") } else { ("const", Brackets::None, "write it without brackets") };
+                if reference.brackets != wanted {
+                    self.errors.push(Diagnostic::error(format!("`{n}` is a {what}; {how}"), span.clone(), what));
+                    return None;
+                }
+
+                // One that refers to itself was reported.
+                let definition = *self.definitions.get(&symbol)?;
+                let types = self.parameter_types(definition.parameters())?;
+                if !self.count_arguments(reference, types.len()) {
+                    return None;
+                }
+
+                let mut bounds = Vec::new();
+                for (&argument, enumeration) in reference.arguments.iter().zip(types) {
+                    bounds.push(match enumeration {
+                        Some(enumeration) => Bound::Constant(self.argument(argument, enumeration, bindings)?),
+                        None => Bound::Written(argument, ValueKind::Int, bindings.clone()),
+                    });
+                }
+
+                Some(Found::Definition(symbol, definition, Bindings::new(definition.parameters(), bounds)))
             }
+            SymbolKind::Constant => {
+                if reference.brackets != Brackets::None {
+                    self.errors.push(Diagnostic::error(format!("`{n}` is a constant and takes no arguments"), span.clone(), "here"));
+                    return None;
+                }
 
-            if self.expanding.contains(n) {
-                self.errors.push(Diagnostic::error(format!("const `{n}` refers to itself"), reference.span.clone(), "recursive use"));
-                return None;
+                let c = &self.constants[*self.constant_index.get(&symbol)?];
+                Some(Found::Constant(c.enumeration, c.position))
             }
+            kind => {
+                if self.not_fixed(if kind == SymbolKind::Bool { "bool" } else { "number" }, span) {
+                    return None;
+                }
 
-            let types = self.parameter_types(entry.parameters);
-            if types.len() != entry.parameters.len() {
-                return None;
+                if reference.brackets == Brackets::Round && reference.arguments.is_empty() {
+                    self.errors.push(Diagnostic::error(format!("`{n}` is a variable; write it without `( )`"), span.clone(), "drop the `( )`"));
+                    return None;
+                }
+
+                if reference.brackets == Brackets::Round {
+                    let written = |&argument: &usize| self.name_of(argument).map_or("...", |name| name.path.name.text.as_str());
+                    let arguments: Vec<&str> = reference.arguments.iter().map(written).collect();
+                    self.errors.push(Diagnostic::error(format!("`{n}` is a variable; index it with `[ ]`"), span.clone(), "use `[ ]`").note(format!("write `{n}[{}]`", arguments.join(", "))));
+                    return None;
+                }
+
+                // A variable whose type is unknown was reported.
+                let Declaration { base, indices, kind } = self.declarations.get(&symbol)?;
+                let (base, indices, kind) = (*base, indices.clone(), *kind);
+                let arguments = self.arguments(reference, &indices, bindings)?;
+                let offset = indices.iter().zip(&arguments).fold(0, |offset, (&enumeration, &constant)| offset * self.enumerations[enumeration].constants.len() + self.constants[constant].position);
+                Some(Found::Variable(base + offset, kind))
             }
-
-            let arguments = self.arguments(reference, &types, bindings)?;
-            return Some(Found::Const(entry.name, entry.body, Bindings::new(entry.parameters, arguments)));
         }
-
-        if let Some(&constant) = self.constant_index.get(n)
-            && reference.arguments.is_empty()
-        {
-            let c = &self.constants[constant];
-            return Some(Found::Constant(c.enumeration, c.position));
-        }
-
-        if let ("true" | "false", true) = (n, reference.arguments.is_empty()) {
-            return Some(Found::Bool(n == "true"));
-        }
-
-        self.errors.push(unknown("name", &reference.name));
-        None
     }
 
-    // `name` is None for an expression longer than one name.
-    fn wrong_type(&mut self, found: ValueKind, wanted: ValueKind, span: &Span, name: Option<&str>) {
+    // Reports something that changes in a play where the value has to be known before the search.
+    fn not_fixed(&mut self, wanted: &str, span: &Span) -> bool {
+        let Some(fixed) = &self.fixed else {
+            return false;
+        };
+
+        let error = if fixed.start <= span.start && span.end <= fixed.end {
+            Diagnostic::error(format!("expected a constant {wanted}"), span.clone(), "not constant")
+        } else {
+            Diagnostic::error(format!("expected a constant {wanted}"), fixed.clone(), "calls a function that reads the state")
+        };
+        self.errors.push(error.note("this value is worked out once, before the story starts; for one that follows the state, write a function: `int name() { return ...; }`"));
+        true
+    }
+
+    // The type of an expression, from its outermost part alone.
+    fn kind(&mut self, expression: usize, bindings: &Bindings<'a>) -> Option<ValueKind> {
+        let tree = self.tree;
+        Some(match &tree.expressions[expression].kind {
+            ExpressionKind::Name(reference) => self.find(reference, bindings)?.kind(),
+            ExpressionKind::Integer(_) | ExpressionKind::Negate(_) | ExpressionKind::Arithmetic(..) | ExpressionKind::Clamp(_) | ExpressionKind::Times(_) => ValueKind::Int,
+            ExpressionKind::Fold(Fold::Count | Fold::Sum | Fold::Min | Fold::Max, ..) => ValueKind::Int,
+            _ => ValueKind::Bool,
+        })
+    }
+
+    fn wrong_type(&mut self, found: ValueKind, wanted: ValueKind, expression: usize) -> Diagnostic {
+        let name = self.name_of(expression).map(|name| name.path.name.text.as_str());
         let subject = name.map_or_else(|| "this expression".to_string(), |n| format!("`{n}`"));
-        let mut error = Diagnostic::error(format!("{subject} is {}, not {}", self.describe(found), self.describe(wanted)), span.clone(), "wrong type");
+        let span = self.tree.expressions[expression].span.clone();
+        let mut error = Diagnostic::error(format!("{subject} is {}, not {}", self.describe(found), self.describe(wanted)), span, "wrong type");
         if let (ValueKind::Bool, Some(name)) = (wanted, name) {
             let example = match found {
                 ValueKind::Enum(enumeration) => format!("{name} == {}", self.constants[self.enumerations[enumeration].constants[0]].name),
@@ -665,36 +819,83 @@ impl<'a> Grounder<'a> {
             error = error.note(format!("compare it, for example `{example}`"));
         }
 
-        self.errors.push(error);
+        error
     }
 
     // The bindings with the parameter bound, once per constant of its enum; none when that is too many.
     fn each(&mut self, parameter: &'a Parameter, bindings: &Bindings<'a>) -> Vec<Bindings<'a>> {
-        let Some(enumeration) = self.enumeration_of(&parameter.type_name) else {
+        let Some(&[enumeration]) = self.enum_types(std::slice::from_ref(parameter)).as_deref() else {
             return Vec::new();
         };
 
-        if !self.grow(self.enumerations[enumeration].constants.len()) {
+        if !self.grow(self.enumerations[enumeration].constants.len().saturating_mul(STEP)) {
             return Vec::new();
         }
 
-        self.enumerations[enumeration].constants.iter().map(|&constant| bindings.clone().with(parameter, constant)).collect()
+        self.enumerations[enumeration].constants.iter().map(|&constant| bindings.clone().with(&parameter.name.text, Bound::Constant(constant))).collect()
     }
 
     fn condition(&mut self, expression: usize, bindings: &Bindings<'a>) -> Code {
-        self.code([Task::Condition(expression, bindings.clone())])
+        self.code(self.span(expression), vec![Task::Condition(expression, bindings.clone(), false)])
     }
 
-    fn number(&mut self, numeric: &'a Numeric, bindings: &Bindings<'a>) -> Code {
-        self.code([Task::Number(numeric, bindings.clone(), 1)])
+    // An expression of this type as a number; a bool is 0 or 1: how many of this one condition hold.
+    fn value(&mut self, expression: usize, kind: ValueKind, bindings: &Bindings<'a>) -> Code {
+        let tasks = match kind {
+            ValueKind::Bool => vec![Task::Emit(Op::Save), Task::Condition(expression, bindings.clone(), false), Task::Emit(Op::Count(1))],
+            _ => vec![Task::Value(expression, bindings.clone(), 1)],
+        };
+        self.code(self.span(expression), tasks)
     }
 
-    // Grounds one expression. After a mistake the steps mean nothing, but going on finds the mistakes in the rest too.
-    fn code(&mut self, first: impl IntoIterator<Item = Task<'a>>) -> Code {
-        let mut out: Vec<Op> = Vec::new();
-        // Where each open number starts, and the skips that wait for each landing place.
-        let (mut starts, mut skips): (Vec<usize>, Vec<Vec<usize>>) = (Vec::new(), Vec::new());
-        let mut inside: Vec<Task> = first.into_iter().collect();
+    // The same if the type is what is wanted; the mistake is reported otherwise.
+    fn typed(&mut self, expression: usize, wanted: ValueKind, bindings: &Bindings<'a>) -> Option<Code> {
+        let found = self.kind(expression, bindings)?;
+        if found != wanted {
+            let error = match (found, wanted, self.name_of(expression)) {
+                (ValueKind::Enum(_), ValueKind::Enum(enumeration), Some(name)) => self.not_a(&name.path.name.text, &name.span, enumeration),
+                _ => self.wrong_type(found, wanted, expression),
+            };
+            self.errors.push(error);
+        }
+
+        // Going on finds the mistakes inside too.
+        let code = self.value(expression, found, bindings);
+        (found == wanted).then_some(code)
+    }
+
+    // A value that has to be known before the search, such as the bound of a range.
+    fn constant(&mut self, expression: usize, wanted: ValueKind) -> Option<i64> {
+        let before = self.errors.len();
+        self.fixed = Some(self.span(expression).clone());
+        let code = self.typed(expression, wanted, &Bindings::default());
+        self.fixed = None;
+        if self.errors.len() > before || self.too_large.is_some() {
+            return None;
+        }
+
+        match code?.value(&[]) {
+            Ok(value) if wanted != ValueKind::Int || INT.contains(&value) => return Some(value),
+            Ok(value) => {
+                let span = self.tree.expressions[expression].span.clone();
+                self.errors.push(Diagnostic::error("number does not fit in an `int`", span, format!("this is {value}")).note(INT_NOTE));
+            }
+            Err(fault) => self.errors.push(fault.diagnostic(None)),
+        }
+
+        None
+    }
+
+    fn span(&self, expression: usize) -> &'a Span {
+        &self.tree.expressions[expression].span
+    }
+
+    // Grounds one expression, written there. After a mistake the steps mean nothing, but going on finds the mistakes in the rest too.
+    fn code(&mut self, whole: &Span, first: Vec<Task<'a>>) -> Code {
+        let mut out = Steps::default();
+        // The skips that wait for each landing place.
+        let mut skips: Vec<Vec<usize>> = Vec::new();
+        let mut inside = first;
         let mut left: Vec<Task> = Vec::new();
         loop {
             left.extend(inside.drain(..).rev());
@@ -702,153 +903,327 @@ impl<'a> Grounder<'a> {
                 break;
             };
 
-            if !self.grow(1) {
-                self.expanding.clear();
+            if !self.grow(STEP) {
                 break;
             }
 
             match task {
-                Task::Condition(expression, bindings) => self.condition_tasks(expression, bindings, &mut skips, &mut inside),
-                Task::Number(numeric, bindings, times) => inside.extend(numeric.terms.iter().map(|(sign, term)| Task::Term(term, bindings.clone(), times * sign))),
-                Task::Term(term, bindings, times) => self.term_tasks(term, bindings, times, &mut inside),
-                Task::Name(reference, bindings, times) => {
-                    if let Some(found) = self.find(reference, &bindings) {
-                        self.found_tasks(found, times, &mut inside);
+                Task::Condition(expression, bindings, operand) => self.condition_tasks(expression, bindings, operand, &mut skips, &mut inside),
+                Task::Number(expression, bindings, times) => self.number_tasks(expression, bindings, times, &mut inside),
+                Task::Value(expression, bindings, times) => match self.name_of(expression) {
+                    Some(reference) => {
+                        if let Some(found) = self.find(reference, &bindings) {
+                            self.found_tasks(found, times, &mut inside);
+                        }
                     }
-                }
-                Task::Emit(op) => emit(&mut out, op),
-                Task::Open => starts.push(out.len()),
-                Task::Close(operator) => close(&mut out, starts.pop().unwrap_or(0), operator),
+                    None => self.number_tasks(expression, bindings, times, &mut inside),
+                },
+                Task::Emit(op) => out.emit(op),
+                Task::Begin => out.begin(),
+                Task::Join(times) => out.join(times),
+                Task::Combine(arithmetic, span, certain) => self.certain(out.combine(arithmetic, span), span, certain),
+                Task::Clamp(span, certain) => self.certain(out.clamp(span), span, certain),
+                Task::Open => out.starts.push(out.steps.len()),
+                Task::Close(operator) => out.close(operator),
                 Task::SkipIf(when, landing) => {
-                    skips[landing].push(out.len());
-                    out.push(Op::SkipIf(when, 0));
+                    skips[landing].push(out.steps.len());
+                    out.steps.push(Op::SkipIf(when, 0));
+                }
+                Task::Skip(landing) => {
+                    for when in [true, false] {
+                        skips[landing].push(out.steps.len());
+                        out.steps.push(Op::SkipIf(when, 0));
+                    }
                 }
                 Task::Land(landing) => {
                     for skip in std::mem::take(&mut skips[landing]) {
-                        if let Op::SkipIf(when, _) = out[skip] {
-                            out[skip] = Op::SkipIf(when, out.len() as u32);
+                        if let Op::SkipIf(when, _) = out.steps[skip] {
+                            out.steps[skip] = Op::SkipIf(when, out.steps.len() as u32);
                         }
                     }
                 }
-                Task::Leave(name) => {
-                    self.expanding.remove(name);
-                    if let Some(checked) = &mut self.checked {
-                        checked.insert(name);
+                Task::Body(Definition::Const(declaration), bindings) => inside.push(written(declaration.body, kind_of(declaration.is_bool), bindings)),
+                Task::Body(Definition::Function(declaration), bindings) => {
+                    let end = landing(&mut skips);
+                    inside.extend([Task::Block(&declaration.statements, bindings, kind_of(declaration.is_bool), end, true), Task::Land(end)]);
+                }
+                Task::Block(statements, bindings, kind, end, last) => self.block_tasks(statements, bindings, (kind, end, last), &mut skips, &mut inside),
+                Task::Attempt => out.attempt(),
+                Task::Leave(symbol, definition) => {
+                    if let Some(value) = out.settle(definition.kind() == ValueKind::Bool)
+                        && definition.parameters().is_empty()
+                    {
+                        self.constant_values.insert(symbol, value);
                     }
                 }
             }
         }
 
-        out.shrink_to_fit();
-        Code(out)
+        let Steps { mut steps, places, .. } = out;
+        steps.shrink_to_fit();
+        let fails = self.largest(&steps).is_none();
+        Code { steps, places: fails.then(|| Box::new(Places { whole: whole.clone(), steps: places })) }
     }
 
-    // What `find` found, as a condition when it is a bool, otherwise as `times` its value.
+    // Reports a mistake with constants, unless it depends on an argument: then the play may never get there.
+    fn certain(&mut self, reason: Option<Reason>, span: &Span, certain: bool) {
+        if let (Some(reason), true) = (reason, certain) {
+            self.errors.push(crate::model::Fault { reason, span: span.clone() }.diagnostic(None));
+        }
+    }
+
+    // The largest absolute value the steps can end with, or None if working them out can fail.
+    fn largest(&self, steps: &[Op]) -> Option<u128> {
+        let bound = |variable: u32| match self.variables.get(variable as usize) {
+            Some(Variable { min, max, .. }) => u128::from(min.unsigned_abs().max(max.unsigned_abs())),
+            None => (variable as usize).checked_sub(self.variables.len()).and_then(|place| self.locals.get(place)).copied().unwrap_or(0),
+        };
+        let size = |n: i64| u128::from(n.unsigned_abs());
+        let (mut number, mut saved): (u128, Vec<u128>) = (0, Vec::new());
+        // What a skip can bring to the step it goes to.
+        let mut landing: HashMap<usize, u128> = HashMap::new();
+        for (at, op) in steps.iter().enumerate() {
+            number = number.max(landing.remove(&at).unwrap_or(0));
+            match op {
+                Op::Add(times, variable) => number = number.saturating_add(size(*times).saturating_mul(bound(*variable))),
+                Op::AddConstant(n) => number = number.saturating_add(size(*n)),
+                Op::Test(..) => number = 0,
+                Op::Save => saved.push(std::mem::take(&mut number)),
+                Op::Count(times) => number = saved.pop()?.saturating_add(size(*times)),
+                Op::Join(times) => number = saved.pop()?.saturating_add(size(*times).saturating_mul(number)),
+                Op::Combine(arithmetic) => {
+                    let first = saved.pop()?;
+                    number = match arithmetic {
+                        Arithmetic::Add | Arithmetic::Subtract => first.saturating_add(number),
+                        Arithmetic::Multiply => first.saturating_mul(number),
+                        Arithmetic::Divide | Arithmetic::Remainder => match steps[..at] {
+                            [.., Op::Save, Op::AddConstant(n)] if n != 0 => first,
+                            _ => return None,
+                        },
+                        Arithmetic::Min | Arithmetic::Max => first.max(number),
+                    };
+                }
+                Op::Clamp => match steps[..at] {
+                    [.., Op::Save, Op::AddConstant(low), Op::Save, Op::AddConstant(high)] if low <= high => {
+                        saved.truncate(saved.len().saturating_sub(2));
+                        number = size(low).max(size(high));
+                    }
+                    _ => return None,
+                },
+                Op::SkipIf(when, to) => {
+                    let brought = landing.entry(*to as usize).or_default();
+                    *brought = number.max(*brought);
+                    // The step after both skips is only reached by another skip.
+                    if at > 0 && steps[at - 1] == Op::SkipIf(!when, *to) {
+                        number = 0;
+                    }
+                }
+                Op::TestVariable(..) | Op::Stage(..) | Op::Constant(_) | Op::Flip => {}
+            }
+
+            if number > i64::MAX as u128 {
+                return None;
+            }
+        }
+
+        Some(landing.into_values().fold(number, u128::max))
+    }
+
+    // What `find` found, as a condition when it is a bool, otherwise added to the running number.
     fn found_tasks(&mut self, found: Found<'a>, times: i64, tasks: &mut Vec<Task<'a>>) {
+        let unknown = |kind: ValueKind| Task::Emit(if kind == ValueKind::Bool { Op::TestVariable(UNKNOWN, Operator::Equal, 1) } else { Op::Add(1, UNKNOWN) });
         match found {
             Found::Bool(on) => tasks.push(Task::Emit(Op::Constant(on))),
             Found::Constant(_, position) => tasks.push(Task::Emit(Op::AddConstant(times * position as i64))),
             Found::Variable(variable, ValueKind::Bool) => tasks.push(Task::Emit(Op::TestVariable(variable as u32, Operator::Equal, 1))),
             Found::Variable(variable, _) => tasks.push(Task::Emit(Op::Add(times, variable as u32))),
-            // Its body was looked through already.
-            Found::Const(name, ..) if self.checked.as_ref().is_some_and(|checked| checked.contains(name)) => {}
-            Found::Const(name, body, bindings) => {
-                self.expanding.insert(name);
-                tasks.push(match body {
-                    ConstBody::Condition(body) => Task::Condition(*body, bindings),
-                    ConstBody::Number(body) => Task::Number(body, bindings, times),
-                });
-                tasks.push(Task::Leave(name));
+            Found::Written(value, ValueKind::Bool, bindings) => tasks.push(Task::Condition(value, bindings, false)),
+            Found::Written(value, _, bindings) => tasks.push(Task::Number(value, bindings, times)),
+            Found::Unknown => tasks.push(unknown(ValueKind::Int)),
+            // A const is worked out before the search, so what its functions read matters.
+            Found::Definition(_, definition, bindings) if self.checking && (self.fixed.is_none() || matches!(definition, Definition::Const(_))) => {
+                for binding in bindings.iter() {
+                    if let Bound::Written(argument, _, around) = &binding.bound {
+                        tasks.extend([Task::Begin, Task::Number(*argument, around.clone(), 1), Task::Join(1)]);
+                    }
+                }
+
+                tasks.push(unknown(definition.kind()));
             }
+            Found::Definition(symbol, definition, bindings) => match (definition.kind() == ValueKind::Bool, self.constant_values.get(&symbol)) {
+                (true, Some(value)) => tasks.push(Task::Emit(Op::Constant(*value == 1))),
+                (true, None) => tasks.extend([Task::Open, Task::Body(definition, bindings), Task::Leave(symbol, definition)]),
+                (false, Some(value)) => tasks.extend([Task::Begin, Task::Emit(Op::AddConstant(*value)), Task::Join(times)]),
+                (false, None) => tasks.extend([Task::Begin, Task::Body(definition, bindings), Task::Leave(symbol, definition), Task::Join(times)]),
+            },
         }
     }
 
-    fn condition_tasks(&mut self, expression: usize, bindings: Bindings<'a>, skips: &mut Vec<Vec<usize>>, tasks: &mut Vec<Task<'a>>) {
+    // The first statement of a block of a function, then the rest of it.
+    fn block_tasks(&mut self, statements: &'a [usize], bindings: Bindings<'a>, function: (ValueKind, usize, bool), skips: &mut Vec<Vec<usize>>, tasks: &mut Vec<Task<'a>>) {
+        let [first, rest @ ..] = statements else {
+            return;
+        };
+
+        let (kind, end, last) = function;
+        let mut inner = bindings.clone();
+        match &self.tree.statements[*first] {
+            Statement::Return(value, _) => {
+                tasks.push(written(*value, kind, bindings));
+                if !last || !rest.is_empty() {
+                    tasks.push(Task::Skip(end));
+                }
+            }
+            Statement::Local(declaration) => {
+                let (kind, name) = (kind_of(declaration.is_bool), &declaration.name);
+                if bindings.get(&name.text).is_some() {
+                    self.errors.push(duplicate("name", name));
+                }
+
+                tasks.extend([Task::Begin, written(declaration.body, kind, bindings.clone()), Task::Attempt]);
+                inner = inner.with(&name.text, Bound::Written(declaration.body, kind, bindings));
+            }
+            Statement::If(condition, then, otherwise) => {
+                let (no, after) = (landing(skips), landing(skips));
+                tasks.extend([Task::Condition(*condition, bindings.clone(), false), Task::SkipIf(false, no), Task::Block(then, bindings.clone(), kind, end, false)]);
+                if !otherwise.is_empty() {
+                    tasks.push(Task::Skip(after));
+                }
+
+                tasks.extend([Task::Land(no), Task::Block(otherwise, bindings, kind, end, false), Task::Land(after)]);
+            }
+            Statement::Foreach(parameter, body) => {
+                tasks.extend(self.each(parameter, &bindings).into_iter().map(|inner| Task::Block(body, inner, kind, end, false)));
+            }
+            Statement::Move(Path { name: Name { span, .. }, .. }) | Statement::Assign(.., span) => {
+                self.errors.push(Diagnostic::error("a function cannot change anything", span.clone(), "a change").note("it only works out a value: use `return`, `if`, `foreach` and `const`"));
+            }
+            // Once, where the function itself is looked through.
+            Statement::Print(..) if !self.checking => {}
+            Statement::Print(..) => {
+                self.errors.push(Diagnostic::error("a function cannot print", self.at.clone(), "prints").note("use `print` in a rule, a checkpoint or an ending"));
+            }
+        }
+
+        tasks.push(Task::Block(rest, inner, kind, end, last));
+    }
+
+    fn condition_tasks(&mut self, expression: usize, bindings: Bindings<'a>, operand: bool, skips: &mut Vec<Vec<usize>>, tasks: &mut Vec<Task<'a>>) {
         // `&&` stops at the first part that fails, `||` at the first that holds.
-        let mut join = |all: bool, parts: Vec<(usize, Bindings<'a>)>| {
-            let landing = skips.len();
-            skips.push(Vec::new());
-            for (i, (part, bindings)) in parts.into_iter().enumerate() {
+        let mut join = |all: bool, parts: Vec<Task<'a>>| {
+            let landing = landing(skips);
+            for (i, part) in parts.into_iter().enumerate() {
                 if i > 0 {
                     tasks.push(Task::SkipIf(!all, landing));
                 }
 
-                tasks.push(Task::Condition(part, bindings));
+                tasks.push(part);
             }
 
             tasks.push(Task::Land(landing));
         };
 
         let tree = self.tree;
-        match &tree.expressions[expression] {
-            Expression::Atom(reference) => {
-                let Some(found) = self.find(reference, &bindings) else {
-                    return;
-                };
+        match &tree.expressions[expression].kind {
+            ExpressionKind::Name(reference) => {
+                if let Some(found) = self.find(reference, &bindings) {
+                    if found.kind() == ValueKind::Bool {
+                        return self.found_tasks(found, 1, tasks);
+                    }
 
-                if found.kind() != ValueKind::Bool {
-                    return self.wrong_type(found.kind(), ValueKind::Bool, &reference.span, Some(&reference.name.text));
-                }
-
-                self.found_tasks(found, 1, tasks);
-            }
-            Expression::Value(numeric) => {
-                self.wrong_type(ValueKind::Int, ValueKind::Bool, &numeric.span, None);
-                tasks.push(Task::Number(numeric, bindings, 1));
-            }
-            Expression::Compare(left, operator, right) => self.compare(left, *operator, right, bindings, tasks),
-            Expression::Stage(equal, name) => {
-                if let Some(stage) = self.stage(name) {
-                    tasks.push(Task::Emit(Op::Stage(stage as u32, *equal)));
+                    let error = self.wrong_type(found.kind(), ValueKind::Bool, expression);
+                    self.errors.push(if operand { binds_first(error) } else { error });
                 }
             }
-            Expression::Not(inner) => tasks.extend([Task::Condition(*inner, bindings), Task::Emit(Op::Flip)]),
-            Expression::And(parts) => join(true, parts.iter().map(|&part| (part, bindings.clone())).collect()),
-            Expression::Or(parts) => join(false, parts.iter().map(|&part| (part, bindings.clone())).collect()),
-            Expression::Quantified(all, parameter, body) => join(*all, self.each(parameter, &bindings).into_iter().map(|inner| (*body, inner)).collect()),
+            ExpressionKind::Compare(operator, left, right) => self.compare(*left, *operator, *right, bindings, tasks),
+            ExpressionKind::Not(inner) => tasks.extend([Task::Condition(*inner, bindings, true), Task::Emit(Op::Flip)]),
+            ExpressionKind::And(parts) => join(true, parts.iter().map(|&part| Task::Condition(part, bindings.clone(), false)).collect()),
+            ExpressionKind::Or(parts) => join(false, parts.iter().map(|&part| Task::Condition(part, bindings.clone(), false)).collect()),
+            ExpressionKind::Fold(fold @ (Fold::All | Fold::Any), parameter, body) => {
+                let parts = self.each(parameter, &bindings).into_iter().map(|inner| Task::Condition(*body, inner, true)).collect();
+                join(*fold == Fold::All, parts);
+            }
+            ExpressionKind::Always(_) | ExpressionKind::Sometimes(_) | ExpressionKind::Reachable(_) | ExpressionKind::Fires(_) => self.errors.push(not_a_claim(&tree.expressions[expression].span)),
+            _ => {
+                let error = self.wrong_type(ValueKind::Int, ValueKind::Bool, expression);
+                self.errors.push(if operand { binds_first(error) } else { error });
+                tasks.push(Task::Number(expression, bindings, 1));
+            }
         }
     }
 
-    fn term_tasks(&mut self, term: &'a Term, bindings: Bindings<'a>, times: i64, tasks: &mut Vec<Task<'a>>) {
-        match term {
-            Term::Integer(n) => tasks.push(Task::Emit(Op::AddConstant(times * n))),
-            Term::Name(reference) => self.int(reference, &bindings, times, tasks),
-            Term::Times(reference) => self.times(reference, &bindings, times, tasks),
-            Term::Count(parameter, body) => {
+    fn number_tasks(&mut self, expression: usize, bindings: Bindings<'a>, times: i64, tasks: &mut Vec<Task<'a>>) {
+        let tree = self.tree;
+        let span = &tree.expressions[expression].span;
+        // An argument can be a constant in one use and not in the next.
+        let certain = || !bindings.iter().any(|binding| matches!(binding.bound, Bound::Written(..)));
+        match &tree.expressions[expression].kind {
+            ExpressionKind::Integer(n) => tasks.push(Task::Emit(Op::AddConstant(times * n))),
+            ExpressionKind::Name(reference) => {
+                if let Some(found) = self.find(reference, &bindings) {
+                    if found.kind() == ValueKind::Int {
+                        return self.found_tasks(found, times, tasks);
+                    }
+
+                    let error = self.wrong_type(found.kind(), ValueKind::Int, expression);
+                    self.errors.push(error);
+                }
+            }
+            ExpressionKind::Negate(inner) => tasks.push(Task::Number(*inner, bindings, -times)),
+            ExpressionKind::Arithmetic(sign @ (Arithmetic::Add | Arithmetic::Subtract), left, right) => {
+                let right_times = if *sign == Arithmetic::Add { times } else { -times };
+                tasks.extend([Task::Number(*left, bindings.clone(), times), Task::Number(*right, bindings, right_times)]);
+            }
+            ExpressionKind::Arithmetic(arithmetic, left, right) => {
+                let certain = certain();
+                tasks.extend([Task::Begin, Task::Number(*left, bindings.clone(), 1), Task::Begin, Task::Number(*right, bindings, 1)]);
+                tasks.extend([Task::Combine(*arithmetic, span, certain), Task::Join(times)]);
+            }
+            ExpressionKind::Clamp(parts) => {
+                tasks.extend(parts.iter().flat_map(|&part| [Task::Begin, Task::Number(part, bindings.clone(), 1)]));
+                tasks.extend([Task::Clamp(span, certain()), Task::Join(times)]);
+            }
+            ExpressionKind::Times(reference) => self.times(reference, &bindings, times, tasks),
+            ExpressionKind::Fold(Fold::Count, parameter, body) => {
                 for inner in self.each(parameter, &bindings) {
-                    tasks.extend([Task::Emit(Op::Save), Task::Condition(*body, inner), Task::Emit(Op::Count(times))]);
+                    tasks.extend([Task::Emit(Op::Save), Task::Condition(*body, inner, true), Task::Emit(Op::Count(times))]);
                 }
             }
-            Term::Sum(parameter, body) => {
-                let body = &self.tree.numerics[*body];
-                tasks.extend(self.each(parameter, &bindings).into_iter().map(|inner| Task::Number(body, inner, times)));
+            ExpressionKind::Fold(Fold::Sum, parameter, body) => {
+                tasks.extend(self.each(parameter, &bindings).into_iter().map(|inner| Task::Number(*body, inner, times)));
+            }
+            ExpressionKind::Fold(fold @ (Fold::Min | Fold::Max), parameter, body) => {
+                let arithmetic = if *fold == Fold::Min { Arithmetic::Min } else { Arithmetic::Max };
+                let each = self.each(parameter, &bindings);
+                if each.is_empty() {
+                    return;
+                }
+
+                for (i, inner) in each.into_iter().enumerate() {
+                    tasks.extend([Task::Begin, Task::Number(*body, inner, 1)]);
+                    if i > 0 {
+                        tasks.push(Task::Combine(arithmetic, span, false));
+                    }
+                }
+
+                tasks.push(Task::Join(times));
+            }
+            _ => {
+                let error = self.wrong_type(ValueKind::Bool, ValueKind::Int, expression);
+                self.errors.push(error);
+                tasks.push(Task::Condition(expression, bindings, false));
             }
         }
     }
 
-    // A name that must be an int.
-    fn int(&mut self, reference: &Reference, bindings: &Bindings<'a>, times: i64, tasks: &mut Vec<Task<'a>>) {
-        let Some(found) = self.find(reference, bindings) else {
-            return;
-        };
-
-        if found.kind() != ValueKind::Int {
-            return self.wrong_type(found.kind(), ValueKind::Int, &reference.span, Some(&reference.name.text));
-        }
-
-        self.found_tasks(found, times, tasks);
-    }
-
-    // `times(rule)` reads a rule counter, unless a variable called `times` exists: then it is that variable, indexed.
+    // `times(rule)` reads a rule counter.
     fn times(&mut self, reference: &Reference, bindings: &Bindings<'a>, times: i64, tasks: &mut Vec<Task<'a>>) {
-        if self.declarations.contains_key("times") && reference.stage.is_none() && reference.arguments.is_empty() {
-            let name = Name { text: "times".to_string(), span: reference.span.clone() };
-            let as_variable = Reference { stage: None, name, arguments: vec![reference.name.clone()], indexed: true, span: reference.span.clone() };
-            return self.int(&as_variable, bindings, times, tasks);
+        let n = &reference.path.name.text;
+        if self.not_fixed("number", &reference.span) {
+            return;
         }
 
-        let n = &reference.name.text;
-        let Some(schema) = self.find_schema(reference, "times") else {
+        let Some(schema) = self.schema(reference, "times") else {
             return;
         };
 
@@ -868,28 +1243,54 @@ impl<'a> Grounder<'a> {
         }
     }
 
-    // `==` and `!=` compare two ints or two values of one enum; ordering compares only ints; bools are never compared.
-    fn compare(&mut self, left: &'a Numeric, operator: Operator, right: &'a Numeric, bindings: Bindings<'a>, tasks: &mut Vec<Task<'a>>) {
-        // A single name keeps its own type, anything longer must be all ints.
-        let mut kinds = Vec::new();
-        for side in [left, right] {
-            match side.as_name() {
-                Some(reference) => kinds.extend(self.find(reference, &bindings).map(|found| found.kind())),
-                None => kinds.push(ValueKind::Int),
+    fn schema(&mut self, reference: &Reference, form: &str) -> Option<usize> {
+        let symbol = self.known(self.names.find_rule(&reference.path, form))?;
+        self.schema_index.get(&symbol).copied()
+    }
+
+    // `==` and `!=` compare two ints, two values of one enum, or `stage` with a stage; ordering compares only ints; bools are never compared.
+    fn compare(&mut self, left: usize, operator: Operator, right: usize, bindings: Bindings<'a>, tasks: &mut Vec<Task<'a>>) {
+        let tree = self.tree;
+        let span = tree.expressions[left].span.start..tree.expressions[right].span.end;
+        match tree.stage_test(operator, left, right) {
+            Some(Ok(path)) => {
+                if self.not_fixed("bool", &span) {
+                    return;
+                }
+
+                if let Some(stage) = self.stage(path) {
+                    tasks.push(Task::Emit(Op::Stage(stage as u32, operator == Operator::Equal)));
+                }
+
+                return;
             }
+            Some(Err(())) => return self.errors.push(Diagnostic::error("`stage` compares only with the name of a stage, by `==` or `!=`", span, "here")),
+            None => {}
         }
 
-        // The steps are of no use after a mistake here, but a longer side can hold others.
-        let longer = [left, right].into_iter().filter(|side| side.as_name().is_none()).map(|side| Task::Number(side, bindings.clone(), 1));
-        let &[a, b] = kinds.as_slice() else {
+        let kinds = [left, right].map(|side| self.kind(side, &bindings));
+        // The steps are of no use after a mistake here, but a side that is more than a name can hold others.
+        let longer: Vec<Task> = [left, right]
+            .into_iter()
+            .zip(kinds)
+            .filter(|(side, kind)| self.name_of(*side).is_none() && *kind == Some(ValueKind::Int))
+            .map(|(side, _)| Task::Number(side, bindings.clone(), 1))
+            .collect();
+        let [Some(a), Some(b)] = kinds else {
             return tasks.extend(longer);
         };
 
-        let span = left.span.start..right.span.end;
-        for (side, numeric) in [(a, left), (b, right)] {
-            if side == ValueKind::Bool {
-                let name = numeric.as_name().map_or("this", |r| r.name.text.as_str());
-                self.errors.push(Diagnostic::error(format!("`{name}` is a bool and cannot be compared"), numeric.span.clone(), "bool").note(format!("use it as a condition: `{name}` or `!{name}`")));
+        for (kind, side) in [(a, left), (b, right)] {
+            if kind == ValueKind::Bool {
+                let place = tree.expressions[side].span.clone();
+                let error = match self.name_of(side) {
+                    Some(name) => {
+                        let name = &name.path.name.text;
+                        Diagnostic::error(format!("`{name}` is a bool and cannot be compared"), place, "bool").note(format!("use it as a condition: `{name}` or `!{name}`"))
+                    }
+                    None => binds_first(Diagnostic::error("a condition cannot be compared", place, "this is a condition")),
+                };
+                self.errors.push(error);
                 return tasks.extend(longer);
             }
         }
@@ -905,352 +1306,141 @@ impl<'a> Grounder<'a> {
         }
 
         // `left - right` is compared with 0.
-        let side = |numeric: &'a Numeric, times: i64| match numeric.as_name() {
-            Some(reference) => Task::Name(reference, bindings.clone(), times),
-            None => Task::Number(numeric, bindings.clone(), times),
-        };
-        tasks.extend([Task::Open, side(left, 1), side(right, -1), Task::Close(operator)]);
-    }
-
-    // The rule a reference names, by its name alone or with a `stage::` prefix.
-    fn find_schema(&mut self, reference: &Reference, form: &str) -> Option<usize> {
-        let n = &reference.name.text;
-        let stage = match &reference.stage {
-            Some(name) => Some(self.stage(name)?),
-            None => None,
-        };
-
-        let hits: Vec<usize> = (0..self.schemas.len())
-            .filter(|&i| self.schemas[i].written.name.text == *n && stage.is_none_or(|s| self.schemas[i].stage == s))
-            .collect();
-
-        match hits.as_slice() {
-            [schema] => Some(*schema),
-            [] => {
-                self.errors.push(unknown("rule", &reference.name));
-                None
-            }
-            _ => {
-                self.errors.push(Diagnostic::error(format!("rule name `{n}` is used in several stages"), reference.span.clone(), "ambiguous")
-                    .note(format!("write `{form}(<stage>::{n})`")));
-                None
-            }
-        }
+        tasks.extend([Task::Open, Task::Value(left, bindings.clone(), 1), Task::Value(right, bindings, -1), Task::Close(operator)]);
     }
 
     // An assertion as a row of claims, each `!`, `&&` and `||` after what it applies to.
-    fn checks(&mut self, assertion: usize, endings: &[NamedCondition], out: &mut Assertions) -> Vec<Check> {
+    fn checks(&mut self, claim: usize, endings: &HashMap<usize, usize>, out: &mut Assertions) -> Vec<Check> {
         enum Task {
-            Assertion(usize),
+            Claim(usize),
             Done(Check),
         }
 
         let tree = self.tree;
-        let (mut checks, mut left) = (Vec::new(), vec![Task::Assertion(assertion)]);
+        let (mut checks, mut left) = (Vec::new(), vec![Task::Claim(claim)]);
         while let Some(task) = left.pop() {
-            let assertion = match task {
-                Task::Assertion(assertion) => &tree.assertions[assertion],
+            let claim = match task {
+                Task::Claim(claim) => &tree.expressions[claim],
                 Task::Done(check) => {
                     checks.push(check);
                     continue;
                 }
             };
 
-            let (after, inside): (Check, &[usize]) = match assertion {
-                Assertion::Always(condition) => {
+            let (after, inside): (Check, &[usize]) = match &claim.kind {
+                ExpressionKind::Always(condition) => {
                     out.always.push(self.condition(*condition, &Bindings::default()));
                     (Check::Always(out.always.len() - 1), &[])
                 }
-                Assertion::Sometimes(condition) => {
+                ExpressionKind::Sometimes(condition) => {
                     out.sometimes.push(self.condition(*condition, &Bindings::default()));
                     (Check::Sometimes(out.sometimes.len() - 1), &[])
                 }
-                Assertion::Reachable(reference) => {
-                    let found = endings.iter().position(|e| e.name == reference.name.text);
-                    if reference.stage.is_some() || !reference.arguments.is_empty() || found.is_none() {
-                        self.errors.push(unknown("ending", &reference.name));
+                ExpressionKind::Reachable(reference) => {
+                    let symbol = self.known(self.names.find(&reference.path, &[Space::Ending], "ending"));
+                    if !reference.arguments.is_empty() {
+                        self.errors.push(Diagnostic::error("an ending takes no arguments", reference.span.clone(), "drop the arguments"));
                     }
 
-                    (Check::Reachable(found.unwrap_or(0)), &[])
+                    (Check::Reachable(symbol.and_then(|symbol| endings.get(&symbol)).copied().unwrap_or(0)), &[])
                 }
-                Assertion::Fires(reference) => {
+                ExpressionKind::Fires(reference) => {
                     if !reference.arguments.is_empty() {
                         self.errors.push(Diagnostic::error("`fires` names a rule, not one of its instances", reference.span.clone(), "drop the arguments"));
                     }
 
-                    (Check::Fires(self.find_schema(reference, "fires").unwrap_or(0)), &[])
+                    (Check::Fires(self.schema(reference, "fires").unwrap_or(0)), &[])
                 }
-                Assertion::Not(inner) => (Check::Not, std::slice::from_ref(inner)),
-                Assertion::And(parts) => (Check::And(parts.len()), parts),
-                Assertion::Or(parts) => (Check::Or(parts.len()), parts),
+                ExpressionKind::Not(inner) => (Check::Not, std::slice::from_ref(inner)),
+                ExpressionKind::And(parts) => (Check::And(parts.len()), parts),
+                ExpressionKind::Or(parts) => (Check::Or(parts.len()), parts),
+                _ => {
+                    self.errors.push(not_a_claim(&claim.span));
+                    (Check::And(0), &[])
+                }
             };
 
             left.push(Task::Done(after));
-            left.extend(inside.iter().rev().map(|&part| Task::Assertion(part)));
+            left.extend(inside.iter().rev().map(|&part| Task::Claim(part)));
         }
 
         checks
     }
 
-    // A const without parameters that can be worked out now, unless it refers to itself.
-    fn constant_named(&mut self, reference: &Reference) -> Result<Option<ConstEntry<'a>>, ()> {
-        if !reference.arguments.is_empty() || reference.stage.is_some() {
-            return Ok(None);
-        }
-
-        let n = reference.name.text.as_str();
-        if self.expanding.contains(n) {
-            self.errors.push(Diagnostic::error(format!("const `{n}` refers to itself"), reference.span.clone(), "recursive use"));
-            return Err(());
-        }
-
-        Ok(self.consts.get(n).copied())
-    }
-
-    // A numeric expression made only of integers and `const int` names, evaluated now.
-    fn constant_number(&mut self, numeric: &'a Numeric) -> Option<i64> {
-        // A sum that is being added up; it is the value of `name`, which its place in the sum around it has `times`.
-        struct Sum<'a> {
-            numeric: &'a Numeric,
-            next: usize,
-            total: i64,
-            name: Option<&'a str>,
-            times: i64,
-        }
-
-        let mut open = vec![Sum { numeric, next: 0, total: 0, name: None, times: 1 }];
-        let fail = |g: &mut Self, error: Option<Diagnostic>| {
-            g.errors.extend(error);
-            g.expanding.clear();
-            None
-        };
-
-        while let Some(sum) = open.last_mut() {
-            let Some((sign, term)) = sum.numeric.terms.get(sum.next) else {
-                let (total, name, times) = (sum.total, sum.name, sum.times);
-                if !INT.contains(&total) {
-                    let error = Diagnostic::error("number does not fit in an `int`", sum.numeric.span.clone(), format!("this is {total}")).note(INT_NOTE);
-                    return fail(self, Some(error));
-                }
-
-                if let Some(name) = name {
-                    self.expanding.remove(name);
-                    self.const_values.insert(name, total);
-                }
-
-                open.pop();
-                match open.last_mut() {
-                    Some(around) => around.total += times * total,
-                    None => return Some(total),
-                }
-
-                continue;
-            };
-
-            sum.next += 1;
-            let reference = match term {
-                Term::Integer(n) => {
-                    sum.total += sign * n;
-                    continue;
-                }
-                Term::Name(reference) => Some(reference),
-                _ => None,
-            };
-
-            let entry = match reference.map_or(Ok(None), |reference| self.constant_named(reference)) {
-                Ok(entry) => entry,
-                Err(()) => return fail(self, None),
-            };
-
-            let (Some(entry), Some(reference)) = (entry, reference) else {
-                let error = Diagnostic::error("expected a constant number", sum.numeric.span.clone(), "not constant").note("only integers and `const int` names can be used here");
-                return fail(self, Some(error));
-            };
-
-            let (ConstBody::Number(body), true) = (entry.body, entry.parameters.is_empty()) else {
-                let error = Diagnostic::error(format!("`{}` is not a constant number", entry.name), reference.name.span.clone(), "not a number")
-                    .note("only integers and `const int` names without parameters can be used here");
-                return fail(self, Some(error));
-            };
-
-            if let Some(value) = self.const_values.get(entry.name) {
-                sum.total += sign * value;
-                continue;
-            }
-
-            self.expanding.insert(entry.name);
-            open.push(Sum { numeric: body, next: 0, total: 0, name: Some(entry.name), times: *sign });
-        }
-
-        None
-    }
-
-    // A condition made only of `true`, `false`, constant numbers and `const bool` names, evaluated now.
-    fn constant_bool(&mut self, expression: usize, around: &Span) -> Option<bool> {
-        enum Task<'a> {
-            // The expression, and where to report it if it has no name.
-            Expression(usize, Span),
-            Flip,
-            And(usize),
-            Or(usize),
-            Leave(&'a str),
-        }
-
-        let tree = self.tree;
-        let mut left = vec![Task::Expression(expression, around.clone())];
-        let mut answers: Vec<bool> = Vec::new();
-        while let Some(task) = left.pop() {
-            let (expression, around) = match task {
-                Task::Expression(expression, around) => (&tree.expressions[expression], around),
-                Task::Flip => {
-                    let answer = answers.pop()?;
-                    answers.push(!answer);
-                    continue;
-                }
-                Task::And(count) => {
-                    let all = answers.drain(answers.len() - count..).all(|one| one);
-                    answers.push(all);
-                    continue;
-                }
-                Task::Or(count) => {
-                    let any = answers.drain(answers.len() - count..).any(|one| one);
-                    answers.push(any);
-                    continue;
-                }
-                Task::Leave(name) => {
-                    self.expanding.remove(name);
-                    self.const_values.insert(name, i64::from(*answers.last()?));
-                    continue;
-                }
-            };
-
-            match expression {
-                Expression::Atom(reference) => {
-                    let Ok(entry) = self.constant_named(reference) else {
-                        self.expanding.clear();
-                        return None;
-                    };
-
-                    if let Some(ConstEntry { name, body: ConstBody::Condition(body), parameters: [] }) = entry {
-                        match self.const_values.get(name) {
-                            Some(value) => answers.push(*value == 1),
-                            None => {
-                                self.expanding.insert(name);
-                                left.extend([Task::Leave(name), Task::Expression(*body, reference.span.clone())]);
-                            }
-                        }
-
-                        continue;
-                    }
-
-                    let n = reference.name.text.as_str();
-                    if (n == "true" || n == "false") && reference.arguments.is_empty() && reference.stage.is_none() {
-                        answers.push(n == "true");
-                        continue;
-                    }
-                }
-                Expression::Compare(a, operator, b) => {
-                    let (a, b) = (self.constant_number(a)?, self.constant_number(b)?);
-                    answers.push(operator.evaluate(a, b));
-                    continue;
-                }
-                Expression::Not(inner) => {
-                    left.extend([Task::Flip, Task::Expression(*inner, around)]);
-                    continue;
-                }
-                Expression::And(parts) | Expression::Or(parts) => {
-                    left.push(if matches!(expression, Expression::And(_)) { Task::And(parts.len()) } else { Task::Or(parts.len()) });
-                    left.extend(parts.iter().rev().map(|&part| Task::Expression(part, around.clone())));
-                    continue;
-                }
-                _ => {}
-            }
-
-            self.expanding.clear();
-            self.errors.push(Diagnostic::error("expected a constant bool", around, "not constant")
-                .note("only `true`, `false`, constant numbers and `const bool` names without parameters can be used here"));
-            return None;
-        }
-
-        answers.pop()
-    }
-
     // A counter the grounder adds for a rule; its declaration is the rule's name.
     fn hidden(&mut self, name: String, max: i64, rule: &Span) -> usize {
-        self.add_variable(Variable { name, kind: ValueKind::Int, hidden: true, min: 0, max, initial: 0, clamp: false, declaration: rule.clone() })
+        self.variables.push(Variable { name, kind: ValueKind::Int, hidden: true, min: 0, max, initial: 0, clamp: false, declaration: rule.clone() });
+        self.variables.len() - 1
     }
 
-    // Grounds every const once, so a mistake in one that nothing uses is reported too.
-    fn check_consts(&mut self, items: &'a [Item]) {
-        self.checked = Some(HashSet::new());
-        for item in items {
-            let Item::Const(declaration) = item else {
+    // Grounds every const and function once on its own, so a mistake in one that nothing uses is reported too.
+    fn check_definitions(&mut self, loaded: &'a Loaded) {
+        self.checking = true;
+        for definition in loaded.items().filter_map(|item| Definition::of(&item.kind)) {
+            self.at = definition.name().span.clone();
+            let Definition::Function(declaration) = definition else {
+                if let Definition::Const(declaration) = definition {
+                    self.fixed = Some(self.span(declaration.body).clone());
+                    self.typed(declaration.body, definition.kind(), &Bindings::default());
+                    self.fixed = None;
+                }
+
                 continue;
             };
 
-            self.at = declaration.name.span.clone();
-            let types = self.parameter_types(&declaration.parameters);
-            if types.len() != declaration.parameters.len() {
+            let Some(types) = self.parameter_types(&declaration.parameters) else {
                 continue;
-            }
+            };
 
-            let name = declaration.name.text.as_str();
-            let first = types.iter().map(|&t| self.enumerations[t].constants[0]);
-            let bindings = Bindings::new(&declaration.parameters, first);
-            let mut tasks = Vec::new();
-            self.found_tasks(Found::Const(name, &declaration.body, bindings), 1, &mut tasks);
-            self.code(tasks);
+            let first = |&enumeration: &Option<usize>| enumeration.map_or(Bound::Unknown, |e| Bound::Constant(self.enumerations[e].constants[0]));
+            let bounds: Vec<Bound> = types.iter().map(first).collect();
+            self.code(&declaration.block, vec![Task::Body(definition, Bindings::new(&declaration.parameters, bounds))]);
         }
 
-        self.checked = None;
+        self.checking = false;
     }
 
     // The constant after `limit` or `weight`; one below `least` is reported and raised to it.
-    fn rule_number(&mut self, written: Option<&'a Numeric>, word: &str, least: u32) -> Option<u32> {
+    fn rule_number(&mut self, written: Option<usize>, word: &str, least: u32) -> Option<u32> {
         let written = written?;
-        let value = self.constant_number(written)?;
+        let value = self.constant(written, ValueKind::Int)?;
         if value < i64::from(least) {
-            self.errors.push(Diagnostic::error(format!("`{word}` must be at least {least}"), written.span.clone(), format!("this is {value}")));
+            self.errors.push(Diagnostic::error(format!("`{word}` must be at least {least}"), self.tree.expressions[written].span.clone(), format!("this is {value}")));
         }
 
         Some(value.clamp(i64::from(least), i64::from(u32::MAX)) as u32)
     }
 
-    fn declare_schemas(&mut self, items: &'a [Item]) -> Vec<Schema> {
-        let mut seen = HashSet::new();
+    fn declare_schemas(&mut self, loaded: &'a Loaded) -> Vec<Schema> {
         let mut schemas = Vec::new();
-        for item in items {
-            let Item::Stage(stage_name, rules) = item else {
+        for item in loaded.items() {
+            let ItemKind::Stage(stage_name, rules) = &item.kind else {
                 continue;
             };
 
             // A second stage with the same name was already reported.
-            let Some(&stage) = self.stage_index.get(&stage_name.text) else {
+            let Some(&stage) = self.names.declared(stage_name).and_then(|symbol| self.stage_index.get(&symbol)) else {
                 continue;
             };
 
-            if self.stages[stage].span != stage_name.span {
-                continue;
-            }
-
+            let stage_label = self.stages[stage].name.clone();
             for written in rules {
                 self.at = written.name.span.clone();
-                if !seen.insert((stage, written.name.text.clone())) {
-                    self.errors.push(duplicate("rule", &written.name));
+                let Some(symbol) = self.names.declared(&written.name) else {
                     continue;
-                }
+                };
 
                 if written.kind == RuleKind::Offer && written.limit.is_some() {
                     self.errors.push(Diagnostic::error("an `offer rule` is decided once and takes no `limit`", written.name.span.clone(), "offer"));
                 }
 
-                let weight = self.rule_number(written.weight.as_ref(), "weight", 1).unwrap_or(1);
-                let written_limit = self.rule_number(written.limit.as_ref(), "limit", 0);
-                let types = self.parameter_types(&written.parameters);
+                let weight = self.rule_number(written.weight, "weight", 1).unwrap_or(1);
+                let written_limit = self.rule_number(written.limit, "limit", 0);
+                let types = self.enum_types(&written.parameters).unwrap_or_default();
                 let limit = if written.kind == RuleKind::Offer { Some(1) } else { written_limit };
                 let (mut counters, mut decided) = (HashMap::new(), HashMap::new());
                 for arguments in self.combinations(&types) {
-                    let instance = format!("{}::{}", stage_name.text, self.instance_name(&written.name.text, &arguments, "()"));
+                    let instance = format!("{stage_label}.{}", self.instance_name(&written.name.text, &arguments, "()"));
                     if let Some(limit) = limit {
                         counters.insert(arguments.clone(), self.hidden(format!("times({instance})"), i64::from(limit), &written.name.span));
                     }
@@ -1260,7 +1450,8 @@ impl<'a> Grounder<'a> {
                     }
                 }
 
-                schemas.push(Schema { name: format!("{}::{}", stage_name.text, written.name.text), span: written.name.span.clone() });
+                schemas.push(Schema { name: format!("{stage_label}.{}", written.name.text), span: written.name.span.clone() });
+                self.schema_index.insert(symbol, self.schemas.len());
                 self.schemas.push(SchemaEntry { stage, written, types, counters, decided, weight });
             }
         }
@@ -1272,26 +1463,43 @@ impl<'a> Grounder<'a> {
         let mut rules = Vec::new();
         for schema in 0..self.schemas.len() {
             let (stage, written, types) = (self.schemas[schema].stage, self.schemas[schema].written, self.schemas[schema].types.clone());
+            // A parameter with an unknown type was reported.
+            if types.len() != written.parameters.len() {
+                continue;
+            }
+
             let weight = self.schemas[schema].weight;
             self.at = written.name.span.clone();
             for arguments in self.combinations(&types) {
-                let bindings = Bindings::new(&written.parameters, arguments.iter().copied());
-                let mut condition = written.condition.map_or(Code(vec![Op::Constant(true)]), |c| self.condition(c, &bindings));
-                let mut changes = self.statements(&written.statements, &bindings);
+                let bindings = Bindings::constants(&written.parameters, &arguments);
+                let mut condition = written.condition.map_or_else(|| Code::new(vec![Op::Constant(true)]), |c| self.condition(c, &bindings));
+                let mut changes = self.statements(&written.statements, &bindings, false);
                 let mut limit = None;
                 if let Some(&counter) = self.schemas[schema].counters.get(&arguments) {
                     limit = Some((counter, self.variables[counter].max));
-                    changes.push(Change::Add { variable: counter, amount: Code(vec![Op::AddConstant(1)]), span: written.name.span.clone() });
+                    changes.push(Change::Update { variable: counter, arithmetic: Arithmetic::Add, amount: Code::new(vec![Op::AddConstant(1)]), span: written.name.span.clone() });
                 }
 
                 let name = self.instance_name(&written.name.text, &arguments, "()");
                 if let Some(&decided) = self.schemas[schema].decided.get(&arguments) {
                     // Declining depends on the counter too, so for an offer the `limit` is part of the condition.
-                    let decide = Change::Set { variable: decided, value: Code(vec![Op::AddConstant(1)]), span: written.name.span.clone() };
+                    let decide = Change::Set { variable: decided, value: Code::new(vec![Op::AddConstant(1)]), span: written.name.span.clone() };
                     let mut tests = vec![Op::TestVariable(decided as u32, Operator::Equal, 0)];
                     tests.extend(limit.take().map(|(counter, most)| Op::TestVariable(counter as u32, Operator::Less, most)));
-                    let end = (condition.0.len() + 2 * tests.len()) as u32;
-                    condition.0.extend(tests.into_iter().flat_map(|test| [Op::SkipIf(false, end), test]));
+                    // They come first, so that a decided offer never fails in its condition.
+                    let before = 2 * tests.len();
+                    for op in &mut condition.steps {
+                        if let Op::SkipIf(_, to) = op {
+                            *to += before as u32;
+                        }
+                    }
+
+                    if let Some(places) = &mut condition.places {
+                        places.steps.iter_mut().for_each(|(step, _)| *step += before);
+                    }
+
+                    let end = (condition.steps.len() + before) as u32;
+                    condition.steps.splice(0..0, tests.into_iter().flat_map(|test| [test, Op::SkipIf(false, end)]));
                     changes.push(decide.clone());
 
                     // Declining has the same condition and only marks the offer as decided.
@@ -1314,22 +1522,23 @@ impl<'a> Grounder<'a> {
         rules
     }
 
-    // The statements of a rule or checkpoint, with every `if` as skips over the block that is not taken.
-    fn statements(&mut self, statements: &'a [usize], bindings: &Bindings<'a>) -> Vec<Change> {
+    // The statements of a rule, a checkpoint or an ending, with every `if` as skips over the block that is not taken.
+    // An ending only looks: nothing in it can change the state.
+    fn statements(&mut self, statements: &'a [usize], bindings: &Bindings<'a>, only_looks: bool) -> Vec<Change> {
         let tree = self.tree;
         let mut out = Vec::new();
-        let mut left: Vec<Step> = statements.iter().rev().map(|&s| Step::Statement(s, bindings.clone())).collect();
+        let mut left = vec![Step::Block(statements, bindings.clone(), 0)];
         while let Some(step) = left.pop() {
-            if !self.grow(1) {
+            if !self.grow(STEP) {
                 break;
             }
 
-            let (statement, bindings) = match step {
-                Step::Statement(statement, bindings) => (&tree.statements[statement], bindings),
-                Step::Else(unless, otherwise, bindings) => {
+            let (statement, rest, bindings, locals) = match step {
+                Step::Block([], ..) => continue,
+                Step::Block([first, rest @ ..], bindings, locals) => (&tree.statements[*first], rest, bindings, locals),
+                Step::Else(unless, otherwise, bindings, locals) => {
                     if !otherwise.is_empty() {
-                        left.push(Step::Land(out.len()));
-                        left.extend(otherwise.iter().rev().map(|&s| Step::Statement(s, bindings.clone())));
+                        left.extend([Step::Land(out.len()), Step::Block(otherwise, bindings, locals)]);
                         out.push(Change::Skip(0));
                     }
 
@@ -1342,142 +1551,312 @@ impl<'a> Grounder<'a> {
                 }
             };
 
+            if let Statement::Local(declaration) = statement {
+                let (kind, name) = (kind_of(declaration.is_bool), &declaration.name);
+                if bindings.get(&name.text).is_some() {
+                    self.errors.push(duplicate("name", name));
+                }
+
+                let place = self.variables.len() + locals;
+                if let Some(code) = self.typed(declaration.body, kind, &bindings) {
+                    // Any 64-bit number, if it can fail.
+                    let largest = self.largest(&code.steps).unwrap_or(1 << 63);
+                    self.locals.truncate(locals);
+                    self.locals.push(largest);
+                    out.push(Change::Keep(place, code));
+                }
+
+                left.push(Step::Block(rest, bindings.with(&name.text, Bound::Local(place, kind)), locals + 1));
+                continue;
+            }
+
+            left.push(Step::Block(rest, bindings.clone(), locals));
+            if only_looks && let Statement::Move(Path { name: Name { span, .. }, .. }) | Statement::Assign(.., span) = statement {
+                self.errors.push(Diagnostic::error("an ending cannot change anything", span.clone(), "a change").note("its block only prints: use `print`, `if`, `foreach` and `const`"));
+                continue;
+            }
+
             match statement {
-                Statement::Move(name) => out.extend(self.stage(name).map(Change::Move)),
-                Statement::For(parameter, body) => {
-                    for inner in self.each(parameter, &bindings).into_iter().rev() {
-                        left.extend(body.iter().rev().map(|&s| Step::Statement(s, inner.clone())));
-                    }
+                Statement::Move(path) => out.extend(self.stage(path).map(Change::Move)),
+                Statement::Foreach(parameter, body) => {
+                    left.extend(self.each(parameter, &bindings).into_iter().rev().map(|inner| Step::Block(body, inner, locals)));
                 }
                 Statement::If(condition, then, otherwise) => {
                     let condition = self.condition(*condition, &bindings);
-                    left.push(Step::Else(out.len(), otherwise, bindings.clone()));
-                    left.extend(then.iter().rev().map(|&s| Step::Statement(s, bindings.clone())));
+                    left.extend([Step::Else(out.len(), otherwise, bindings.clone(), locals), Step::Block(then, bindings, locals)]);
                     out.push(Change::Unless(condition, 0));
                 }
-                Statement::Assign(reference, assignment, span) => out.extend(self.assign(reference, assignment, span, &bindings)),
+                Statement::Assign(reference, arithmetic, value, span) => out.extend(self.assign(reference, *arithmetic, *value, span, &bindings)),
+                Statement::Print(pieces) => {
+                    let parts = pieces.iter().filter_map(|piece| match piece {
+                        Piece::Text(text) => Some(Part::Text(text.clone())),
+                        Piece::Value(value) => {
+                            let kind = self.kind(*value, &bindings)?;
+                            Some(Part::Value(self.value(*value, kind, &bindings), kind))
+                        }
+                    });
+                    out.push(Change::Print(parts.collect()));
+                }
+                Statement::Return(_, span) => self.errors.push(Diagnostic::error("`return` stands only in a function", span.clone(), "here")),
+                Statement::Local(_) => unreachable!("handled above"),
             }
         }
 
         out
     }
 
-    // `x = value` for any variable, `x += n` and `x -= n` for an int.
-    fn assign(&mut self, reference: &Reference, assignment: &'a Assignment, span: &Span, bindings: &Bindings<'a>) -> Option<Change> {
-        let n = reference.name.text.as_str();
-        if bindings.get(n).is_some() || !self.declarations.contains_key(n) {
-            let error = if bindings.get(n).is_some() {
-                Diagnostic::error(format!("`{n}` is a parameter and cannot be changed"), reference.span.clone(), "parameter")
-            } else if self.consts.contains_key(n) {
-                Diagnostic::error(format!("`{n}` is a const and cannot be changed"), reference.span.clone(), "const")
-            } else {
-                unknown("name", &reference.name)
-            };
+    // `x = value` for any variable, `x += n` and the like for an int.
+    fn assign(&mut self, reference: &'a Reference, arithmetic: Option<Arithmetic>, value: usize, span: &Span, bindings: &Bindings<'a>) -> Option<Change> {
+        let n = reference.path.name.text.as_str();
+        // Its brackets and arguments are checked the same way as where it is read.
+        let found = self.find(reference, bindings)?;
+        let fixed = match (reference.path.alone().and_then(|name| bindings.get(name)), &found) {
+            (Some(Bound::Local(..)), _) | (None, Found::Definition(_, Definition::Const(_), _)) => Some("const"),
+            (None, Found::Definition(..)) => Some("function"),
+            (Some(_), _) => Some("parameter"),
+            (None, Found::Constant(..)) => Some("constant"),
+            (None, Found::Bool(_)) => Some("bool value"),
+            _ => None,
+        };
 
-            self.errors.push(error);
-            return None;
+        if let Some(what) = fixed {
+            self.errors.push(Diagnostic::error(format!("`{n}` is a {what} and cannot be changed"), reference.span.clone(), what));
         }
 
-        // Its brackets and arguments are checked the same way as where it is read.
-        let Some(Found::Variable(variable, declared)) = self.find(reference, bindings) else {
+        let (Found::Variable(variable, declared), None) = (found, fixed) else {
             return None;
         };
 
         let span = span.clone();
-        let value = match assignment {
-            Assignment::Add(amount) if declared == ValueKind::Int => return Some(Change::Add { variable, amount: self.number(amount, bindings), span }),
-            Assignment::Add(_) => {
-                self.errors.push(Diagnostic::error(format!("`{n}` is {}, so `+=` and `-=` do not apply", self.describe(declared)), span, "not an int")
-                    .note(format!("write `{n} = ...;`")));
-                return None;
-            }
-            Assignment::Set(value) => *value,
+        let Some(arithmetic) = arithmetic else {
+            return self.typed(value, declared, bindings).map(|value| Change::Set { variable, value, span });
         };
 
-        // A name keeps its own type, a longer number is an int, and everything else is a bool.
-        let tree = self.tree;
-        let expression = &tree.expressions[value];
-        let (found, at, name) = match expression {
-            Expression::Atom(from) => (self.find(from, bindings)?.kind(), &from.span, Some(from.name.text.as_str())),
-            Expression::Value(numeric) => (ValueKind::Int, &numeric.span, None),
-            _ => (ValueKind::Bool, &span, None),
-        };
-
-        if found != declared {
-            self.wrong_type(found, declared, at, name);
+        if declared != ValueKind::Int {
+            let error = Diagnostic::error(format!("`{n}` is {}; `+=` and the like take an int", self.describe(declared)), span, "not an int").note(format!("write `{n} = ...;`"));
+            self.errors.push(error);
+            return None;
         }
 
-        let value = match expression {
-            Expression::Value(numeric) => self.number(numeric, bindings),
-            Expression::Atom(from) if found != ValueKind::Bool => self.code([Task::Name(from, bindings.clone(), 1)]),
-            // A bool is stored as 0 or 1: how many of this one condition hold.
-            _ => self.code([Task::Emit(Op::Save), Task::Condition(value, bindings.clone()), Task::Emit(Op::Count(1))]),
-        };
+        // Taking away is adding the negative.
+        let (arithmetic, times) = if arithmetic == Arithmetic::Subtract { (Arithmetic::Add, -1) } else { (arithmetic, 1) };
+        let amount = self.code(self.span(value), vec![Task::Number(value, bindings.clone(), times)]);
+        if matches!(arithmetic, Arithmetic::Divide | Arithmetic::Remainder) && matches!(amount.steps.as_slice(), [Op::AddConstant(0)]) {
+            self.certain(Some(Reason::DivisionByZero), &span, true);
+        }
 
-        Some(Change::Set { variable, value, span })
+        Some(Change::Update { variable, arithmetic, amount, span })
     }
 
-    fn endings(&mut self, items: &[Item]) -> Vec<NamedCondition> {
-        let mut out: Vec<NamedCondition> = Vec::new();
-        let mut names = HashSet::new();
-        for item in items {
-            let Item::Ending(name, expression, parts) = item else {
+    // The endings, and the place of each by its symbol.
+    fn endings(&mut self, loaded: &'a Loaded) -> (Vec<Ending>, HashMap<usize, usize>) {
+        let (mut out, mut places) = (Vec::new(), HashMap::new());
+        for item in loaded.items() {
+            let ItemKind::Ending(name, expression, block) = &item.kind else {
                 continue;
             };
 
-            if !names.insert(&name.text) {
-                self.errors.push(duplicate("ending", name));
+            let Some(symbol) = self.names.declared(name) else {
                 continue;
-            }
+            };
 
             self.at = name.span.clone();
-            let nothing = Bindings::default();
-            let condition = expression.map_or(Code(vec![Op::Constant(true)]), |e| self.condition(e, &nothing));
-            let parts = if parts.len() > 1 { parts.iter().map(|(span, part)| (span.clone(), self.condition(*part, &nothing))).collect() } else { Vec::new() };
-            out.push(NamedCondition { name: name.text.clone(), span: name.span.clone(), condition, parts });
+            let (tree, nothing) = (self.tree, Bindings::default());
+            let condition = expression.map_or_else(|| Code::new(vec![Op::Constant(true)]), |e| self.condition(e, &nothing));
+            let parts = match expression.map(|e| &tree.expressions[e].kind) {
+                Some(ExpressionKind::And(parts)) => parts.iter().map(|&part| (tree.expressions[part].span.clone(), self.condition(part, &nothing))).collect(),
+                _ => Vec::new(),
+            };
+            let report = self.statements(block, &nothing, true);
+            places.insert(symbol, out.len());
+            out.push(Ending { name: self.names.label(symbol), span: name.span.clone(), condition, parts, report });
         }
 
-        out
+        (out, places)
     }
 }
 
-// Adds a step, or puts it together with the ones before it.
-fn emit(out: &mut Vec<Op>, op: Op) {
-    match (op, out.as_mut_slice()) {
-        (Op::AddConstant(more), [.., Op::AddConstant(n)]) => *n += more,
-        // A bool counts for its own value, 0 or 1.
-        (Op::Count(times), [.., Op::Save, Op::TestVariable(variable, Operator::Equal, 1)]) => {
-            let add = Op::Add(times, *variable);
-            out.truncate(out.len() - 2);
-            out.push(add);
+// A new place to skip to.
+fn landing(skips: &mut Vec<Vec<usize>>) -> usize {
+    skips.push(Vec::new());
+    skips.len() - 1
+}
+
+// The steps of a value of this type.
+fn written(expression: usize, kind: ValueKind, bindings: Bindings<'_>) -> Task<'_> {
+    if kind == ValueKind::Bool { Task::Condition(expression, bindings, false) } else { Task::Number(expression, bindings, 1) }
+}
+
+fn binds_first(error: Diagnostic) -> Diagnostic {
+    error.note("`!`, `all`, `any` and `count` apply before a comparison; write `( )` around a comparison inside them, and join comparisons with `&&`")
+}
+
+fn not_a_claim(span: &Span) -> Diagnostic {
+    Diagnostic::error("an `assert` is made of claims about the story", span.clone(), "not a claim")
+        .note("claims are `always(...)`, `sometimes(...)`, `reachable(...)` and `fires(...)`, joined by `!`, `&&` and `||`; a condition stands inside `always` or `sometimes`")
+}
+
+// The steps of one expression while they are put together.
+#[derive(Default)]
+struct Steps {
+    steps: Vec<Op>,
+    places: Vec<(usize, Span)>,
+    // Where each number starts that is not finished; one after `begin` starts with a `Save`.
+    starts: Vec<usize>,
+}
+
+impl Steps {
+    // Adds a step, or puts it together with the ones before it.
+    fn emit(&mut self, op: Op) {
+        let out = &mut self.steps;
+        match (op, out.as_mut_slice()) {
+            (Op::AddConstant(more), [.., Op::AddConstant(n)]) if n.checked_add(more).is_some() => *n += more,
+            // A bool counts for its own value, 0 or 1.
+            (Op::Count(times), [.., Op::Save, Op::TestVariable(variable, Operator::Equal, 1)]) => {
+                let add = Op::Add(times, *variable);
+                out.truncate(out.len() - 2);
+                out.push(add);
+            }
+            (Op::Count(times), [.., Op::Save, Op::Constant(on)]) => {
+                let add = Op::AddConstant(if *on { times } else { 0 });
+                out.truncate(out.len() - 2);
+                self.emit(add);
+            }
+            _ => out.push(op),
         }
-        (Op::Count(times), [.., Op::Save, Op::Constant(on)]) => {
-            let add = Op::AddConstant(if *on { times } else { 0 });
-            out.truncate(out.len() - 2);
-            out.push(add);
+    }
+
+    fn begin(&mut self) {
+        self.starts.push(self.steps.len());
+        self.steps.push(Op::Save);
+    }
+
+    // The number that was begun last is finished.
+    fn join(&mut self, times: i64) {
+        let start = self.starts.pop().unwrap_or(0);
+        match scaled(&self.steps[start + 1..], times) {
+            Some(sum) => {
+                self.steps.truncate(start);
+                sum.into_iter().for_each(|op| self.emit(op));
+            }
+            None => self.steps.push(Op::Join(times)),
         }
-        _ => out.push(op),
+    }
+
+    // Makes one number of the last two; the mistake if they are constants that cannot be combined.
+    fn combine(&mut self, arithmetic: Arithmetic, span: &Span) -> Option<Reason> {
+        let second = self.starts.pop().unwrap_or(0);
+        let first = self.starts.last().map_or(0, |start| start + 1);
+        let (left, right) = (&self.steps[first..second], &self.steps[second + 1..]);
+        let sides = (constant(left), constant(right));
+        let mut mistake = None;
+        let simple = match (sides, arithmetic) {
+            ((Some(a), Some(b)), _) => combine(arithmetic, a, b).map_err(|reason| mistake = Some(reason)).ok().map(|n| vec![Op::AddConstant(n)]),
+            ((Some(n), None), Arithmetic::Multiply) => scaled(right, n),
+            ((None, Some(n)), Arithmetic::Multiply) => scaled(left, n),
+            ((None, Some(0)), Arithmetic::Divide | Arithmetic::Remainder) => {
+                mistake = Some(Reason::DivisionByZero);
+                None
+            }
+            _ => None,
+        };
+
+        match simple {
+            Some(steps) => {
+                self.steps.truncate(first);
+                self.steps.extend(steps);
+            }
+            None => {
+                self.places.push((self.steps.len(), span.clone()));
+                self.steps.push(Op::Combine(arithmetic));
+            }
+        }
+
+        mistake
+    }
+
+    // The same for `math.clamp` and the last three numbers.
+    fn clamp(&mut self, span: &Span) -> Option<Reason> {
+        let high = self.starts.pop().unwrap_or(0);
+        let low = self.starts.pop().unwrap_or(0);
+        let value = self.starts.last().map_or(0, |start| start + 1);
+        let parts = [value..low, low + 1..high, high + 1..self.steps.len()].map(|part| constant(&self.steps[part]));
+        let mut mistake = None;
+        if let [_, Some(low), Some(high)] = parts {
+            mistake = clamp(low, low, high).err();
+        }
+
+        if let ([Some(n), Some(low), Some(high)], None) = (parts, mistake) {
+            self.steps.truncate(value);
+            self.steps.push(Op::AddConstant(n.clamp(low, high)));
+        } else {
+            self.places.push((self.steps.len(), span.clone()));
+            self.steps.push(Op::Clamp);
+        }
+
+        mistake
+    }
+
+    // The end of a value that was begun only to see whether it fails.
+    fn attempt(&mut self) {
+        let start = self.starts.pop().unwrap_or(0);
+        if self.steps[start..].iter().any(|op| matches!(op, Op::Combine(_) | Op::Clamp)) {
+            return self.steps.push(Op::Join(0));
+        }
+
+        self.steps.truncate(start);
+    }
+
+    // The end of a const or a function: if it reads nothing, its steps become its value.
+    fn settle(&mut self, is_bool: bool) -> Option<i64> {
+        let start = if is_bool { self.starts.pop()? } else { self.starts.last()? + 1 };
+        let body = &self.steps[start..];
+        if body.is_empty() || body.iter().any(|op| matches!(op, Op::Add(..) | Op::TestVariable(..) | Op::Stage(..))) {
+            return None;
+        }
+
+        let (number, answer) = run::<true>(&self.steps, start, &[]).ok()?;
+        self.steps.truncate(start);
+        self.places.retain(|(step, _)| *step < start);
+        self.steps.push(if is_bool { Op::Constant(answer) } else { Op::AddConstant(number) });
+        Some(if is_bool { i64::from(answer) } else { number })
+    }
+
+    // Compares the number worked out since its start with 0, in one step where it can be.
+    fn close(&mut self, operator: Operator) {
+        let start = self.starts.pop().unwrap_or(0);
+        let number = |op: &Op| if let Op::AddConstant(n) = op { Some(*n) } else { None };
+        let is_sum = self.steps[start..].iter().all(|op| matches!(op, Op::Add(..) | Op::AddConstant(_)));
+        let sum = self.steps[start..].iter().filter_map(number).try_fold(0i64, i64::checked_add).filter(|sum| *sum != i64::MIN);
+        let (true, Some(sum)) = (is_sum, sum) else {
+            return self.steps.push(Op::Test(operator, 0));
+        };
+
+        let variables: Vec<Op> = self.steps.drain(start..).filter(|op| number(op).is_none()).collect();
+        match variables.as_slice() {
+            [] => self.steps.push(Op::Constant(operator.evaluate(sum, 0))),
+            [Op::Add(1, variable)] => self.steps.push(Op::TestVariable(*variable, operator, -sum)),
+            [Op::Add(-1, variable)] => self.steps.push(Op::TestVariable(*variable, operator.mirrored(), sum)),
+            _ => {
+                self.steps.extend(variables);
+                self.steps.push(Op::Test(operator, -sum));
+            }
+        }
     }
 }
 
-// Compares the number worked out since `start` with 0, in one step where it can be.
-fn close(out: &mut Vec<Op>, start: usize, operator: Operator) {
-    let constant = |op: &Op| if let Op::AddConstant(n) = op { Some(*n) } else { None };
-    if !out[start..].iter().all(|op| matches!(op, Op::Add(..) | Op::AddConstant(_))) {
-        return out.push(Op::Test(operator, 0));
-    }
+fn constant(steps: &[Op]) -> Option<i64> {
+    if let [Op::AddConstant(n)] = steps { Some(*n) } else { None }
+}
 
-    let sum: i64 = out[start..].iter().filter_map(constant).sum();
-    let variables: Vec<Op> = out.drain(start..).filter(|op| constant(op).is_none()).collect();
-    match variables.as_slice() {
-        [] => out.push(Op::Constant(operator.evaluate(sum, 0))),
-        [Op::Add(1, variable)] => out.push(Op::TestVariable(*variable, operator, -sum)),
-        [Op::Add(-1, variable)] => out.push(Op::TestVariable(*variable, operator.mirrored(), sum)),
-        _ => {
-            out.extend(variables);
-            out.push(Op::Test(operator, -sum));
-        }
-    }
+// A sum of variables and constants, this many times; None if it is anything else, or too large.
+fn scaled(steps: &[Op], times: i64) -> Option<Vec<Op>> {
+    let scale = |op: &Op| match op {
+        Op::Add(n, variable) => Some(Op::Add(n.checked_mul(times)?, *variable)),
+        Op::AddConstant(n) => Some(Op::AddConstant(n.checked_mul(times)?)),
+        _ => None,
+    };
+    steps.iter().map(scale).collect()
 }
 
 // Makes the skip at `from` go on after the last change.

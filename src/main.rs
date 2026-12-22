@@ -7,10 +7,13 @@ mod load;
 mod lsp;
 mod memory;
 mod model;
+mod names;
 mod parse;
+mod report;
 mod run;
 mod search;
 mod store;
+mod syntax;
 #[cfg(test)]
 mod tests;
 
@@ -92,7 +95,12 @@ fn main() -> ExitCode {
 
     let mut map = SourceMap::default();
     let model = match load(Path::new(&arguments.file), &mut map) {
-        Ok(model) => model,
+        Ok(Some(model)) => model,
+        Ok(None) if arguments.command == "check" => return print("no `start` here, so only names and types were checked\n"),
+        Ok(None) => {
+            complain(&format!("error: `{}` has no `start <stage>;`, so there is no story to play\n", arguments.file));
+            return ExitCode::FAILURE;
+        }
         Err(diagnostics) => {
             report(&diagnostics, &map);
             return ExitCode::FAILURE;
@@ -104,7 +112,13 @@ fn main() -> ExitCode {
         report(&diagnostics, &map);
         let counted: Vec<String> = summary.reached.iter().zip(&summary.end_states).map(|(name, count)| format!("{name} ({count})")).collect();
         let reached = if counted.is_empty() { "none".to_string() } else { counted.join(", ") };
-        let printed = print(&format!("{} states, endings reached: {reached}\n", summary.states));
+        let mut text = format!("{} states, endings reached: {reached}\n", summary.states);
+        for (name, lines) in summary.reached.iter().zip(&summary.prints).filter(|(_, lines)| !lines.is_empty()) {
+            text += &format!("ending `{name}` prints:\n");
+            lines.iter().for_each(|line| text += &format!("  {line}\n"));
+        }
+
+        let printed = print(&text);
         return if diagnostics.iter().any(Diagnostic::is_error) { ExitCode::FAILURE } else { printed };
     }
 
@@ -168,7 +182,9 @@ fn report(diagnostics: &[Diagnostic], map: &SourceMap) {
     }
 }
 
-fn load(path: &Path, map: &mut SourceMap) -> Result<Model, Vec<Diagnostic>> {
+// The search needs the other half of the memory.
+fn load(path: &Path, map: &mut SourceMap) -> Result<Option<Model>, Vec<Diagnostic>> {
     let loaded = load::load(path, map, &load::Disk).map_err(|d| vec![d])?;
-    ground::ground(&loaded.items, &loaded.tree)
+    let room = if cfg!(test) { 64 << 20 } else { memory::available() / 2 };
+    ground::ground(&loaded, &index::Index::new(&loaded), room)
 }

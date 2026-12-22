@@ -3,12 +3,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::memory;
-use crate::model::{Model, RangeError, State, StepBuffers};
+use crate::model::{Fault, Model, State, StepBuffers};
 use crate::store::{Bits, Find, Reader, SHARDS, Shard, States, Stored, hash, shard_of};
 
-// What one visited state offers: the rule, whether it surely applies, and either the next state's index or the range error it hits.
+// What one visited state offers: the rule, whether it surely applies, and either the next state's index or what goes wrong.
 // Without masked counters every choice is sure.
-pub type Choices = [(usize, bool, Result<usize, RangeError>)];
+pub type Choices = [(usize, bool, Result<usize, Box<Fault>>)];
 
 // Every abstract state reachable from any checkpoint, with the shortest way it was first reached.
 // An abstract state is a real one with the masked counters left out; with nothing masked the two are the same.
@@ -121,7 +121,7 @@ struct Share {
     range: Range<usize>,
     // For each state, how many of `choices` are its own, and whether a real state behind it may stop while it cannot tell.
     states: Vec<(usize, bool)>,
-    choices: Vec<(usize, bool, Result<Next, RangeError>)>,
+    choices: Vec<(usize, bool, Result<Next, Box<Fault>>)>,
     // The states it met that had no number: packed, their hashes, and their places by shard.
     found: Vec<u32>,
     hashes: Vec<u64>,

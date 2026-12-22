@@ -1,18 +1,21 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::diagnostic::Diagnostic;
-use crate::model::{Change, Check, Code, Model, RangeError, Rule, State, StepBuffers, ValueKind};
-use crate::parse::Span;
+use crate::model::{Change, Check, Code, Fault, Model, Part, Rule, State, StepBuffers, ValueKind};
+use crate::report::Report;
 use crate::search::{Choices, Graph, Search, Visit, explore, on_threads, real_state};
 use crate::store::{Bits, FxHasher, SHARDS, States};
+use crate::syntax::{Arithmetic, Span};
 
 pub struct Summary {
     pub states: usize,
     pub reached: Vec<String>,
     // For each reached ending, how many different end states from `start` land on it, told apart by what the endings read.
     pub end_states: Vec<usize>,
+    // What it prints, with the range of each value over all plays from `start`.
+    pub prints: Vec<Vec<String>>,
 }
 
 // The distinct edges of the search, grouped by the state they leave.
@@ -123,7 +126,10 @@ struct Findings<'a> {
     sometimes_at: Vec<Option<usize>>,
     // First state from `start` where a rule schema fires, and the rule instance.
     fired: Vec<Option<(usize, usize)>>,
-    range_hits: Vec<Option<(usize, RangeError)>>,
+    faults: Vec<Option<(usize, Box<Fault>)>>,
+    // The same for asserts and endings, by where it is written.
+    judging_faults: BTreeMap<usize, (usize, Box<Fault>)>,
+    report: Report,
     // First state from `start` where a rule schema applies, the rule instance, and whether it stays in range.
     applied: Vec<Option<(usize, usize, bool)>>,
     terminal: Vec<bool>,
@@ -145,12 +151,19 @@ impl<'a> Findings<'a> {
             always_broken: vec![None; model.always.len()],
             sometimes_at: vec![None; model.sometimes.len()],
             fired: vec![None; model.schemas.len()],
-            range_hits: vec![None; model.rules.len()],
+            faults: vec![None; model.rules.len()],
+            judging_faults: BTreeMap::new(),
+            report: Report::default(),
             applied: vec![None; model.schemas.len()],
             terminal: Vec::new(),
             unsure: HashSet::new(),
             ends_from_start: Vec::new(),
         }
+    }
+
+    // The answer, or None after keeping why there is none.
+    fn judge<T>(&mut self, at: usize, answer: Result<T, Box<Fault>>) -> Option<T> {
+        answer.map_err(|fault| self.judging_faults.entry(fault.span.start).or_insert((at, fault))).ok()
     }
 }
 
@@ -165,13 +178,13 @@ impl Visit for Findings<'_> {
         }
 
         for (i, condition) in model.always.iter().enumerate() {
-            if from_start && self.always_broken[i].is_none() && !condition.holds(state) {
+            if from_start && self.always_broken[i].is_none() && self.judge(at, condition.holds(state)) == Some(false) {
                 self.always_broken[i] = Some(at);
             }
         }
 
         for (i, condition) in model.sometimes.iter().enumerate() {
-            if from_start && self.sometimes_at[i].is_none() && condition.holds(state) {
+            if from_start && self.sometimes_at[i].is_none() && self.judge(at, condition.holds(state)) == Some(true) {
                 self.sometimes_at[i] = Some(at);
             }
         }
@@ -187,7 +200,7 @@ impl Visit for Findings<'_> {
             }
 
             if let Err(error) = next {
-                self.range_hits[*rule].get_or_insert((at, error.clone()));
+                self.faults[*rule].get_or_insert((at, error.clone()));
             }
         }
 
@@ -200,8 +213,14 @@ impl Visit for Findings<'_> {
             self.ends_from_start.push(at);
         }
 
-        match model.ending(state) {
+        let Some(ending) = self.judge(at, model.ending(state)) else {
+            return;
+        };
+
+        match ending {
             Some(ending) if from_start => {
+                let added = self.report.add(model, ending, state);
+                self.judge(at, added);
                 self.ending_at[ending].get_or_insert(at);
                 let shown = std::iter::once(state[0]).chain(self.told_apart.iter().map(|&v| state[v + 1])).collect();
                 let mut packed = Vec::new();
@@ -246,7 +265,11 @@ impl Visit for Findings<'_> {
         firsts(&mut self.always_broken, later.always_broken);
         firsts(&mut self.sometimes_at, later.sometimes_at);
         firsts(&mut self.fired, later.fired);
-        firsts(&mut self.range_hits, later.range_hits);
+        firsts(&mut self.faults, later.faults);
+        later.judging_faults.into_iter().for_each(|(place, fault)| {
+            self.judging_faults.entry(place).or_insert(fault);
+        });
+        self.report.join(later.report);
         firsts(&mut self.applied, later.applied);
         self.terminal.extend(later.terminal);
         self.unsure.extend(later.unsure);
@@ -257,15 +280,15 @@ impl Visit for Findings<'_> {
 // A longer trace shows only this many steps at each end.
 const TRACE_END: usize = 50;
 
-pub fn trace(model: &Model, graph: &Graph, mut at: usize) -> String {
-    let mut steps = Vec::new();
-    while let Some((previous, rule)) = graph.parent(at) {
-        steps.push(rule);
-        at = previous;
-    }
+// The search path to a state, with what the rules on it print.
+pub fn trace(model: &Model, graph: &Graph, at: usize) -> String {
+    trace_and(model, graph, at, None)
+}
 
-    steps.reverse();
-    let root = graph.checkpoint(at);
+// The same with one more rule, which may fail.
+fn trace_and(model: &Model, graph: &Graph, at: usize, last: Option<usize>) -> String {
+    let (root, mut steps) = path(graph, at);
+    steps.extend(last);
     let checkpoint = &model.checkpoints[root];
     let mut out = if root == 0 {
         format!("trace: start `{}`", model.stages[checkpoint.state[0] as usize].name)
@@ -273,16 +296,35 @@ pub fn trace(model: &Model, graph: &Graph, mut at: usize) -> String {
         format!("trace: checkpoint `{}`", checkpoint.name)
     };
 
+    let quote = |lines: Vec<String>| if lines.is_empty() { String::new() } else { format!(" (\"{}\")", lines.join("\", \"")) };
+    out += &quote(checkpoint.printed.clone());
+    let prints = steps.iter().any(|&rule| model.rules[rule].changes.iter().any(|change| matches!(change, Change::Print(_))));
+    let mut state = prints.then(|| checkpoint.state.clone());
     let hidden = if steps.len() > 2 * TRACE_END { TRACE_END..steps.len() - TRACE_END } else { 0..0 };
     for (i, &rule) in steps.iter().enumerate() {
         if !hidden.contains(&i) {
             out += &format!(" -> {}", model.rule_label(rule));
+            out += &state.as_ref().map_or_else(String::new, |state| quote(model.printed(&model.rules[rule].changes, state)));
         } else if i == hidden.start {
             out += &format!(" -> ... {} more steps ...", hidden.len());
         }
+
+        state = state.and_then(|state| model.step(&state, rule)?.ok());
     }
 
     out
+}
+
+// The checkpoint a search path starts from, and the rules on it.
+fn path(graph: &Graph, mut at: usize) -> (usize, Vec<usize>) {
+    let mut rules = Vec::new();
+    while let Some((previous, rule)) = graph.parent(at) {
+        rules.push(rule);
+        at = previous;
+    }
+
+    rules.reverse();
+    (graph.checkpoint(at), rules)
 }
 
 // CEGAR: search first without the rule counters that only their own `limit` reads.
@@ -338,21 +380,22 @@ pub fn check_unmasked(model: &Model) -> (Vec<Diagnostic>, Summary) {
 // Endings and asserts can look at any state, so what they read is never forgotten.
 fn forgotten_from(model: &Model) -> Vec<Bits> {
     let mut everywhere = Bits::new(model.variables.len());
-    mark(judging(model), &mut everywhere);
+    mark(model, judging(model), &mut everywhere);
     let mut read = vec![everywhere; model.stages.len()];
     let mut next = vec![Vec::new(); model.stages.len()];
     for (at, stage) in model.stages.iter().enumerate() {
         for &rule in stage.rules.iter().chain(&stage.fallback) {
             let rule = &model.rules[rule];
-            mark(rule_codes(rule), &mut read[at]);
+            mark(model, rule_codes(rule, false), &mut read[at]);
             if let Some((counter, _)) = rule.limit {
                 read[at].insert(counter);
             }
 
             for change in &rule.changes {
                 match change {
-                    // Whether the result stays in range depends on the old value.
-                    Change::Add { variable, .. } if !model.variables[*variable].clamp => read[at].insert(*variable),
+                    // Whether the result stays in range depends on the old value, unless it is clamped.
+                    // Only of a sum does that make the old value matter no more: the rest can also fail at 0.
+                    Change::Update { variable, arithmetic, .. } if *arithmetic != Arithmetic::Add || !model.variables[*variable].clamp => read[at].insert(*variable),
                     Change::Move(stage) if *stage != at => next[at].push(*stage),
                     _ => {}
                 }
@@ -409,7 +452,7 @@ fn later_first(next: &[Vec<usize>]) -> Vec<usize> {
 
 // For each variable, the rule whose `limit` is the only thing that reads it, if any.
 fn counter_owners(model: &Model) -> Vec<Option<usize>> {
-    let read = reads(model);
+    let read = reads(model, false);
     let mut owners = vec![None; model.variables.len()];
     for (index, rule) in model.rules.iter().enumerate() {
         if let Some((counter, _)) = rule.limit
@@ -447,20 +490,15 @@ fn undecided(model: &Model, mask: &[bool], owners: &[Option<usize>], state: &Sta
 }
 
 // The state at the end of the search path to `at`, with the values the search forgot, for showing it.
-fn played(model: &Model, graph: &Graph, mut at: usize) -> State {
-    let mut rules = Vec::new();
-    while let Some((previous, rule)) = graph.parent(at) {
-        rules.push(rule);
-        at = previous;
-    }
-
-    rules.iter().rev().fold(model.checkpoints[graph.checkpoint(at)].state.clone(), |state, &rule| match model.step(&state, rule) {
+fn played(model: &Model, graph: &Graph, at: usize) -> State {
+    let (root, rules) = path(graph, at);
+    rules.iter().fold(model.checkpoints[root].state.clone(), |state, &rule| match model.step(&state, rule) {
         Some(Ok(next)) => next,
         _ => unreachable!("every step of a search path can be played"),
     })
 }
 
-// Checks for real that `rule` applies in the real state behind abstract state `at`, with the given range outcome.
+// Checks for real that `rule` applies in the real state behind abstract state `at`, and goes through or fails.
 // Every abstract state already has a real one behind it, so reaching it needs no check.
 fn witness(model: &Model, graph: &Graph, mask: &[bool], owners: &[Option<usize>], at: usize, rule: usize, in_range: bool) -> Result<(), Vec<usize>> {
     let masked: Vec<usize> = (0..mask.len()).filter(|&v| mask[v]).collect();
@@ -473,7 +511,7 @@ fn witness(model: &Model, graph: &Graph, mask: &[bool], owners: &[Option<usize>]
 fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Result<(Vec<Diagnostic>, Summary), Vec<usize>> {
     let mask = search.mask;
     let mut ending_reads = Bits::new(model.variables.len());
-    mark(model.endings.iter().map(|e| &e.condition), &mut ending_reads);
+    mark(model, model.endings.iter().map(|e| &e.condition), &mut ending_reads);
     let told_apart: Vec<usize> = ending_reads.iter().collect();
     let (graph, findings) = explore(model, search, || Findings::new(model, &told_apart));
     let complete = graph.truncated.is_none() && graph.undecided.is_none();
@@ -495,10 +533,10 @@ fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Res
 
     let applied = findings.applied.iter().flatten().map(|&(at, rule, in_range)| (at, rule, in_range));
     let fired = findings.fired.iter().flatten().map(|&(at, rule)| (at, rule, true));
-    let range_hits = findings.range_hits.iter().enumerate().filter_map(|(rule, hit)| hit.as_ref().map(|(at, _)| (*at, rule, false)));
+    let faults = findings.faults.iter().enumerate().filter_map(|(rule, hit)| hit.as_ref().map(|(at, _)| (*at, rule, false)));
     let failed: Vec<Vec<usize>> = applied
         .chain(fired)
-        .chain(range_hits)
+        .chain(faults)
         .filter_map(|(at, rule, in_range)| witness(model, &graph, mask, owners, at, rule, in_range).err())
         .collect();
     if !failed.is_empty() {
@@ -575,7 +613,7 @@ fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Res
                     Check::Fires(s) => match findings.fired[*s] {
                         Some((at, rule)) => diagnostic
                             .note(format!("rule `{}` fires", model.schemas[*s].name))
-                            .note(format!("{} -> {}", trace(model, &graph, at), model.rule_label(rule))),
+                            .note(trace_and(model, &graph, at, Some(rule))),
                         None => diagnostic.note(format!("rule `{}` never fires in a play from `start`", model.schemas[*s].name)),
                     },
                     _ => diagnostic,
@@ -588,16 +626,20 @@ fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Res
 
     // One report per written effect, not per grounded rule instance.
     let mut reported = HashSet::new();
-    for (rule, hit) in findings.range_hits.iter().enumerate() {
-        let Some((at, error)) = hit else {
+    for (rule, hit) in findings.faults.iter().enumerate() {
+        let Some((at, fault)) = hit else {
             continue;
         };
 
-        if !reported.insert((model.rules[rule].schema, error.span.start)) {
+        if !reported.insert((model.rules[rule].schema, fault.span.start)) {
             continue;
         }
 
-        diagnostics.push(error.diagnostic(model).note(format!("{} -> {}", trace(model, &graph, *at), model.rule_label(rule))).note(describe(*at)));
+        diagnostics.push(fault.diagnostic(Some(model)).note(trace_and(model, &graph, *at, Some(rule))).note(describe(*at)));
+    }
+
+    for (at, fault) in findings.judging_faults.values() {
+        diagnostics.push(fault.diagnostic(Some(model)).note(trace(model, &graph, *at)).note(describe(*at)));
     }
 
     if graph.truncated.is_none() {
@@ -625,6 +667,8 @@ fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Res
         states: graph.states.len(),
         reached: reached.iter().map(|&e| model.endings[e].name.clone()).collect(),
         end_states: reached.iter().map(|&e| findings.end_states[e].as_ref().map_or(0, States::len)).collect(),
+        // After a search that stopped early the ranges could still grow.
+        prints: reached.iter().map(|&e| if graph.truncated.is_none() { findings.report.ranges(model, e) } else { Vec::new() }).collect(),
     };
 
     Ok((diagnostics, summary))
@@ -773,34 +817,44 @@ fn counter_cost(model: &Model, graph: &Graph, threads: usize) -> Option<Diagnost
     Some(diagnostic.note("states that differ only in how often a rule fired are searched apart; if no check needs that, drop the `limit`"))
 }
 
-// Marks every variable the codes look at.
-fn mark<'a>(codes: impl Iterator<Item = &'a Code>, read: &mut Bits) {
-    codes.flat_map(Code::reads).for_each(|variable| read.insert(variable));
+// Marks every variable the codes look at; the places after the variables are local consts.
+fn mark<'a>(model: &Model, codes: impl Iterator<Item = &'a Code>, read: &mut Bits) {
+    codes.flat_map(Code::reads).filter(|&variable| variable < model.variables.len()).for_each(|variable| read.insert(variable));
 }
 
 // The condition of a rule, and every number and condition in its effects.
-fn rule_codes(rule: &Rule) -> impl Iterator<Item = &Code> {
-    std::iter::once(&rule.condition).chain(rule.changes.iter().filter_map(|change| match change {
-        Change::Add { amount: code, .. } | Change::Set { value: code, .. } | Change::Unless(code, _) => Some(code),
-        Change::Move(_) | Change::Skip(_) => None,
-    }))
+// The search needs what a rule prints only if working it out can fail.
+fn rule_codes(rule: &Rule, prints: bool) -> impl Iterator<Item = &Code> {
+    std::iter::once(&rule.condition).chain(rule.changes.iter().flat_map(change_codes).filter(move |(code, printed)| prints || !printed || code.places.is_some()).map(|(code, _)| code))
 }
 
-// The conditions of endings and asserts.
+// Each number and condition in an effect, and whether it is only printed.
+fn change_codes(change: &Change) -> impl Iterator<Item = (&Code, bool)> {
+    let (code, parts): (Option<&Code>, &[Part]) = match change {
+        Change::Update { amount: code, .. } | Change::Set { value: code, .. } | Change::Unless(code, _) | Change::Keep(_, code) => (Some(code), &[]),
+        Change::Print(parts) => (None, parts),
+        Change::Move(_) | Change::Skip(_) => (None, &[]),
+    };
+    let printed = parts.iter().filter_map(|part| if let Part::Value(code, _) = part { Some((code, true)) } else { None });
+    code.map(|code| (code, false)).into_iter().chain(printed)
+}
+
+// The conditions of endings and asserts, and what endings print.
 fn judging(model: &Model) -> impl Iterator<Item = &Code> {
-    model.endings.iter().map(|e| &e.condition).chain(&model.always).chain(&model.sometimes)
+    let reports = model.endings.iter().flat_map(|e| &e.report).flat_map(change_codes).map(|(code, _)| code);
+    model.endings.iter().map(|e| &e.condition).chain(&model.always).chain(&model.sometimes).chain(reports)
 }
 
 // Which variables rules, endings and asserts read; a counter's own `limit` does not count.
-fn reads(model: &Model) -> Bits {
+fn reads(model: &Model, prints: bool) -> Bits {
     let mut read = Bits::new(model.variables.len());
-    mark(model.rules.iter().flat_map(rule_codes).chain(judging(model)), &mut read);
+    mark(model, model.rules.iter().flat_map(|rule| rule_codes(rule, prints)).chain(judging(model)), &mut read);
     read
 }
 
-// Variables that nothing reads: no condition, effect amount, ending or assert looks at them.
+// Variables that nothing reads: no condition, effect amount, ending, assert or `print` looks at them.
 fn unread(model: &Model) -> Vec<Diagnostic> {
-    let read = reads(model);
+    let read = reads(model, true);
 
     // An indexed declaration counts as read if any of its instances is.
     let mut read_declarations = HashSet::new();
@@ -838,9 +892,9 @@ fn explain_unreachable(model: &Model, graph: &Graph, ends: &[usize], ending: usi
         return vec![Diagnostic::information("no play from `start` ever ends", target.span.clone(), "nothing to reach")];
     }
 
-    let holds_at = |state: usize| target.condition.holds(&graph.states.get(state));
+    let holds_at = |state: usize| target.condition.holds(&graph.states.get(state)).unwrap_or(false);
     if let Some(&shadowed) = ends.iter().find(|&&s| holds_at(s)) {
-        let winner = model.ending(&graph.states.get(shadowed)).unwrap_or(ending);
+        let winner = model.ending(&graph.states.get(shadowed)).ok().flatten().unwrap_or(ending);
         return vec![
             Diagnostic::hint(format!("ending `{}` always matches first", model.endings[winner].name), model.endings[winner].span.clone(), "earlier ending")
                 .note(format!("move `{}` above it, or narrow its condition", target.name)),
@@ -854,7 +908,7 @@ fn explain_unreachable(model: &Model, graph: &Graph, ends: &[usize], ending: usi
     let never: Vec<Diagnostic> = target
         .parts
         .iter()
-        .filter(|(_, part)| !ends.iter().any(|&s| part.holds(&graph.states.get(s))))
+        .filter(|(_, part)| !ends.iter().any(|&s| part.holds(&graph.states.get(s)).unwrap_or(false)))
         .map(|(span, _)| Diagnostic::information("this part never holds when a play from `start` ends", span.clone(), "never true at an end of play"))
         .collect();
 

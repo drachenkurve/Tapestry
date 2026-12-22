@@ -1,312 +1,107 @@
-use std::ops::Range;
-
 use crate::diagnostic::Diagnostic;
-use crate::lexer::{Token, TokenKind, describe};
-
-pub type Span = Range<usize>;
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Operator {
-    Equal,
-    NotEqual,
-    GreaterOrEqual,
-    LessOrEqual,
-    Greater,
-    Less,
-}
-
-impl Operator {
-    pub fn evaluate(self, a: i64, b: i64) -> bool {
-        match self {
-            Operator::Equal => a == b,
-            Operator::NotEqual => a != b,
-            Operator::GreaterOrEqual => a >= b,
-            Operator::LessOrEqual => a <= b,
-            Operator::Greater => a > b,
-            Operator::Less => a < b,
-        }
-    }
-
-    // The operator that says the same with the two sides swapped.
-    pub fn mirrored(self) -> Self {
-        match self {
-            Operator::Equal | Operator::NotEqual => self,
-            Operator::GreaterOrEqual => Operator::LessOrEqual,
-            Operator::LessOrEqual => Operator::GreaterOrEqual,
-            Operator::Greater => Operator::Less,
-            Operator::Less => Operator::Greater,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct Name {
-    pub text: String,
-    pub span: Span,
-}
-
-// `name`, `name[a, b]` for an indexed variable, `name(a, b)` for a const or a rule, and `stage::rule` inside `times` and `fires`.
-#[derive(Debug, Clone)]
-pub struct Reference {
-    pub stage: Option<Name>,
-    pub name: Name,
-    pub arguments: Vec<Name>,
-    // The arguments were written in `[ ]`.
-    pub indexed: bool,
-    pub span: Span,
-}
-
-impl Reference {
-    // The built-in `stage`: the stage the play is in, available everywhere like `this` in C++.
-    pub fn is_stage(&self) -> bool {
-        self.stage.is_none() && self.name.text == STAGE
-    }
-}
-
-// `동료 x`: a parameter of a rule or const, or the variable of `all`, `any`, `count`, `sum` and `for`.
-#[derive(Debug, Clone)]
-pub struct Parameter {
-    pub type_name: Name,
-    pub name: Name,
-}
-
-// One addend of a numeric expression.
-#[derive(Debug, Clone)]
-pub enum Term {
-    Integer(i64),
-    // A variable, a const, or an enum constant or parameter; grounding checks the types.
-    Name(Reference),
-    Times(Reference),
-    // The body is an expression of the tree.
-    Count(Parameter, usize),
-    // The body is a numeric of the tree.
-    Sum(Parameter, usize),
-}
-
-// Terms added or subtracted left to right: `돈 + 2 - 월세`.
-#[derive(Debug, Clone)]
-pub struct Numeric {
-    pub terms: Vec<(i64, Term)>,
-    pub span: Span,
-}
-
-impl Numeric {
-    // The single name this numeric is made of, if it is nothing else.
-    pub fn as_name(&self) -> Option<&Reference> {
-        match self.terms.as_slice() {
-            [(1, Term::Name(reference))] => Some(reference),
-            _ => None,
-        }
-    }
-}
-
-// Everything that can hold more of itself, each part named by its place here.
-// Parts in place of boxes: nothing that walks, copies or drops a story has to recurse, however deep it nests.
-#[derive(Debug, Default)]
-pub struct Tree {
-    pub expressions: Vec<Expression>,
-    pub numerics: Vec<Numeric>,
-    pub statements: Vec<Statement>,
-    pub assertions: Vec<Assertion>,
-}
-
-#[derive(Debug, Clone)]
-pub enum Expression {
-    // A single name, which grounding reads as whatever it was declared as.
-    Atom(Reference),
-    // A numeric expression that is more than a single name, such as `캡 + 3`.
-    Value(Numeric),
-    Compare(Numeric, Operator, Numeric),
-    Stage(bool, Name),
-    Not(usize),
-    And(Vec<usize>),
-    Or(Vec<usize>),
-    Quantified(bool, Parameter, usize),
-}
-
-#[derive(Debug, Clone)]
-pub enum Assignment {
-    // `x = value`: a bool, an int or an enum constant.
-    Set(usize),
-    // `x += n`, or `x -= n`, which the parser turns into adding `-n`.
-    Add(Numeric),
-}
-
-#[derive(Debug, Clone)]
-pub enum Statement {
-    // `stage = name;`: the play goes on in that stage; the statements after it still run.
-    Move(Name),
-    Assign(Reference, Assignment, Span),
-    If(usize, Vec<usize>, Vec<usize>),
-    // `for (T x) { ... }`: the block once per constant.
-    For(Parameter, Vec<usize>),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum RuleKind {
-    Normal,
-    // Fires only when no ordinary rule of the stage applies.
-    Default,
-    // A choice the player can also decline; either way it is decided once.
-    Offer,
-}
-
-#[derive(Debug, Clone)]
-pub struct Rule {
-    pub name: Name,
-    pub parameters: Vec<Parameter>,
-    // Fires at most this many times.
-    pub limit: Option<Numeric>,
-    pub weight: Option<Numeric>,
-    pub kind: RuleKind,
-    pub condition: Option<usize>,
-    pub statements: Vec<usize>,
-}
-
-// A variable's type together with its start value.
-#[derive(Debug, Clone)]
-pub enum VariableKind {
-    Bool(usize),
-    Int { min: Numeric, max: Numeric, initial: Numeric, clamp: bool },
-    // `동료 동행 = 도그미트;`: the enum's name and one of its constants.
-    Enum { type_name: Name, initial: Name },
-}
-
-// `bool 떠남[동료] = false;`, `clamp int(0..30) 캡 = 5;` or `동료 동행 = 도그미트;`.
-#[derive(Debug, Clone)]
-pub struct VariableDeclaration {
-    pub name: Name,
-    pub indices: Vec<Name>,
-    pub kind: VariableKind,
-    pub initial_span: Span,
-}
-
-// The body decides the type: `const bool` has a condition, `const int` a number.
-#[derive(Debug, Clone)]
-pub enum ConstBody {
-    Condition(usize),
-    Number(Numeric),
-}
-
-// `const int 월세 = 3;` or `const bool 친함(동료 x) = 호감[x] >= 2;`.
-#[derive(Debug, Clone)]
-pub struct ConstDeclaration {
-    pub name: Name,
-    pub parameters: Vec<Parameter>,
-    pub body: ConstBody,
-}
-
-#[derive(Debug, Clone)]
-pub enum Item {
-    Enum(Name, Vec<Name>),
-    Variable(VariableDeclaration),
-    Const(ConstDeclaration),
-    Start(Name),
-    Stage(Name, Vec<Rule>),
-    // The parts are the top-level `&&` pieces with their spans, used to explain an unreachable ending.
-    Ending(Name, Option<usize>, Vec<(Span, usize)>),
-    Assert(Name, usize),
-    Checkpoint(Name, Vec<usize>),
-    Import(String, Span),
-}
-
-// A claim about the whole search, checked after it ends.
-#[derive(Debug, Clone)]
-pub enum Assertion {
-    // The condition holds in every reachable state.
-    Always(usize),
-    // Some state reached from `start` satisfies the condition.
-    Sometimes(usize),
-    // Some play from `start` ends in this ending.
-    Reachable(Reference),
-    // Some play from `start` fires this rule.
-    Fires(Reference),
-    Not(usize),
-    And(Vec<usize>),
-    Or(Vec<usize>),
-}
-
-// Which type a variable declaration starts with.
-enum Declared {
-    Bool,
-    Int { min: Numeric, max: Numeric, clamp: bool },
-    Enum(Name),
-}
+use crate::lexer::{CLOSE_TEXT, OPEN_TEXT, Token, TokenKind, describe};
+use crate::syntax::{
+    Arithmetic, Brackets, ConstDeclaration, Expression, ExpressionKind, Fold, FunctionDeclaration, Item, ItemKind, MATH, Name, Operator, Parameter, Path, Piece,
+    Reference, Rule, RuleKind, STAGE, Span, Statement, Tree, VariableDeclaration, VariableKind,
+};
 
 // Items, whose parts go in `tree`, plus the spans of every word that was read as a keyword, for highlighting.
 pub fn parse(tokens: Vec<Token>, tree: &mut Tree) -> Result<(Vec<Item>, Vec<Span>), Diagnostic> {
-    let mut parser = Parser { tokens, position: 0, keywords: Vec::new(), tree };
+    let mut parser = Parser { tokens, position: 0, keywords: Vec::new(), claims: false, math: None, tree };
     let items = parser.file()?;
     Ok((items, parser.keywords))
 }
 
 const DECLARATION_WORDS: [&str; 11] = ["import", "enum", "bool", "int", "clamp", "const", "start", "stage", "ending", "assert", "checkpoint"];
 
-const DECLARATIONS: &str = "`import`, `enum`, `bool`, `int`, `clamp int`, an enum name, `const`, `start`, `stage`, `ending`, `assert` or `checkpoint`";
+const DECLARATIONS: &str = "`import`, `export`, `enum`, `bool`, `int`, `clamp int`, an enum name, `const`, `start`, `stage`, `ending`, `assert` or `checkpoint`";
 
-// The one reserved word.
-pub const STAGE: &str = "stage";
+const BRACKETS: [(&str, Brackets, &str); 2] = [("[", Brackets::Square, "]"), ("(", Brackets::Round, ")")];
+
+const FOLDS: [(&str, Fold); 6] = [("all", Fold::All), ("any", Fold::Any), ("count", Fold::Count), ("sum", Fold::Sum), ("min", Fold::Min), ("max", Fold::Max)];
+
+const CLAIMS: [(&str, Function); 4] = [("always", Function::Always), ("sometimes", Function::Sometimes), ("reachable", Function::Reachable), ("fires", Function::Fires)];
+
+const ASSIGNMENTS: [(&str, Option<Arithmetic>); 6] = [
+    ("=", None),
+    ("+=", Some(Arithmetic::Add)),
+    ("-=", Some(Arithmetic::Subtract)),
+    ("*=", Some(Arithmetic::Multiply)),
+    ("/=", Some(Arithmetic::Divide)),
+    ("%=", Some(Arithmetic::Remainder)),
+];
 
 struct Parser<'t> {
     tokens: Vec<Token>,
     position: usize,
     keywords: Vec<Span>,
+    // Whether `always(...)` and the like can stand here.
+    claims: bool,
+    // Where a function of `math` is called first.
+    math: Option<Span>,
     tree: &'t mut Tree,
 }
 
-// A part of an expression to read.
-enum Goal {
-    // `a && b || c`.
-    Expression,
-    // An operand with an optional comparison.
-    Comparison,
-    // What `!`, `all`, `any` and `count` apply to: one name, number or `( )`, with more of them in front if need be.
-    // It ends before any `+` or comparison.
-    Operand,
-    // `a + b - 3`.
-    Numeric,
-    // One term as a numeric of its own.
-    Single,
-    // This many times one term, which may have a `-` in front.
-    Term(i64),
+// What stands between two operands.
+#[derive(Clone, Copy)]
+enum Infix {
+    Or,
+    And,
+    Compare(Operator),
+    Arithmetic(Arithmetic),
 }
 
-// A part that was read.
-enum Part {
-    // With its top-level `&&` parts and their spans, when there is no `||`.
-    Expression(usize, Vec<(Span, usize)>),
-    Numeric(Numeric),
-    // A parenthesized numeric gives all of its terms.
-    Terms(Vec<(i64, Term)>),
+impl Infix {
+    // How tightly it binds, as in C#.
+    fn level(self) -> u8 {
+        match self {
+            Infix::Or => 1,
+            Infix::And => 2,
+            Infix::Compare(Operator::Equal | Operator::NotEqual) => 3,
+            Infix::Compare(_) => 4,
+            Infix::Arithmetic(Arithmetic::Add | Arithmetic::Subtract) => 5,
+            Infix::Arithmetic(_) => 6,
+        }
+    }
 }
 
-// A part that was started and waits for one inside it.
-enum Open {
-    Expression { alternatives: Vec<usize>, parts: Vec<(Span, usize)>, start: usize },
-    // The operand a comparison may start with.
-    First { start: usize },
-    Comparison { start: usize, left: Option<(Numeric, Operator)> },
+// What stands in front of an operand and binds tighter than anything between two.
+enum Prefix {
+    Negate,
     Not,
-    Quantified(bool, Parameter),
-    Parentheses,
-    // A numeric that is an operand.
-    Plain,
-    Numeric { start: usize, terms: Vec<(i64, Term)>, sign: i64 },
-    Single { start: usize },
-    NumericParentheses(i64),
-    Count(i64, Parameter),
-    Sum(i64, Parameter),
+    Fold(Fold, Parameter),
 }
 
-enum Next {
-    Read(Goal),
-    Done(Part),
+// The built-in functions.
+#[derive(Clone, Copy, PartialEq)]
+enum Function {
+    Min,
+    Max,
+    Clamp,
+    Times,
+    Always,
+    Sometimes,
+    Reachable,
+    Fires,
 }
+
+// A part of an expression that was started and waits for its operands.
+enum Open {
+    Prefix(Prefix, usize),
+    Infix(Infix),
+    Group(usize),
+    // The arguments of a name or of a function, which are the operands from this one on.
+    Arguments { path: Path, brackets: Brackets, first: usize },
+    Call { function: Function, start: usize, first: usize },
+}
+
+// An operand that was read, and whether it is a row of `&&` or `||` that can still grow.
+type Operand = (usize, bool);
 
 // A block that was started, for the statement it belongs to.
 enum Block {
     Whole,
-    For(Parameter),
+    Foreach(Parameter),
     Then(usize),
     Else(usize, Vec<usize>),
     // `else if`: the statement that follows is all there is in the block.
@@ -364,6 +159,19 @@ impl Parser<'_> {
         hit
     }
 
+    // Whether `(T x)` stands there; `T` may have modules in front.
+    fn is_binder_at(&self, mut n: usize) -> bool {
+        if !self.is_symbol_at(n, "(") || !self.is_name_at(n + 1) {
+            return false;
+        }
+
+        while self.is_symbol_at(n + 2, ".") && self.is_name_at(n + 3) {
+            n += 2;
+        }
+
+        self.is_name_at(n + 2) && self.is_symbol_at(n + 3, ")")
+    }
+
     // Every keyword but `stage` is contextual: the word here is that keyword only where what follows fits its grammar.
     // Otherwise it is a name, so such a keyword can also name a variable, a stage or a rule.
     fn is_keyword(&self, word: &str) -> bool {
@@ -372,10 +180,12 @@ impl Parser<'_> {
         }
 
         match word {
-            "all" | "any" | "count" | "sum" | "for" => self.is_symbol_at(1, "(") && self.is_name_at(2) && self.is_name_at(3) && self.is_symbol_at(4, ")"),
-            "if" | "times" => self.is_symbol_at(1, "("),
+            "all" | "any" | "count" | "sum" | "min" | "max" | "foreach" => self.is_binder_at(1),
+            "if" | "print" | "times" | "always" | "sometimes" | "reachable" | "fires" => self.is_symbol_at(1, "("),
             "default" | "offer" => self.is_word_at(1, "rule"),
-            // The rest only appear where no name could: `rule`, `limit`, `weight`, `requires`, `else` and the assert words.
+            "return" => !self.is_symbol_at(1, "[") && !self.is_symbol_at(1, ".") && !ASSIGNMENTS.iter().any(|(symbol, _)| self.is_symbol_at(1, symbol)),
+            "const" => self.is_word_at(1, "int") || self.is_word_at(1, "bool"),
+            // The rest only appear where no name could: `rule`, `limit`, `weight`, `when` and `else`.
             _ => true,
         }
     }
@@ -428,6 +238,17 @@ impl Parser<'_> {
         Err(self.unexpected("a name"))
     }
 
+    // `module.name`.
+    fn path(&mut self) -> Result<Path, Diagnostic> {
+        let mut path = Path { around: Vec::new(), name: self.name()? };
+        while self.eat_symbol(".") {
+            let name = self.name()?;
+            path.around.push(std::mem::replace(&mut path.name, name));
+        }
+
+        Ok(path)
+    }
+
     // Comma list up to the closing symbol, after the opening one was eaten.
     fn list<T>(&mut self, close: &str, mut item: impl FnMut(&mut Self) -> Result<T, Diagnostic>) -> Result<Vec<T>, Diagnostic> {
         let mut out = vec![item(self)?];
@@ -439,11 +260,15 @@ impl Parser<'_> {
         Ok(out)
     }
 
-    // `동료 x`.
+    // `동료 x` or `int x`.
     fn parameter(&mut self) -> Result<Parameter, Diagnostic> {
-        let type_name = self.name()?;
-        let name = self.name()?;
-        Ok(Parameter { type_name, name })
+        let type_name = if self.is_word_at(0, "int") {
+            self.keyword();
+            None
+        } else {
+            Some(self.path()?)
+        };
+        Ok(Parameter { type_name, name: self.name()? })
     }
 
     // `word(T x)` after `is_keyword(word)` was checked.
@@ -463,41 +288,14 @@ impl Parser<'_> {
         Ok(Vec::new())
     }
 
-    fn reference(&mut self) -> Result<Reference, Diagnostic> {
-        let start = self.span().start;
-        if self.is_word_at(0, STAGE) {
-            self.keywords.push(self.span());
-            let name = self.word()?;
-            return Ok(Reference { stage: None, span: name.span.clone(), name, arguments: Vec::new(), indexed: false });
-        }
-
-        let first = self.name()?;
-        let (stage, name) = if self.is_symbol("::") && self.is_name_at(1) {
-            self.advance();
-            (Some(first), self.name()?)
-        } else {
-            (None, first)
-        };
-
-        let (arguments, indexed) = if self.eat_symbol("[") {
-            (self.list("]", Self::name)?, true)
-        } else if self.eat_symbol("(") {
-            (self.list(")", Self::name)?, false)
-        } else {
-            (Vec::new(), false)
-        };
-
-        Ok(Reference { stage, name, arguments, indexed, span: start..self.previous_end() })
-    }
-
     fn semicolon(&mut self) -> Result<(), Diagnostic> {
         self.expect_symbol(";")
     }
 
     // `= value`, required on every variable and const.
-    fn initializer(&mut self, name: &Name, example: &str) -> Result<(), Diagnostic> {
+    fn initializer(&mut self, name: &Name, example: &str) -> Result<usize, Diagnostic> {
         if self.eat_symbol("=") {
-            return Ok(());
+            return self.expression();
         }
 
         Err(Diagnostic::error(format!("start value of `{}` is required", name.text), self.span(), "expected `=` here").note(format!("for example `{example}`")))
@@ -505,149 +303,178 @@ impl Parser<'_> {
 
     fn file(&mut self) -> Result<Vec<Item>, Diagnostic> {
         let mut items = Vec::new();
-        loop {
-            let token = self.advance();
-            let word = match &token.kind {
-                TokenKind::End => break,
-                TokenKind::Word(word) => word.as_str(),
-                _ => "",
-            };
-
-            if DECLARATION_WORDS.contains(&word) {
-                self.keywords.push(token.span.clone());
+        while !matches!(self.peek(), TokenKind::End) {
+            // `export` in front of a word is the specifier; an enum called `export` would need one in between.
+            let specifier = (self.is_word_at(0, "export") && self.is_name_at(1)).then(|| self.span());
+            if specifier.is_some() {
+                self.keyword();
             }
 
-            let item = match word {
-                "import" => {
-                    let TokenKind::Quoted(path) = self.peek().clone() else {
-                        return Err(self.unexpected("a quoted file path"));
-                    };
+            let word = if let TokenKind::Word(word) = self.peek() { word.clone() } else { String::new() };
+            if let Some(span) = &specifier
+                && ["import", "start", "assert", "checkpoint"].contains(&word.as_str())
+            {
+                return Err(Diagnostic::error(format!("`{word}` cannot be exported"), span.clone(), "here").note("no other file can name it"));
+            }
 
-                    let span = self.advance().span;
-                    self.semicolon()?;
-                    Item::Import(path, span)
-                }
-                "enum" => {
-                    let name = self.name()?;
-                    self.expect_symbol("{")?;
-                    let mut constants = vec![self.name()?];
-                    while self.eat_symbol(",") && !self.is_symbol("}") {
-                        constants.push(self.name()?);
-                    }
+            let kind = self.declaration(&word)?;
+            items.push(Item { exported: specifier.is_some(), kind });
+        }
 
-                    self.expect_symbol("}")?;
-                    Item::Enum(name, constants)
-                }
-                "bool" => Item::Variable(self.variable(Declared::Bool)?),
-                "int" | "clamp" => {
-                    let clamp = word == "clamp";
-                    if clamp && !self.eat_keyword("int") {
-                        return Err(self.unexpected("`int` after `clamp`"));
-                    }
-
-                    self.expect_symbol("(")?;
-                    let min = self.numeric()?;
-                    self.expect_symbol("..")?;
-                    let max = self.numeric()?;
-                    self.expect_symbol(")")?;
-                    Item::Variable(self.variable(Declared::Int { min, max, clamp })?)
-                }
-                "const" => Item::Const(self.constant()?),
-                "start" => {
-                    let name = self.name()?;
-                    self.semicolon()?;
-                    Item::Start(name)
-                }
-                "stage" => {
-                    let name = self.name()?;
-                    self.expect_symbol("{")?;
-                    let mut rules = Vec::new();
-                    while !self.eat_symbol("}") {
-                        let mut kind = RuleKind::Normal;
-                        for (word, k) in [("default", RuleKind::Default), ("offer", RuleKind::Offer)] {
-                            if self.eat_keyword(word) {
-                                kind = k;
-                            }
-                        }
-
-                        if !self.eat_keyword("rule") {
-                            return Err(self.unexpected("`rule`, `default rule`, `offer rule` or `}`"));
-                        }
-
-                        rules.push(self.rule(kind)?);
-                    }
-
-                    Item::Stage(name, rules)
-                }
-                "ending" => {
-                    let name = self.name()?;
-                    let item = if self.eat_keyword("requires") {
-                        let (condition, parts) = self.expression_with_parts()?;
-                        Item::Ending(name, Some(condition), parts)
-                    } else {
-                        Item::Ending(name, None, Vec::new())
-                    };
-
-                    self.semicolon()?;
-                    item
-                }
-                "assert" => {
-                    let name = self.name()?;
-                    self.expect_symbol(":")?;
-                    let assertion = self.assertion()?;
-                    self.semicolon()?;
-                    Item::Assert(name, assertion)
-                }
-                "checkpoint" => {
-                    let name = self.name()?;
-                    Item::Checkpoint(name, self.block()?)
-                }
-                // `동료 동행 = 도그미트;`: a declaration that starts with an enum name.
-                _ if matches!(token.kind, TokenKind::Word(_)) && self.is_name_at(0) => {
-                    let type_name = Name { text: word.to_string(), span: token.span.clone() };
-                    Item::Variable(self.variable(Declared::Enum(type_name))?)
-                }
-                _ => {
-                    return Err(Diagnostic::error(format!("expected a declaration, found {}", describe(&token.kind)), token.span, "here")
-                        .note(format!("declarations start with {DECLARATIONS}")));
-                }
-            };
-
-            items.push(item);
+        let imports_math = items.iter().any(|item| matches!(&item.kind, ItemKind::Import(path) if path.alone() == Some(MATH)));
+        if let Some(span) = self.math.take_if(|_| !imports_math) {
+            return Err(Diagnostic::error("`math` is not imported in this file", span, "here").note("add `import math;`"));
         }
 
         Ok(items)
     }
 
-    // The rest of a variable declaration, after its type.
-    fn variable(&mut self, declared: Declared) -> Result<VariableDeclaration, Diagnostic> {
-        let name = self.name()?;
-        let indices = if self.eat_symbol("[") { self.list("]", Self::name)? } else { Vec::new() };
-        let example = match &declared {
-            Declared::Bool => format!("bool {} = false;", name.text),
-            Declared::Int { .. } => format!("int(0..10) {} = 0;", name.text),
-            Declared::Enum(type_name) => format!("{} {} = <constant>;", type_name.text, name.text),
-        };
+    // One declaration, which starts with this word.
+    fn declaration(&mut self, word: &str) -> Result<ItemKind, Diagnostic> {
+        if !DECLARATION_WORDS.contains(&word) {
+            // `동료 동행 = 도그미트;`: a declaration that starts with an enum name.
+            if self.is_name_at(0) && (self.is_name_at(1) || self.is_symbol_at(1, ".")) {
+                let type_name = self.path()?;
+                return self.variable(VariableKind::Enum(type_name));
+            }
 
-        self.initializer(&name, &example)?;
-        let start = self.span().start;
-        let (kind, initial_span) = match declared {
-            Declared::Bool => {
-                if self.is_word_at(0, "true") || self.is_word_at(0, "false") {
-                    self.keywords.push(self.span());
+            return Err(self.unexpected("a declaration").note(format!("declarations start with {DECLARATIONS}")));
+        }
+
+        self.keyword();
+        Ok(match word {
+            "import" => {
+                let path = self.path()?;
+                self.semicolon()?;
+                ItemKind::Import(path)
+            }
+            "enum" => {
+                let name = self.name()?;
+                self.expect_symbol("{")?;
+                let mut constants = vec![self.name()?];
+                while self.eat_symbol(",") && !self.is_symbol("}") {
+                    constants.push(self.name()?);
                 }
 
-                (VariableKind::Bool(self.expression()?), start..self.previous_end())
+                self.expect_symbol("}")?;
+                ItemKind::Enum(name, constants)
             }
-            Declared::Int { min, max, clamp } => (VariableKind::Int { min, max, initial: self.numeric()?, clamp }, start..self.previous_end()),
-            Declared::Enum(type_name) => (VariableKind::Enum { type_name, initial: self.name()? }, start..self.previous_end()),
-        };
+            "bool" if self.is_name_at(0) && self.is_symbol_at(1, "(") => ItemKind::Function(self.function(true)?),
+            "int" if self.is_name_at(0) && self.is_symbol_at(1, "(") => ItemKind::Function(self.function(false)?),
+            "bool" => self.variable(VariableKind::Bool)?,
+            "int" | "clamp" => {
+                let clamp = word == "clamp";
+                if clamp && !self.eat_keyword("int") {
+                    return Err(self.unexpected("`int` after `clamp`"));
+                }
 
-        self.semicolon()?;
-        Ok(VariableDeclaration { name, indices, kind, initial_span })
+                self.expect_symbol("[")?;
+                let min = self.expression()?;
+                self.expect_symbol(",")?;
+                let max = self.expression()?;
+                self.expect_symbol("]")?;
+                self.variable(VariableKind::Int { min, max, clamp })?
+            }
+            "const" => ItemKind::Const(self.constant()?),
+            "start" => {
+                let path = self.path()?;
+                self.semicolon()?;
+                ItemKind::Start(path)
+            }
+            "stage" => {
+                let name = self.name()?;
+                self.expect_symbol("{")?;
+                let mut rules = Vec::new();
+                while !self.eat_symbol("}") {
+                    let mut kind = RuleKind::Normal;
+                    for (word, k) in [("default", RuleKind::Default), ("offer", RuleKind::Offer)] {
+                        if self.eat_keyword(word) {
+                            kind = k;
+                        }
+                    }
+
+                    if !self.eat_keyword("rule") {
+                        return Err(self.unexpected("`rule`, `default rule`, `offer rule` or `}`"));
+                    }
+
+                    rules.push(self.rule(kind)?);
+                }
+
+                ItemKind::Stage(name, rules)
+            }
+            "ending" => {
+                let name = self.name()?;
+                let condition = if self.eat_keyword("when") { Some(self.expression()?) } else { None };
+                let statements = if self.is_symbol("{") {
+                    self.block()?
+                } else {
+                    self.semicolon()?;
+                    Vec::new()
+                };
+                ItemKind::Ending(name, condition, statements)
+            }
+            "assert" => {
+                // `assert always(...)`: without this, the claim would be read as the name.
+                if self.is_symbol_at(1, "(") && CLAIMS.iter().any(|(word, _)| self.is_word_at(0, word)) {
+                    return Err(self.unexpected("a name for the assert").note("for example `assert solvent always(caps > 0);`"));
+                }
+
+                let name = self.name()?;
+                self.claims = true;
+                let claim = self.expression()?;
+                self.claims = false;
+                self.semicolon()?;
+                ItemKind::Assert(name, claim)
+            }
+            _ => {
+                let name = self.name()?;
+                ItemKind::Checkpoint(name, self.block()?)
+            }
+        })
     }
 
-    // `const bool name(T x) = condition;` or `const int name = numeric;`.
+    // The rest of a variable declaration, after its type.
+    fn variable(&mut self, kind: VariableKind) -> Result<ItemKind, Diagnostic> {
+        let name = self.name()?;
+        let indices = if self.eat_symbol("[") { self.list("]", Self::path)? } else { Vec::new() };
+        let example = match &kind {
+            VariableKind::Bool => format!("bool {} = false;", name.text),
+            VariableKind::Int { .. } => format!("int[0, 10] {} = 0;", name.text),
+            VariableKind::Enum(type_name) => format!("{} {} = <constant>;", type_name.name.text, name.text),
+        };
+
+        let initial = self.initializer(&name, &example)?;
+        self.semicolon()?;
+        Ok(ItemKind::Variable(VariableDeclaration { name, indices, kind, initial }))
+    }
+
+    // `bool name(T x) { statements }`, after its type.
+    fn function(&mut self, is_bool: bool) -> Result<FunctionDeclaration, Diagnostic> {
+        let name = self.name()?;
+        self.expect_symbol("(")?;
+        let parameters = if self.eat_symbol(")") { Vec::new() } else { self.list(")", Self::parameter)? };
+        let (start, first) = (self.span().start, self.tree.statements.len());
+        let statements = self.block()?;
+
+        // Whether each statement always ends in a `return`; what is inside a statement stands before it.
+        let mut returns: Vec<bool> = Vec::new();
+        let any = |block: &[usize], returns: &[bool]| block.iter().any(|statement| returns[statement - first]);
+        for statement in &self.tree.statements[first..] {
+            returns.push(match statement {
+                Statement::Return(..) => true,
+                Statement::If(_, then, otherwise) => any(then, &returns) && any(otherwise, &returns),
+                _ => false,
+            });
+        }
+
+        if !any(&statements, &returns) {
+            return Err(Diagnostic::error(format!("function `{}` can end without a `return`", name.text), name.span, "here").note("every way through its block has to reach a `return`"));
+        }
+
+        Ok(FunctionDeclaration { name, parameters, is_bool, statements, block: start..self.previous_end() })
+    }
+
+    // `const bool name = condition;` or `const int name = number;`, after the `const`.
     fn constant(&mut self) -> Result<ConstDeclaration, Diagnostic> {
         let is_bool = self.eat_keyword("bool");
         if !is_bool && !self.eat_keyword("int") {
@@ -655,32 +482,33 @@ impl Parser<'_> {
         }
 
         let name = self.name()?;
-        let parameters = self.optional_parameters()?;
-        let example = if is_bool { format!("const bool {} = x && y;", name.text) } else { format!("const int {} = 3;", name.text) };
-        self.initializer(&name, &example)?;
-        let body = if is_bool { ConstBody::Condition(self.expression()?) } else { ConstBody::Number(self.numeric()?) };
+        if self.is_symbol("(") {
+            let word = if is_bool { "bool" } else { "int" };
+            return Err(Diagnostic::error("a `const` takes no parameters", self.span(), "here").note(format!("write a function outside the stages: `{word} {}(...) {{ return ...; }}`", name.text)));
+        }
+
+        let example = if is_bool { format!("const bool {} = true;", name.text) } else { format!("const int {} = 3;", name.text) };
+        let body = self.initializer(&name, &example)?;
         self.semicolon()?;
-        Ok(ConstDeclaration { name, parameters, body })
+        Ok(ConstDeclaration { name, is_bool, body })
     }
 
-    // `rule name(T x) limit N weight N requires condition { statements }`.
+    // `rule name(T x) limit N weight N when condition { statements }`.
     fn rule(&mut self, kind: RuleKind) -> Result<Rule, Diagnostic> {
         let name = self.name()?;
         let parameters = self.optional_parameters()?;
         let (mut limit, mut weight) = (None, None);
         loop {
-            if self.is_keyword("limit") && limit.is_none() {
-                self.keyword();
-                limit = Some(self.numeric()?);
-            } else if self.is_keyword("weight") && weight.is_none() {
-                self.keyword();
-                weight = Some(self.numeric()?);
+            if limit.is_none() && self.eat_keyword("limit") {
+                limit = Some(self.expression()?);
+            } else if weight.is_none() && self.eat_keyword("weight") {
+                weight = Some(self.expression()?);
             } else {
                 break;
             }
         }
 
-        let condition = if self.eat_keyword("requires") { Some(self.expression()?) } else { None };
+        let condition = if self.eat_keyword("when") { Some(self.expression()?) } else { None };
         let statements = self.block()?;
         Ok(Rule { name, parameters, limit, weight, kind, condition, statements })
     }
@@ -698,10 +526,10 @@ impl Parser<'_> {
                 if self.is_keyword("if") {
                     let condition = self.if_condition()?;
                     open.push((Block::Then(condition), Vec::new()));
-                } else if self.is_keyword("for") {
+                } else if self.is_keyword("foreach") {
                     let parameter = self.binder()?;
                     self.expect_symbol("{")?;
-                    open.push((Block::For(parameter), Vec::new()));
+                    open.push((Block::Foreach(parameter), Vec::new()));
                 } else {
                     let statement = self.simple_statement()?;
                     statements.push(self.add_statement(statement));
@@ -714,7 +542,7 @@ impl Parser<'_> {
             open.pop();
             let statement = match block {
                 Block::Whole => return Ok(inside),
-                Block::For(parameter) => Statement::For(parameter, inside),
+                Block::Foreach(parameter) => Statement::Foreach(parameter, inside),
                 Block::Then(condition) if self.eat_keyword("else") => {
                     if self.is_keyword("if") {
                         open.push((Block::ElseIf(condition, inside), Vec::new()));
@@ -765,27 +593,44 @@ impl Parser<'_> {
     // A statement without a block.
     fn simple_statement(&mut self) -> Result<Statement, Diagnostic> {
         let start = self.span().start;
-        let target = self.reference()?;
-        if target.is_stage() {
+        if self.eat_keyword("print") {
+            self.expect_symbol("(")?;
+            let pieces = self.text()?;
+            self.expect_symbol(")")?;
+            self.semicolon()?;
+            return Ok(Statement::Print(pieces));
+        }
+
+        if self.eat_keyword("const") {
+            return Ok(Statement::Local(self.constant()?));
+        }
+
+        if self.eat_keyword("return") {
+            let value = self.expression()?;
+            let span = start..self.previous_end();
+            self.semicolon()?;
+            return Ok(Statement::Return(value, span));
+        }
+
+        if self.eat_keyword(STAGE) {
             self.expect_symbol("=")?;
-            let stage = self.name()?;
+            let stage = self.path()?;
             self.semicolon()?;
             return Ok(Statement::Move(stage));
         }
 
-        let assignment = if self.eat_symbol("=") {
-            Assignment::Set(self.expression()?)
-        } else if self.eat_symbol("+=") {
-            Assignment::Add(self.numeric()?)
-        } else if self.eat_symbol("-=") {
-            let mut amount = self.numeric()?;
-            for (sign, _) in &mut amount.terms {
-                *sign = -*sign;
+        let path = self.path()?;
+        let (mut brackets, mut arguments) = (Brackets::None, Vec::new());
+        if let Some((_, written, close)) = BRACKETS.into_iter().find(|(open, ..)| self.eat_symbol(open)) {
+            brackets = written;
+            if brackets != Brackets::Round || !self.eat_symbol(")") {
+                arguments = self.list(close, Self::expression)?;
             }
+        }
 
-            Assignment::Add(amount)
-        } else {
-            let n = &target.name.text;
+        let target = Reference { path, arguments, brackets, span: start..self.previous_end() };
+        let Some((_, arithmetic)) = ASSIGNMENTS.into_iter().find(|(symbol, _)| self.is_symbol(symbol)) else {
+            let n = &target.path.name.text;
             let hint = match self.peek() {
                 TokenKind::Symbol("+" | "-" | "++" | "--") => format!("write `{n} += ...` or `{n} -= ...`"),
                 _ => format!("write `{n} = true;` or `{n} = ...;`"),
@@ -794,400 +639,275 @@ impl Parser<'_> {
             return Err(self.unexpected("`=`, `+=` or `-=`").note(hint));
         };
 
+        self.advance();
+        let value = self.expression()?;
         let span = start..self.previous_end();
         self.semicolon()?;
-        Ok(Statement::Assign(target, assignment, span))
+        Ok(Statement::Assign(target, arithmetic, value, span))
     }
 
-    fn starts_term(&self, mut n: usize) -> bool {
-        while self.is_symbol_at(n, "-") {
-            n += 1;
+    // `"text"` or `$"text {expression} text"`.
+    fn text(&mut self) -> Result<Vec<Piece>, Diagnostic> {
+        if let TokenKind::Quoted(text) = self.peek() {
+            let pieces = vec![Piece::Text(text.clone())];
+            self.advance();
+            return Ok(pieces);
         }
 
-        matches!(self.peek_ahead(n), TokenKind::Word(_) | TokenKind::Integer(_) | TokenKind::Symbol("("))
-    }
+        if !self.eat_symbol(OPEN_TEXT) {
+            return Err(self.unexpected("a string").note("for example `print($\"caps: {caps}\");`"));
+        }
 
-    // `a + b - 3`.
-    fn numeric(&mut self) -> Result<Numeric, Diagnostic> {
-        match self.read(Goal::Numeric)? {
-            Part::Numeric(numeric) => Ok(numeric),
-            _ => unreachable!("a numeric was asked for"),
+        let mut pieces = Vec::new();
+        loop {
+            if let TokenKind::Text(text) = self.peek() {
+                pieces.push(Piece::Text(text.clone()));
+                self.advance();
+            }
+
+            if self.eat_symbol(CLOSE_TEXT) {
+                return Ok(pieces);
+            }
+
+            self.expect_symbol("{")?;
+            pieces.push(Piece::Value(self.expression()?));
+            self.expect_symbol("}")?;
         }
     }
 
-    // From loosest to tightest: `||`, `&&`, a comparison, `+` and `-`, and whatever stands in front of an operand.
+    fn add(&mut self, kind: ExpressionKind, span: Span) -> usize {
+        self.tree.expressions.push(Expression { kind, span });
+        self.tree.expressions.len() - 1
+    }
+
+    // From loosest to tightest: `||`, `&&`, `==` and `!=`, the other comparisons, `+` and `-`, `*`, `/` and `%`, and what stands in front of an operand.
+    // The parts around the one being read wait in a list, not in calls, so any depth fits.
     fn expression(&mut self) -> Result<usize, Diagnostic> {
-        Ok(self.expression_with_parts()?.0)
-    }
-
-    // The condition, plus its top-level `&&` parts with their spans when there is no `||`.
-    fn expression_with_parts(&mut self) -> Result<(usize, Vec<(Span, usize)>), Diagnostic> {
-        match self.read(Goal::Expression)? {
-            Part::Expression(expression, parts) => Ok((expression, parts)),
-            _ => unreachable!("an expression was asked for"),
-        }
-    }
-
-    // Reads one part. The parts around the one being read wait in a list, not in calls, so any depth fits.
-    fn read(&mut self, goal: Goal) -> Result<Part, Diagnostic> {
-        let mut open = Vec::new();
-        let mut next = Next::Read(goal);
+        let claims = self.claims;
+        let (mut operands, mut open): (Vec<Operand>, Vec<Open>) = (Vec::new(), Vec::new());
         loop {
-            next = match next {
-                Next::Read(goal) => self.start(goal, &mut open)?,
-                Next::Done(part) => match open.pop() {
-                    Some(around) => self.go_on(around, part, &mut open)?,
-                    None => return Ok(part),
-                },
-            };
-        }
-    }
-
-    fn add(&mut self, expression: Expression) -> Next {
-        self.tree.expressions.push(expression);
-        Next::Done(Part::Expression(self.tree.expressions.len() - 1, Vec::new()))
-    }
-
-    fn start(&mut self, goal: Goal, open: &mut Vec<Open>) -> Result<Next, Diagnostic> {
-        let start = self.span().start;
-        Ok(match goal {
-            Goal::Expression => {
-                open.push(Open::Expression { alternatives: Vec::new(), parts: Vec::new(), start });
-                Next::Read(Goal::Comparison)
-            }
-            Goal::Comparison => {
-                if self.is_symbol("!") || self.is_symbol("(") || self.is_keyword("all") || self.is_keyword("any") {
-                    open.push(Open::First { start });
-                    return Ok(Next::Read(Goal::Operand));
+            self.operand(&mut operands, &mut open)?;
+            // Everything that ends before the next operand.
+            loop {
+                let infix = self.infix();
+                let level = infix.map_or(0, Infix::level);
+                while let Some(tighter) = open.pop_if(|open| match open {
+                    Open::Prefix(..) => true,
+                    Open::Infix(infix) => infix.level() >= level,
+                    _ => false,
+                }) {
+                    self.apply(tighter, &mut operands);
                 }
 
-                if !self.starts_term(0) {
-                    return Err(self.unexpected("a condition"));
+                if let Some(infix) = infix {
+                    self.advance();
+                    open.push(Open::Infix(infix));
+                    break;
                 }
 
-                open.push(Open::Comparison { start, left: None });
-                Next::Read(Goal::Numeric)
-            }
-            Goal::Operand => {
-                if self.eat_symbol("!") {
-                    open.push(Open::Not);
-                    return Ok(Next::Read(Goal::Operand));
+                if matches!(open.last(), Some(Open::Arguments { .. } | Open::Call { .. })) && self.eat_symbol(",") {
+                    break;
                 }
 
-                for (word, all) in [("all", true), ("any", false)] {
-                    if self.is_keyword(word) {
-                        let parameter = self.binder()?;
-                        open.push(Open::Quantified(all, parameter));
-                        return Ok(Next::Read(Goal::Operand));
+                match open.pop() {
+                    Some(Open::Group(start)) => {
+                        self.expect_symbol(")")?;
+                        if let Some((inside, grows)) = operands.last_mut() {
+                            self.tree.expressions[*inside].span = start..self.previous_end();
+                            *grows = false;
+                        }
                     }
+                    Some(Open::Arguments { path, brackets, first }) => {
+                        self.expect_symbol(if brackets == Brackets::Square { "]" } else { ")" })?;
+                        let span = path.span().start..self.previous_end();
+                        let arguments = operands.drain(first..).map(|(argument, _)| argument).collect();
+                        let reference = Reference { path, arguments, brackets, span: span.clone() };
+                        operands.push((self.add(ExpressionKind::Name(reference), span), false));
+                    }
+                    Some(Open::Call { function, start, first }) => {
+                        self.expect_symbol(")")?;
+                        self.claims = claims;
+                        let arguments: Vec<usize> = operands.drain(first..).map(|(argument, _)| argument).collect();
+                        let span = start..self.previous_end();
+                        let kind = self.call(function, &arguments, &span)?;
+                        operands.push((self.add(kind, span), false));
+                    }
+                    _ => return Ok(operands.pop().map_or(0, |(whole, _)| whole)),
                 }
-
-                if self.eat_symbol("(") {
-                    open.push(Open::Parentheses);
-                    return Ok(Next::Read(Goal::Expression));
-                }
-
-                if !self.starts_term(0) {
-                    return Err(self.unexpected("a condition"));
-                }
-
-                open.push(Open::Plain);
-                Next::Read(Goal::Single)
             }
-            Goal::Numeric => {
-                open.push(Open::Numeric { start, terms: Vec::new(), sign: 1 });
-                Next::Read(Goal::Term(1))
-            }
-            Goal::Single => {
-                open.push(Open::Single { start });
-                Next::Read(Goal::Term(1))
-            }
-            Goal::Term(sign) => self.term(sign, open)?,
-        })
-    }
-
-    fn term(&mut self, mut sign: i64, open: &mut Vec<Open>) -> Result<Next, Diagnostic> {
-        while self.eat_symbol("-") {
-            sign = -sign;
-        }
-
-        if self.eat_symbol("(") {
-            open.push(Open::NumericParentheses(sign));
-            return Ok(Next::Read(Goal::Numeric));
-        }
-
-        // The body ends before any comparison, so `count(동료 x) 떠남[x] >= 2` compares the count.
-        if self.is_keyword("count") {
-            let parameter = self.binder()?;
-            open.push(Open::Count(sign, parameter));
-            return Ok(Next::Read(Goal::Operand));
-        }
-
-        if self.is_keyword("sum") {
-            let parameter = self.binder()?;
-            open.push(Open::Sum(sign, parameter));
-            return Ok(Next::Read(Goal::Single));
-        }
-
-        let term = if let TokenKind::Integer(n) = *self.peek() {
-            self.advance();
-            Term::Integer(n)
-        } else if self.eat_keyword("times") {
-            // `times(rule)` reads a rule counter, unless a variable called `times` exists; grounding decides.
-            self.advance();
-            let target = self.reference()?;
-            self.expect_symbol(")")?;
-            Term::Times(target)
-        } else if self.is_name_at(0) {
-            Term::Name(self.reference()?)
-        } else {
-            return Err(self.unexpected("a number or a name"));
-        };
-
-        Ok(Next::Done(Part::Terms(vec![(sign, term)])))
-    }
-
-    // Goes on with a part now that the one inside it was read.
-    fn go_on(&mut self, around: Open, inside: Part, open: &mut Vec<Open>) -> Result<Next, Diagnostic> {
-        Ok(match (around, inside) {
-            (Open::Expression { mut alternatives, mut parts, start }, Part::Expression(part, _)) => {
-                parts.push((start..self.previous_end(), part));
-                if self.eat_symbol("&&") {
-                    open.push(Open::Expression { alternatives, parts, start: self.span().start });
-                    return Ok(Next::Read(Goal::Comparison));
-                }
-
-                let last = if let [(_, only)] = parts.as_slice() {
-                    *only
-                } else {
-                    self.tree.expressions.push(Expression::And(parts.iter().map(|(_, part)| *part).collect()));
-                    self.tree.expressions.len() - 1
-                };
-
-                if alternatives.is_empty() && !self.is_symbol("||") {
-                    return Ok(Next::Done(Part::Expression(last, parts)));
-                }
-
-                alternatives.push(last);
-                if self.eat_symbol("||") {
-                    open.push(Open::Expression { alternatives, parts: Vec::new(), start: self.span().start });
-                    return Ok(Next::Read(Goal::Comparison));
-                }
-
-                self.add(Expression::Or(alternatives))
-            }
-            (Open::First { start }, Part::Expression(operand, _)) => {
-                if !self.continues() {
-                    return Ok(Next::Done(Part::Expression(operand, Vec::new())));
-                }
-
-                let terms = match &self.tree.expressions[operand] {
-                    Expression::Atom(reference) => vec![(1, Term::Name(reference.clone()))],
-                    Expression::Value(numeric) => numeric.terms.clone(),
-                    _ => return Err(self.not_a_number(start)),
-                };
-
-                open.push(Open::Comparison { start, left: None });
-                self.addends(start, terms, open)
-            }
-            (Open::Comparison { start, left: None }, Part::Numeric(left)) => match self.operator() {
-                Some(operator) => {
-                    open.push(Open::Comparison { start, left: Some((left, operator)) });
-                    Next::Read(Goal::Numeric)
-                }
-                None => self.add(Self::plain(left)),
-            },
-            (Open::Comparison { start, left: Some((left, operator)) }, Part::Numeric(right)) => {
-                let comparison = self.comparison(start, left, operator, right)?;
-                self.add(comparison)
-            }
-            (Open::Not, Part::Expression(inner, _)) => self.add(Expression::Not(inner)),
-            (Open::Quantified(all, parameter), Part::Expression(body, _)) => self.add(Expression::Quantified(all, parameter, body)),
-            (Open::Parentheses, Part::Expression(inner, _)) => {
-                self.expect_symbol(")")?;
-                Next::Done(Part::Expression(inner, Vec::new()))
-            }
-            (Open::Plain, Part::Numeric(numeric)) => self.add(Self::plain(numeric)),
-            (Open::Numeric { start, mut terms, sign }, Part::Terms(more)) => {
-                terms.extend(more.into_iter().map(|(s, term)| (sign * s, term)));
-                self.addends(start, terms, open)
-            }
-            (Open::Single { start }, Part::Terms(terms)) => Next::Done(Part::Numeric(Numeric { terms, span: start..self.previous_end() })),
-            (Open::NumericParentheses(sign), Part::Numeric(mut inner)) => {
-                self.expect_symbol(")")?;
-                inner.terms.iter_mut().for_each(|(s, _)| *s *= sign);
-                Next::Done(Part::Terms(inner.terms))
-            }
-            (Open::Count(sign, parameter), Part::Expression(body, _)) => Next::Done(Part::Terms(vec![(sign, Term::Count(parameter, body))])),
-            (Open::Sum(sign, parameter), Part::Numeric(body)) => {
-                self.tree.numerics.push(body);
-                Next::Done(Part::Terms(vec![(sign, Term::Sum(parameter, self.tree.numerics.len() - 1))]))
-            }
-            _ => unreachable!("each part gets the kind it asked for"),
-        })
-    }
-
-    // The rest of a numeric that started with `terms`.
-    fn addends(&mut self, start: usize, terms: Vec<(i64, Term)>, open: &mut Vec<Open>) -> Next {
-        let sign = if self.is_symbol("+") {
-            1
-        } else if self.is_symbol("-") {
-            -1
-        } else {
-            0
-        };
-
-        if sign == 0 || !self.starts_term(1) {
-            return Next::Done(Part::Numeric(Numeric { terms, span: start..self.previous_end() }));
-        }
-
-        self.advance();
-        open.push(Open::Numeric { start, terms, sign });
-        Next::Read(Goal::Term(1))
-    }
-
-    fn comparison(&self, start: usize, left: Numeric, operator: Operator, right: Numeric) -> Result<Expression, Diagnostic> {
-        // As in C++, `a < b == c` compares the result of `a < b`, and here a condition is never compared.
-        if self.continues() {
-            return Err(self.not_a_number(start));
-        }
-
-        // The current stage compares with the name of a stage, on either side.
-        let is_stage = |side: &Numeric| side.as_name().is_some_and(Reference::is_stage);
-        let other = match (is_stage(&left), is_stage(&right)) {
-            (false, false) => return Ok(Expression::Compare(left, operator, right)),
-            (true, _) => right,
-            (false, true) => left,
-        };
-
-        match (other.as_name(), operator) {
-            (Some(name), Operator::Equal | Operator::NotEqual) if name.stage.is_none() && name.arguments.is_empty() && !name.is_stage() => {
-                Ok(Expression::Stage(operator == Operator::Equal, name.name.clone()))
-            }
-            _ => Err(Diagnostic::error("`stage` compares only with the name of a stage, by `==` or `!=`", start..self.previous_end(), "here")),
         }
     }
 
-    // Whether what was just read is the left side of a `+`, `-` or comparison.
-    fn continues(&self) -> bool {
-        matches!(self.peek(), TokenKind::Symbol("+" | "-" | "==" | "!=" | ">=" | "<=" | ">" | "<"))
-    }
-
-    fn not_a_number(&self, start: usize) -> Diagnostic {
-        Diagnostic::error("a condition cannot be compared or added to", start..self.previous_end(), "this is a condition")
-            .note("`!`, `all` and `any` apply before a comparison; write `( )` around a comparison inside them, and join comparisons with `&&`")
-    }
-
-    // A numeric that is one name is that name, whatever its type.
-    fn plain(numeric: Numeric) -> Expression {
-        match numeric.as_name() {
-            Some(reference) => Expression::Atom(reference.clone()),
-            None => Expression::Value(numeric),
-        }
-    }
-
-    fn add_assertion(&mut self, assertion: Assertion) -> usize {
-        self.tree.assertions.push(assertion);
-        self.tree.assertions.len() - 1
-    }
-
-    // Several assertions as one.
-    fn joined(&mut self, mut parts: Vec<usize>, join: fn(Vec<usize>) -> Assertion) -> usize {
-        match parts.pop() {
-            Some(only) if parts.is_empty() => only,
-            Some(last) => {
-                parts.push(last);
-                self.add_assertion(join(parts))
-            }
-            None => unreachable!("an assertion has at least one part"),
-        }
-    }
-
-    // `||`, `&&` and `!` bind as in conditions.
-    fn assertion(&mut self) -> Result<usize, Diagnostic> {
-        // For each open `( )`: what `||` and `&&` joined so far, and the `!` in front of the next part.
-        #[derive(Default)]
-        struct Level {
-            alternatives: Vec<usize>,
-            parts: Vec<usize>,
-            flips: usize,
-        }
-
-        let (mut outer, mut level) = (Vec::new(), Level::default());
+    // Reads up to the end of the next number or name, whatever has to be opened on the way.
+    fn operand(&mut self, operands: &mut Vec<Operand>, open: &mut Vec<Open>) -> Result<(), Diagnostic> {
         loop {
-            while self.eat_symbol("!") {
-                level.flips += 1;
+            let span = self.span();
+            if let TokenKind::Integer(n) = *self.peek() {
+                self.advance();
+                operands.push((self.add(ExpressionKind::Integer(n), span), false));
+                return Ok(());
             }
 
-            if self.eat_symbol("(") {
-                outer.push(std::mem::take(&mut level));
+            let next = if self.eat_symbol("-") {
+                Some(Open::Prefix(Prefix::Negate, span.start))
+            } else if self.eat_symbol("!") {
+                Some(Open::Prefix(Prefix::Not, span.start))
+            } else if self.eat_symbol("(") {
+                Some(Open::Group(span.start))
+            } else if let Some((_, fold)) = FOLDS.into_iter().find(|(word, _)| self.is_keyword(word)) {
+                Some(Open::Prefix(Prefix::Fold(fold, self.binder()?), span.start))
+            } else if let Some(function) = self.built_in()? {
+                self.expect_symbol("(")?;
+                self.claims &= !matches!(function, Function::Always | Function::Sometimes);
+                Some(Open::Call { function, start: span.start, first: operands.len() })
+            } else {
+                None
+            };
+
+            if let Some(next) = next {
+                open.push(next);
                 continue;
             }
 
-            let mut part = self.claim()?;
-            loop {
-                for _ in 0..std::mem::take(&mut level.flips) {
-                    part = self.add_assertion(Assertion::Not(part));
-                }
-
-                level.parts.push(part);
-                if self.eat_symbol("&&") {
-                    break;
-                }
-
-                let conjunction = self.joined(std::mem::take(&mut level.parts), Assertion::And);
-                level.alternatives.push(conjunction);
-                if self.eat_symbol("||") {
-                    break;
-                }
-
-                part = self.joined(std::mem::take(&mut level.alternatives), Assertion::Or);
-                level = match outer.pop() {
-                    Some(around) => around,
-                    None => return Ok(part),
-                };
-                self.expect_symbol(")")?;
+            if !self.is_name_at(0) {
+                return Err(self.unexpected("a value"));
             }
+
+            if [STAGE, "true", "false"].iter().any(|word| self.is_word_at(0, word)) {
+                self.keywords.push(span.clone());
+            }
+
+            let path = if self.is_word_at(0, STAGE) { Path { around: Vec::new(), name: self.word()? } } else { self.path()? };
+            let written = BRACKETS.into_iter().find(|(open, ..)| self.eat_symbol(open)).map_or(Brackets::None, |(_, brackets, _)| brackets);
+            if written != Brackets::None && !(written == Brackets::Round && self.eat_symbol(")")) {
+                open.push(Open::Arguments { path, brackets: written, first: operands.len() });
+                continue;
+            }
+
+            let span = if written == Brackets::None { path.span() } else { span.start..self.previous_end() };
+            let reference = Reference { path, arguments: Vec::new(), brackets: written, span: span.clone() };
+            operands.push((self.add(ExpressionKind::Name(reference), span), false));
+            return Ok(());
         }
     }
 
-    // One `always(...)`, `sometimes(...)`, `reachable(...)` or `fires(...)`.
-    fn claim(&mut self) -> Result<usize, Diagnostic> {
-        const WANTED: &str = "`always(...)`, `sometimes(...)`, `reachable(...)` or `fires(...)`";
-        let word = match self.peek() {
-            TokenKind::Word(word) if self.is_symbol_at(1, "(") => word.clone(),
-            _ => return Err(self.unexpected(WANTED)),
-        };
+    // The name of a built-in function that is called here.
+    fn built_in(&mut self) -> Result<Option<Function>, Diagnostic> {
+        if self.is_word_at(0, MATH) && self.is_symbol_at(1, ".") {
+            let span = self.span();
+            self.math.get_or_insert(span);
+            self.keyword();
+            self.advance();
+            for (word, function) in [("min", Function::Min), ("max", Function::Max), ("clamp", Function::Clamp)] {
+                if self.is_word_at(0, word) {
+                    self.keyword();
+                    return Ok(Some(function));
+                }
+            }
 
-        if !["always", "sometimes", "reachable", "fires"].contains(&word.as_str()) {
-            return Err(self.unexpected(WANTED));
+            return Err(self.unexpected("`min`, `max` or `clamp`").note("these are the functions of `math`"));
         }
 
-        self.keyword();
-        self.advance();
-        let out = match word.as_str() {
-            "always" => Assertion::Always(self.expression()?),
-            "sometimes" => Assertion::Sometimes(self.expression()?),
-            "reachable" => Assertion::Reachable(self.reference()?),
-            _ => Assertion::Fires(self.reference()?),
-        };
+        if self.eat_keyword("times") {
+            return Ok(Some(Function::Times));
+        }
 
-        self.expect_symbol(")")?;
-        Ok(self.add_assertion(out))
+        Ok(CLAIMS.into_iter().find(|(word, _)| self.claims && self.eat_keyword(word)).map(|(_, function)| function))
     }
 
-    fn operator(&mut self) -> Option<Operator> {
-        let operator = match self.peek() {
-            TokenKind::Symbol("==") => Operator::Equal,
-            TokenKind::Symbol("!=") => Operator::NotEqual,
-            TokenKind::Symbol(">=") => Operator::GreaterOrEqual,
-            TokenKind::Symbol("<=") => Operator::LessOrEqual,
-            TokenKind::Symbol(">") => Operator::Greater,
-            TokenKind::Symbol("<") => Operator::Less,
+    // A built-in function with its arguments.
+    fn call(&self, function: Function, arguments: &[usize], span: &Span) -> Result<ExpressionKind, Diagnostic> {
+        let takes = match function {
+            Function::Min | Function::Max => 2,
+            Function::Clamp => 3,
+            _ => 1,
+        };
+        let wrong = |note: &str| Err(Diagnostic::error(format!("this function takes {takes} argument(s), got {}", arguments.len()), span.clone(), "wrong number of arguments").note(note));
+        let argument = match (function, arguments) {
+            (Function::Min, &[a, b]) => return Ok(ExpressionKind::Arithmetic(Arithmetic::Min, a, b)),
+            (Function::Max, &[a, b]) => return Ok(ExpressionKind::Arithmetic(Arithmetic::Max, a, b)),
+            (Function::Clamp, &[value, low, high]) => return Ok(ExpressionKind::Clamp([value, low, high])),
+            (Function::Min | Function::Max, _) => return wrong("write `math.min(a, b)`; for one value per constant, write `min(T x) a[x]`"),
+            (Function::Clamp, _) => return wrong("write `math.clamp(value, low, high)`"),
+            (_, &[argument]) => argument,
+            _ => return wrong("it takes one condition or one name"),
+        };
+
+        let inside = &self.tree.expressions[argument];
+        if let (Function::Reachable | Function::Fires | Function::Times, ExpressionKind::Name(Reference { arguments, brackets: Brackets::Round, .. })) = (function, &inside.kind)
+            && arguments.is_empty()
+        {
+            return Err(Diagnostic::error("empty `( )` belongs to a function", inside.span.clone(), "drop the `( )`"));
+        }
+
+        Ok(match (function, &inside.kind) {
+            (Function::Always, _) => ExpressionKind::Always(argument),
+            (Function::Sometimes, _) => ExpressionKind::Sometimes(argument),
+            (Function::Reachable, ExpressionKind::Name(reference)) => ExpressionKind::Reachable(reference.clone()),
+            (Function::Fires, ExpressionKind::Name(reference)) => ExpressionKind::Fires(reference.clone()),
+            (Function::Times, ExpressionKind::Name(reference)) => ExpressionKind::Times(reference.clone()),
+            _ => {
+                let wanted = if function == Function::Reachable { "an ending" } else { "a rule" };
+                return Err(Diagnostic::error(format!("expected the name of {wanted}"), inside.span.clone(), "not a name"));
+            }
+        })
+    }
+
+    // Puts a prefix or an infix together with its operands.
+    fn apply(&mut self, open: Open, operands: &mut Vec<Operand>) {
+        let (right, _) = operands.pop().expect("an operand was just read");
+        let end = self.tree.expressions[right].span.end;
+        let infix = match open {
+            Open::Prefix(prefix, start) => {
+                let kind = match prefix {
+                    Prefix::Negate => ExpressionKind::Negate(right),
+                    Prefix::Not => ExpressionKind::Not(right),
+                    Prefix::Fold(fold, parameter) => ExpressionKind::Fold(fold, parameter, right),
+                };
+                return operands.push((self.add(kind, start..end), false));
+            }
+            Open::Infix(infix) => infix,
+            _ => unreachable!("only these bind to operands"),
+        };
+
+        let (left, grows) = operands.pop().expect("an infix follows an operand");
+        let whole = &mut self.tree.expressions[left];
+        if let (true, Infix::And, ExpressionKind::And(parts)) | (true, Infix::Or, ExpressionKind::Or(parts)) = (grows, infix, &mut whole.kind) {
+            parts.push(right);
+            whole.span.end = end;
+            return operands.push((left, true));
+        }
+
+        let span = whole.span.start..end;
+        let kind = match infix {
+            Infix::And => ExpressionKind::And(vec![left, right]),
+            Infix::Or => ExpressionKind::Or(vec![left, right]),
+            Infix::Compare(operator) => ExpressionKind::Compare(operator, left, right),
+            Infix::Arithmetic(arithmetic) => ExpressionKind::Arithmetic(arithmetic, left, right),
+        };
+        operands.push((self.add(kind, span), true));
+    }
+
+    fn infix(&self) -> Option<Infix> {
+        let TokenKind::Symbol(symbol) = self.peek() else {
+            return None;
+        };
+
+        Some(match *symbol {
+            "||" => Infix::Or,
+            "&&" => Infix::And,
+            "==" => Infix::Compare(Operator::Equal),
+            "!=" => Infix::Compare(Operator::NotEqual),
+            ">=" => Infix::Compare(Operator::GreaterOrEqual),
+            "<=" => Infix::Compare(Operator::LessOrEqual),
+            ">" => Infix::Compare(Operator::Greater),
+            "<" => Infix::Compare(Operator::Less),
+            "+" => Infix::Arithmetic(Arithmetic::Add),
+            "-" => Infix::Arithmetic(Arithmetic::Subtract),
+            "*" => Infix::Arithmetic(Arithmetic::Multiply),
+            "/" => Infix::Arithmetic(Arithmetic::Divide),
+            "%" => Infix::Arithmetic(Arithmetic::Remainder),
             _ => return None,
-        };
-
-        self.advance();
-        Some(operator)
+        })
     }
 }

@@ -1,5 +1,5 @@
 use crate::diagnostic::Diagnostic;
-use crate::parse::{Operator, Span};
+use crate::syntax::{Arithmetic, Operator, Span};
 
 // One step of a grounded expression. Steps work on a running number and on an answer, the last condition that was decided.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -20,12 +20,93 @@ pub enum Op {
     // Puts the running number aside while a condition is decided, and `Count` takes it back, plus this much if the condition holds.
     Save,
     Count(i64),
+    // Makes one number of the one put aside last and the running number.
+    Combine(Arithmetic),
+    // The same for the last two put aside: the value, its low bound, and the running number as the high one.
+    Clamp,
+    // Takes back the number put aside last, plus this many times the running number.
+    Join(i64),
+}
+
+// Why a number could not be worked out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Reason {
+    // A change that would push a variable outside its range, and the value it would get.
+    Range(usize, i64),
+    DivisionByZero,
+    Overflow,
+    // `math.clamp` with its low bound above its high one.
+    EmptyClamp,
+}
+
+// What goes wrong in a play, and where it is written.
+#[derive(Debug, Clone)]
+pub struct Fault {
+    pub reason: Reason,
+    pub span: Span,
+}
+
+impl Fault {
+    // In a few words, for a list of choices.
+    pub fn brief(&self) -> &'static str {
+        match self.reason {
+            Reason::Range(..) => "goes out of range",
+            Reason::DivisionByZero => "divides by zero",
+            Reason::Overflow => "does not fit in 64 bits",
+            Reason::EmptyClamp => "has an empty `math.clamp`",
+        }
+    }
+
+    // Only a range is about a variable of the model.
+    pub fn diagnostic(&self, model: Option<&Model>) -> Diagnostic {
+        let (message, label) = match (self.reason, model) {
+            (Reason::Range(variable, value), Some(model)) => {
+                let Variable { name, min, max, .. } = &model.variables[variable];
+                (format!("`{name}` goes out of range [{min}, {max}]"), format!("would become {value}"))
+            }
+            (Reason::Range(..), None) => ("a variable goes out of range".to_string(), "here".to_string()),
+            (Reason::DivisionByZero, _) => ("division by zero".to_string(), "divides by 0".to_string()),
+            (Reason::Overflow, _) => ("number does not fit in 64 bits".to_string(), "too large".to_string()),
+            (Reason::EmptyClamp, _) => ("`math.clamp` has its low bound above its high bound".to_string(), "no value fits".to_string()),
+        };
+        Diagnostic::error(message, self.span.clone(), label)
+    }
+}
+
+// Division goes toward zero and the remainder has the sign of the left side, as in C#.
+pub fn combine(arithmetic: Arithmetic, a: i64, b: i64) -> Result<i64, Reason> {
+    let number = match arithmetic {
+        Arithmetic::Add => a.checked_add(b),
+        Arithmetic::Subtract => a.checked_sub(b),
+        Arithmetic::Multiply => a.checked_mul(b),
+        Arithmetic::Divide | Arithmetic::Remainder if b == 0 => return Err(Reason::DivisionByZero),
+        Arithmetic::Divide => a.checked_div(b),
+        Arithmetic::Remainder => Some(a.wrapping_rem(b)),
+        Arithmetic::Min => Some(a.min(b)),
+        Arithmetic::Max => Some(a.max(b)),
+    };
+    number.ok_or(Reason::Overflow)
+}
+
+pub fn clamp(value: i64, low: i64, high: i64) -> Result<i64, Reason> {
+    if low > high { Err(Reason::EmptyClamp) } else { Ok(value.clamp(low, high)) }
 }
 
 // A grounded expression as a row of steps; parameters and consts are already filled in.
 // A row in place of a tree: it is worked out in one loop, however deep the written expression nests.
 #[derive(Debug, Clone)]
-pub struct Code(pub Vec<Op>);
+pub struct Code {
+    pub steps: Vec<Op>,
+    // Where it is written, if working it out can fail at all.
+    pub places: Option<Box<Places>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Places {
+    pub whole: Span,
+    // The steps that have a place of their own.
+    pub steps: Vec<(usize, Span)>,
+}
 
 // Running numbers put aside; most expressions need very few at once.
 #[derive(Default)]
@@ -54,64 +135,105 @@ impl Saved {
     }
 }
 
+// Works out the steps from one on. Checking for overflow costs time, so it is only done where one is possible.
+pub fn run<const CHECKED: bool>(steps: &[Op], from: usize, state: &[i64]) -> Result<(i64, bool), (Reason, usize)> {
+    let (mut number, mut answer, mut at) = (0i64, true, from);
+    let mut saved = Saved::default();
+    let add = |number: i64, times: i64, value: i64| {
+        if CHECKED { times.checked_mul(value).and_then(|more| number.checked_add(more)).ok_or(Reason::Overflow) } else { Ok(number.wrapping_add(times.wrapping_mul(value))) }
+    };
+
+    while let Some(op) = steps.get(at) {
+        let failed = |reason: Reason| (reason, at);
+        match *op {
+            Op::Add(times, variable) => number = add(number, times, state[variable as usize + 1]).map_err(failed)?,
+            Op::AddConstant(n) => number = add(number, 1, n).map_err(failed)?,
+            Op::Test(operator, n) => {
+                answer = operator.evaluate(number, n);
+                number = 0;
+            }
+            Op::TestVariable(variable, operator, n) => answer = operator.evaluate(state[variable as usize + 1], n),
+            Op::Stage(stage, equal) => answer = (state[0] == i64::from(stage)) == equal,
+            Op::Constant(constant) => answer = constant,
+            Op::Flip => answer = !answer,
+            Op::SkipIf(when, to) => {
+                if answer == when {
+                    at = to as usize;
+                    continue;
+                }
+            }
+            Op::Save => saved.push(std::mem::take(&mut number)),
+            Op::Count(times) => number = add(saved.pop(), times, i64::from(answer)).map_err(failed)?,
+            Op::Combine(arithmetic) => number = combine(arithmetic, saved.pop(), number).map_err(failed)?,
+            Op::Clamp => {
+                let low = saved.pop();
+                number = clamp(saved.pop(), low, number).map_err(failed)?;
+            }
+            Op::Join(times) => number = add(saved.pop(), times, number).map_err(failed)?,
+        }
+
+        at += 1;
+    }
+
+    Ok((number, answer))
+}
+
 impl Code {
+    // Steps that cannot fail.
+    pub fn new(steps: Vec<Op>) -> Self {
+        Code { steps, places: None }
+    }
+
     // The value of a number.
-    pub fn value(&self, state: &[i64]) -> i64 {
-        self.run(state).0
+    pub fn value(&self, state: &[i64]) -> Result<i64, Box<Fault>> {
+        self.run(state).map(|(number, _)| number)
     }
 
     // Whether a condition holds.
-    pub fn holds(&self, state: &[i64]) -> bool {
-        self.run(state).1
+    pub fn holds(&self, state: &[i64]) -> Result<bool, Box<Fault>> {
+        self.run(state).map(|(_, answer)| answer)
     }
 
-    fn run(&self, state: &[i64]) -> (i64, bool) {
-        let (mut number, mut answer, mut at) = (0, true, 0);
-        let mut saved = Saved::default();
-        while let Some(op) = self.0.get(at) {
-            at += 1;
-            match *op {
-                Op::Add(times, variable) => number += times * state[variable as usize + 1],
-                Op::AddConstant(n) => number += n,
-                Op::Test(operator, n) => {
-                    answer = operator.evaluate(number, n);
-                    number = 0;
-                }
-                Op::TestVariable(variable, operator, n) => answer = operator.evaluate(state[variable as usize + 1], n),
-                Op::Stage(stage, equal) => answer = (state[0] == i64::from(stage)) == equal,
-                Op::Constant(constant) => answer = constant,
-                Op::Flip => answer = !answer,
-                Op::SkipIf(when, to) => {
-                    if answer == when {
-                        at = to as usize;
-                    }
-                }
-                Op::Save => saved.push(std::mem::take(&mut number)),
-                Op::Count(times) => number = saved.pop() + if answer { times } else { 0 },
-            }
-        }
+    fn run(&self, state: &[i64]) -> Result<(i64, bool), Box<Fault>> {
+        let Some(places) = &self.places else {
+            return Ok(run::<false>(&self.steps, 0, state).unwrap_or_default());
+        };
 
-        (number, answer)
+        run::<true>(&self.steps, 0, state).map_err(|(reason, at)| {
+            let place = places.steps.iter().find(|(step, _)| *step == at);
+            Box::new(Fault { reason, span: place.map_or(&places.whole, |(_, span)| span).clone() })
+        })
     }
 
     // The variables it looks at, some of them more than once.
     pub fn reads(&self) -> impl Iterator<Item = usize> {
-        self.0.iter().filter_map(|op| match op {
+        self.steps.iter().filter_map(|op| match op {
             Op::Add(_, variable) | Op::TestVariable(variable, ..) => Some(*variable as usize),
             _ => None,
         })
     }
 }
 
+// A part of what `print` shows.
+#[derive(Debug, Clone)]
+pub enum Part {
+    Text(String),
+    Value(Code, ValueKind),
+}
+
 // One step of a grounded effect.
 #[derive(Debug, Clone)]
 pub enum Change {
-    Add { variable: usize, amount: Code, span: Span },
+    // Combines the old value with an amount, as `+=` does.
+    Update { variable: usize, arithmetic: Arithmetic, amount: Code, span: Span },
     Set { variable: usize, value: Code, span: Span },
     Move(usize),
     // Goes on at another step if the condition does not hold.
     Unless(Code, usize),
     Skip(usize),
+    // Puts a value in a place after the variables, until the changes are done.
+    Keep(usize, Code),
+    Print(Vec<Part>),
 }
 
 // The type of a value: a bool is stored as 0 or 1, an enum value as the position of its constant.
@@ -170,12 +292,14 @@ pub struct Rule {
 }
 
 #[derive(Debug)]
-pub struct NamedCondition {
+pub struct Ending {
     pub name: String,
     pub span: Span,
     pub condition: Code,
     // Top-level `&&` pieces with their source spans, for explaining an unreachable ending.
     pub parts: Vec<(Span, Code)>,
+    // Prints and what decides about them; nothing here changes a variable.
+    pub report: Vec<Change>,
 }
 
 // A starting state; the first one comes from `start`, the others from `checkpoint`.
@@ -183,6 +307,8 @@ pub struct NamedCondition {
 pub struct Checkpoint {
     pub name: String,
     pub state: State,
+    // What its statements print.
+    pub printed: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -193,7 +319,7 @@ pub struct Model {
     pub stages: Vec<Stage>,
     pub schemas: Vec<Schema>,
     pub rules: Vec<Rule>,
-    pub endings: Vec<NamedCondition>,
+    pub endings: Vec<Ending>,
     pub asserts: Vec<Assert>,
     // Conditions under `always(...)` and `sometimes(...)`, indexed by Check.
     pub always: Vec<Code>,
@@ -242,24 +368,9 @@ impl Assert {
 // State layout: [stage, variable 0, variable 1, ...].
 pub type State = Vec<i64>;
 
-// A change that would push a variable outside its range.
-#[derive(Debug, Clone)]
-pub struct RangeError {
-    pub variable: usize,
-    pub value: i64,
-    pub span: Span,
-}
-
-impl RangeError {
-    pub fn diagnostic(&self, model: &Model) -> Diagnostic {
-        let variable = &model.variables[self.variable];
-        Diagnostic::error(format!("`{}` goes out of range {}..{}", variable.name, variable.min, variable.max), self.span.clone(), format!("would become {}", self.value))
-    }
-}
-
 pub struct Step {
     pub rule: usize,
-    pub next: Result<State, RangeError>,
+    pub next: Result<State, Box<Fault>>,
 }
 
 // What `Model::each_step` works in, kept between calls so no step needs memory of its own.
@@ -271,32 +382,46 @@ pub struct StepBuffers {
 }
 
 impl Model {
+    // A condition that cannot be worked out counts as one that holds, and taking the rule fails.
     fn applies(&self, rule: usize, state: &[i64]) -> bool {
         let rule = &self.rules[rule];
-        rule.limit.is_none_or(|(counter, most)| state[counter + 1] < most) && rule.condition.holds(state)
+        rule.limit.is_none_or(|(counter, most)| state[counter + 1] < most) && rule.condition.holds(state).unwrap_or(true)
     }
 
     // The same without knowing the masked counters: None when it depends on one.
     // A masked counter is read by nothing but the `limit` of its rule.
     fn applies_masked(&self, rule: usize, state: &[i64], mask: &[bool]) -> Option<bool> {
         match self.rules[rule].limit {
-            Some((counter, _)) if mask[counter] => if self.rules[rule].condition.holds(state) { None } else { Some(false) },
+            Some((counter, _)) if mask[counter] => if self.rules[rule].condition.holds(state).unwrap_or(true) { None } else { Some(false) },
             _ => Some(self.applies(rule, state)),
         }
     }
 
     // What `rule` does in a real state if it is one of `steps`' choices there; None when it is not.
-    pub fn step(&self, state: &State, rule: usize) -> Option<Result<State, RangeError>> {
+    pub fn step(&self, state: &State, rule: usize) -> Option<Result<State, Box<Fault>>> {
         let stage = &self.stages[state[0] as usize];
         let holds = |r: &usize| self.applies(*r, state);
         let applies = holds(&rule) && (stage.rules.binary_search(&rule).is_ok() || (stage.fallback.binary_search(&rule).is_ok() && !stage.rules.iter().any(holds)));
-        applies.then(|| self.apply(&self.rules[rule].changes, state))
+        applies.then(|| {
+            let mut next = state.clone();
+            self.take(rule, &mut next).map(|()| next)
+        })
+    }
+
+    // Changes a state as a rule does that applies there.
+    fn take(&self, rule: usize, next: &mut State) -> Result<(), Box<Fault>> {
+        let rule = &self.rules[rule];
+        if rule.condition.places.is_some() {
+            rule.condition.holds(next)?;
+        }
+
+        self.apply_into(&rule.changes, next, &mut |_, _, _| Ok(()))
     }
 
     // The choices of an abstract state, where the variables in `mask`, listed in `masked`, are unknown and stay at their start value.
     // `emit` gets each rule, whether it surely applies, and the next state: a sure rule is taken in every real state behind this one, another only in some.
     // Returns true when a real state behind this one may have no choice that stays in range, so may stop, while this one cannot tell.
-    pub fn each_step(&self, state: &State, mask: &[bool], masked: &[usize], buffers: &mut StepBuffers, mut emit: impl FnMut(usize, bool, Result<&mut State, RangeError>)) -> bool {
+    pub fn each_step(&self, state: &State, mask: &[bool], masked: &[usize], buffers: &mut StepBuffers, mut emit: impl FnMut(usize, bool, Result<&mut State, Box<Fault>>)) -> bool {
         let stage = &self.stages[state[0] as usize];
         let StepBuffers { held, next } = buffers;
         held.clear();
@@ -319,7 +444,7 @@ impl Model {
         let (mut unsure, mut sure_goes_on, mut main_fails, mut fallback_goes_on) = (false, false, false, false);
         for &(rule, main, holds) in held.iter() {
             next.clone_from(state);
-            let done = self.apply_into(&self.rules[rule].changes, next);
+            let done = self.take(rule, next);
             // A masked variable keeps its value: the abstract state does not track it.
             masked.iter().for_each(|v| next[v + 1] = state[v + 1]);
             let sure = holds && (main || no_main);
@@ -348,7 +473,10 @@ impl Model {
             let out: Vec<Step> = group
                 .iter()
                 .filter(|&&rule| self.applies(rule, state))
-                .map(|&rule| Step { rule, next: self.apply(&self.rules[rule].changes, state) })
+                .map(|&rule| {
+                    let mut next = state.clone();
+                    Step { rule, next: self.take(rule, &mut next).map(|()| next) }
+                })
                 .collect();
 
             if !out.is_empty() {
@@ -360,13 +488,8 @@ impl Model {
     }
 
     // Changes run in order; each one sees the state left by the ones before it.
-    pub fn apply(&self, changes: &[Change], state: &State) -> Result<State, RangeError> {
-        let mut next = state.clone();
-        self.apply_into(changes, &mut next)?;
-        Ok(next)
-    }
-
-    fn apply_into(&self, changes: &[Change], next: &mut State) -> Result<(), RangeError> {
+    // `see` gets each `print` that is reached: its place among the changes, its parts, and the state there.
+    pub fn apply_into(&self, changes: &[Change], next: &mut State, see: &mut impl FnMut(usize, &[Part], &State) -> Result<(), Box<Fault>>) -> Result<(), Box<Fault>> {
         let mut at = 0;
         while let Some(change) = changes.get(at) {
             at += 1;
@@ -376,7 +499,7 @@ impl Model {
                     continue;
                 }
                 Change::Unless(condition, to) => {
-                    if !condition.holds(next) {
+                    if !condition.holds(next)? {
                         at = *to;
                     }
 
@@ -386,20 +509,63 @@ impl Model {
                     at = *to;
                     continue;
                 }
-                Change::Add { variable, amount, span } => (*variable, next[variable + 1] + amount.value(next), span),
-                Change::Set { variable, value, span } => (*variable, value.value(next), span),
+                Change::Keep(place, code) => {
+                    let value = code.value(next)?;
+                    next.resize(next.len().max(place + 2), 0);
+                    next[place + 1] = value;
+                    continue;
+                }
+                Change::Print(parts) => {
+                    // A value that cannot be worked out is an error whether or not anybody looks.
+                    for part in parts {
+                        if let Part::Value(code @ Code { places: Some(_), .. }, _) = part {
+                            code.value(next)?;
+                        }
+                    }
+
+                    see(at - 1, parts, next)?;
+                    continue;
+                }
+                Change::Update { variable, arithmetic, amount, span } => {
+                    let (old, amount) = (next[variable + 1], amount.value(next)?);
+                    // What is clamped has no use for the digits past 64 bits, so it never fails, whatever the old value is.
+                    let clamped = self.variables[*variable].clamp && *arithmetic == Arithmetic::Add;
+                    let value = if clamped { Ok(old.saturating_add(amount)) } else { combine(*arithmetic, old, amount) };
+                    (*variable, value.map_err(|reason| Box::new(Fault { reason, span: span.clone() }))?, span)
+                }
+                Change::Set { variable, value, span } => (*variable, value.value(next)?, span),
             };
 
             let declared = &self.variables[variable];
             let value = if declared.clamp { value.clamp(declared.min, declared.max) } else { value };
             if value < declared.min || value > declared.max {
-                return Err(RangeError { variable, value, span: span.clone() });
+                return Err(Box::new(Fault { reason: Reason::Range(variable, value), span: span.clone() }));
             }
 
             next[variable + 1] = value;
         }
 
+        next.truncate(self.variables.len() + 1);
         Ok(())
+    }
+
+    // The lines that changes print from a state on, up to where they fail if they do.
+    pub fn printed(&self, changes: &[Change], state: &State) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut next = state.clone();
+        let _ = self.apply_into(changes, &mut next, &mut |_, parts, state| {
+            let mut line = String::new();
+            for part in parts {
+                match part {
+                    Part::Text(text) => line += text,
+                    Part::Value(code, kind) => line += &self.format(*kind, code.value(state)?),
+                }
+            }
+
+            lines.push(line);
+            Ok(())
+        });
+        lines
     }
 
     pub fn format(&self, kind: ValueKind, value: i64) -> String {
@@ -410,13 +576,19 @@ impl Model {
         }
     }
 
-    pub fn ending(&self, state: &State) -> Option<usize> {
-        self.endings.iter().position(|ending| ending.condition.holds(state))
+    pub fn ending(&self, state: &State) -> Result<Option<usize>, Box<Fault>> {
+        for (i, ending) in self.endings.iter().enumerate() {
+            if ending.condition.holds(state)? {
+                return Ok(Some(i));
+            }
+        }
+
+        Ok(None)
     }
 
     pub fn rule_label(&self, rule: usize) -> String {
         let rule = &self.rules[rule];
-        format!("{}::{}", self.stages[rule.stage].name, rule.name)
+        format!("{}.{}", self.stages[rule.stage].name, rule.name)
     }
 
     pub fn describe_state(&self, state: &State) -> String {

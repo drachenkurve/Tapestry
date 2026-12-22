@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::sync::atomic::AtomicBool;
 
-use crate::model::{Model, State, ValueKind};
+use crate::model::{Fault, Model, State, ValueKind};
+use crate::report::Report;
 use crate::search::{Choices, Search, Visit, explore};
 use crate::store::Bits;
 
@@ -33,7 +34,9 @@ impl Random {
 enum Outcome {
     Ending(usize),
     DeadEnd,
-    OutOfRange,
+    // The ending could not be worked out.
+    Failed(Box<Fault>),
+    Stuck,
     TooLong,
 }
 
@@ -44,18 +47,23 @@ pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random
     let values: Vec<usize> = (0..model.variables.len()).filter(|&v| model.variables[v].kind == ValueKind::Int && !model.variables[v].hidden).collect();
     // The least, the sum and the most of each.
     let mut finals: Vec<Option<(i64, i128, i64)>> = vec![None; values.len()];
+    let mut report = Report::default();
     for _ in 0..runs {
         let mut state = model.checkpoints[checkpoint].state.clone();
         let mut steps = 0;
         let outcome = loop {
             let choices = model.steps(&state);
             if choices.is_empty() {
-                break model.ending(&state).map_or(Outcome::DeadEnd, Outcome::Ending);
+                break match model.ending(&state) {
+                    Ok(Some(ending)) => report.add(model, ending, &state).map_or_else(Outcome::Failed, |()| Outcome::Ending(ending)),
+                    Ok(None) => Outcome::DeadEnd,
+                    Err(fault) => Outcome::Failed(fault),
+                };
             }
 
             let valid: Vec<(u32, State)> = choices.into_iter().filter_map(|choice| choice.next.ok().map(|next| (model.rules[choice.rule].weight, next))).collect();
             if valid.is_empty() {
-                break Outcome::OutOfRange;
+                break Outcome::Stuck;
             }
 
             if steps == STEP_LIMIT {
@@ -78,7 +86,8 @@ pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random
         let label = match outcome {
             Outcome::Ending(ending) => format!("ending `{}`", model.endings[ending].name),
             Outcome::DeadEnd => "dead end".to_string(),
-            Outcome::OutOfRange => "stuck: every choice goes out of range".to_string(),
+            Outcome::Failed(fault) => format!("stuck: the ending {}", fault.brief()),
+            Outcome::Stuck => "stuck: every choice goes out of range or fails".to_string(),
             Outcome::TooLong => format!("no end after {STEP_LIMIT} steps"),
         };
 
@@ -98,6 +107,14 @@ pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random
         out += &format!("  {:>6.2}%  {label} ({n})\n", 100.0 * n as f64 / runs as f64);
     }
 
+    for (index, ending) in model.endings.iter().enumerate() {
+        let lines = report.averages(model, index);
+        if !lines.is_empty() {
+            out += &format!("ending `{}` prints (min / average / max):\n", ending.name);
+            lines.iter().for_each(|line| out += &format!("  {line}\n"));
+        }
+    }
+
     out += &format!("average length: {:.1} steps\n", total_steps as f64 / runs.max(1) as f64);
     if !values.is_empty() {
         out += "final ints (min / average / max):\n";
@@ -115,20 +132,31 @@ pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random
 pub fn play(model: &Model, checkpoint: usize, input: &mut impl BufRead, output: &mut impl Write) -> std::io::Result<()> {
     let mut state = model.checkpoints[checkpoint].state.clone();
     let mut history: Vec<State> = Vec::new();
+    for line in &model.checkpoints[checkpoint].printed {
+        writeln!(output, "{line}")?;
+    }
+
     loop {
         writeln!(output, "\n{}", model.describe_state(&state))?;
         let choices = model.steps(&state);
         if choices.is_empty() {
             match model.ending(&state) {
-                Some(ending) => writeln!(output, "ending `{}`", model.endings[ending].name)?,
-                None => writeln!(output, "dead end: no rule applies and no ending matches")?,
+                Ok(Some(ending)) => {
+                    let ending = &model.endings[ending];
+                    writeln!(output, "ending `{}`", ending.name)?;
+                    for line in model.printed(&ending.report, &state) {
+                        writeln!(output, "{line}")?;
+                    }
+                }
+                Ok(None) => writeln!(output, "dead end: no rule applies and no ending matches")?,
+                Err(fault) => writeln!(output, "stuck: the ending {}", fault.brief())?,
             }
 
             return Ok(());
         }
 
         for (i, choice) in choices.iter().enumerate() {
-            let note = if choice.next.is_err() { "  (goes out of range)" } else { "" };
+            let note = choice.next.as_ref().err().map_or_else(String::new, |fault| format!("  ({})", fault.brief()));
             writeln!(output, "  {}: {}{note}", i + 1, model.rule_label(choice.rule))?;
         }
 
@@ -154,9 +182,13 @@ pub fn play(model: &Model, checkpoint: usize, input: &mut impl BufRead, output: 
             Ok(0) => return Ok(()),
             Ok(n) if n <= choices.len() => match &choices[n - 1].next {
                 Ok(next) => {
+                    for line in model.printed(&model.rules[choices[n - 1].rule].changes, &state) {
+                        writeln!(output, "{line}")?;
+                    }
+
                     history.push(std::mem::replace(&mut state, next.clone()));
                 }
-                Err(_) => writeln!(output, "that choice goes out of range")?,
+                Err(fault) => writeln!(output, "that choice {}", fault.brief())?,
             },
             _ => writeln!(output, "enter a number from 0 to {}", choices.len())?,
         }
@@ -198,7 +230,7 @@ pub fn dot(model: &Model, limit: usize) -> Result<String, String> {
     let escape = |text: &str| text.replace('"', "\\\"");
     let mut out = String::from("digraph tapestry {\n  node [shape=box, fontsize=10];\n");
     for (i, state) in graph.states.iter().enumerate() {
-        let style = match (terminal[i], model.ending(&state)) {
+        let style = match (terminal[i], model.ending(&state).ok().flatten()) {
             (true, Some(ending)) => format!(", shape=doublecircle, xlabel=\"{}\"", escape(&model.endings[ending].name)),
             (true, None) => ", color=red".to_string(),
             _ => String::new(),

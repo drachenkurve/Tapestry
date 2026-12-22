@@ -1,0 +1,278 @@
+use std::ops::Range;
+
+pub type Span = Range<usize>;
+
+// The one reserved word.
+pub const STAGE: &str = "stage";
+// The built-in module of functions on numbers.
+pub const MATH: &str = "math";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Operator {
+    Equal,
+    NotEqual,
+    GreaterOrEqual,
+    LessOrEqual,
+    Greater,
+    Less,
+}
+
+impl Operator {
+    pub fn evaluate(self, a: i64, b: i64) -> bool {
+        match self {
+            Operator::Equal => a == b,
+            Operator::NotEqual => a != b,
+            Operator::GreaterOrEqual => a >= b,
+            Operator::LessOrEqual => a <= b,
+            Operator::Greater => a > b,
+            Operator::Less => a < b,
+        }
+    }
+
+    // The operator that says the same with the two sides swapped.
+    pub fn mirrored(self) -> Self {
+        match self {
+            Operator::Equal | Operator::NotEqual => self,
+            Operator::GreaterOrEqual => Operator::LessOrEqual,
+            Operator::LessOrEqual => Operator::GreaterOrEqual,
+            Operator::Greater => Operator::Less,
+            Operator::Less => Operator::Greater,
+        }
+    }
+}
+
+// What makes one number of two: `+`, `-`, `*`, `/`, `%`, `math.min` and `math.max`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Arithmetic {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+    Min,
+    Max,
+}
+
+#[derive(Debug, Clone)]
+pub struct Name {
+    pub text: String,
+    pub span: Span,
+}
+
+// A name with the modules or the stage in front of it: `state.caps`, `night.sleep`.
+#[derive(Debug, Clone)]
+pub struct Path {
+    pub around: Vec<Name>,
+    pub name: Name,
+}
+
+impl Path {
+    pub fn span(&self) -> Span {
+        self.around.first().unwrap_or(&self.name).span.start..self.name.span.end
+    }
+
+    // The name alone, if nothing stands in front of it.
+    pub fn alone(&self) -> Option<&str> {
+        self.around.is_empty().then_some(self.name.text.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Brackets {
+    None,
+    Round,
+    Square,
+}
+
+// `name`, `name[a, b]` for an indexed variable, and `name(a, b)` for a function or a rule.
+#[derive(Debug, Clone)]
+pub struct Reference {
+    pub path: Path,
+    // Expressions of the tree.
+    pub arguments: Vec<usize>,
+    pub brackets: Brackets,
+    pub span: Span,
+}
+
+impl Reference {
+    // The built-in `stage`: the stage the play is in, available everywhere.
+    pub fn is_stage(&self) -> bool {
+        self.path.alone() == Some(STAGE) && self.brackets == Brackets::None
+    }
+}
+
+// `동료 x`: a parameter of a rule or function, or the variable of a fold or `foreach`.
+#[derive(Debug, Clone)]
+pub struct Parameter {
+    // The enum, or None for the `int` parameter of a function.
+    pub type_name: Option<Path>,
+    pub name: Name,
+}
+
+// What `word(T x)` makes of the values of its operand, one for each constant of the enum.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Fold {
+    All,
+    Any,
+    Count,
+    Sum,
+    Min,
+    Max,
+}
+
+// Everything that can hold more of itself, each part named by its place here.
+// Parts in place of boxes: nothing that walks, copies or drops a story has to recurse, however deep it nests.
+#[derive(Debug, Default)]
+pub struct Tree {
+    pub expressions: Vec<Expression>,
+    pub statements: Vec<Statement>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Expression {
+    pub kind: ExpressionKind,
+    pub span: Span,
+}
+
+// Grounding checks the types; the parser only knows the shapes.
+#[derive(Debug, Clone)]
+pub enum ExpressionKind {
+    Integer(i64),
+    Name(Reference),
+    Negate(usize),
+    Not(usize),
+    Arithmetic(Arithmetic, usize, usize),
+    Compare(Operator, usize, usize),
+    // A row of `&&` or `||` is one part, however long.
+    And(Vec<usize>),
+    Or(Vec<usize>),
+    Fold(Fold, Parameter, usize),
+    // `math.clamp(value, low, high)`.
+    Clamp([usize; 3]),
+    // `times(rule)`: how often it fired.
+    Times(Reference),
+    // Claims about the whole search, only in an `assert`: the condition holds in every reachable state, or in some.
+    Always(usize),
+    Sometimes(usize),
+    // Some play ends in this ending, or fires this rule.
+    Reachable(Reference),
+    Fires(Reference),
+}
+
+impl Tree {
+    // The stage that `stage == <name>` or `stage != <name>` names, on either side; an error if it compares `stage` with anything else.
+    pub fn stage_test(&self, operator: Operator, left: usize, right: usize) -> Option<Result<&Path, ()>> {
+        let name = |side: usize| if let ExpressionKind::Name(reference) = &self.expressions[side].kind { Some(reference) } else { None };
+        let is_stage = |side: usize| name(side).is_some_and(Reference::is_stage);
+        let other = match (is_stage(left), is_stage(right)) {
+            (false, false) => return None,
+            (true, _) => right,
+            (false, true) => left,
+        };
+
+        Some(match (name(other), operator) {
+            (Some(name), Operator::Equal | Operator::NotEqual) if name.brackets == Brackets::None && !name.is_stage() => Ok(&name.path),
+            _ => Err(()),
+        })
+    }
+}
+
+// A part of a string that `print` shows.
+#[derive(Debug, Clone)]
+pub enum Piece {
+    Text(String),
+    Value(usize),
+}
+
+#[derive(Debug, Clone)]
+pub enum Statement {
+    // `stage = name;`: the play goes on in that stage; the statements after it still run.
+    Move(Path),
+    // `x = value;`, or `x += value;` and the like with what it does.
+    Assign(Reference, Option<Arithmetic>, usize, Span),
+    If(usize, Vec<usize>, Vec<usize>),
+    // `foreach (T x) { ... }`: the block once per constant.
+    Foreach(Parameter, Vec<usize>),
+    Print(Vec<Piece>),
+    // `const int x = value;` in a block: the value at that line, for the rest of the block.
+    Local(ConstDeclaration),
+    // `return value;`: only in a function.
+    Return(usize, Span),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RuleKind {
+    Normal,
+    // Fires only when no ordinary rule of the stage applies.
+    Default,
+    // A choice the player can also decline; either way it is decided once.
+    Offer,
+}
+
+#[derive(Debug, Clone)]
+pub struct Rule {
+    pub name: Name,
+    pub parameters: Vec<Parameter>,
+    // Fires at most this many times.
+    pub limit: Option<usize>,
+    pub weight: Option<usize>,
+    pub kind: RuleKind,
+    pub condition: Option<usize>,
+    pub statements: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub enum VariableKind {
+    Bool,
+    Int { min: usize, max: usize, clamp: bool },
+    Enum(Path),
+}
+
+// `bool 떠남[동료] = false;`, `clamp int[0, 30] 캡 = 5;` or `동료 동행 = 도그미트;`.
+#[derive(Debug, Clone)]
+pub struct VariableDeclaration {
+    pub name: Name,
+    pub indices: Vec<Path>,
+    pub kind: VariableKind,
+    pub initial: usize,
+}
+
+// `const int 월세 = 3;`.
+#[derive(Debug, Clone)]
+pub struct ConstDeclaration {
+    pub name: Name,
+    pub is_bool: bool,
+    pub body: usize,
+}
+
+// `bool 친함(동료 x) { return 호감[x] >= 2; }`: worked out at every call.
+#[derive(Debug, Clone)]
+pub struct FunctionDeclaration {
+    pub name: Name,
+    pub parameters: Vec<Parameter>,
+    pub is_bool: bool,
+    pub statements: Vec<usize>,
+    // The whole block.
+    pub block: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub exported: bool,
+    pub kind: ItemKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum ItemKind {
+    Import(Path),
+    Enum(Name, Vec<Name>),
+    Variable(VariableDeclaration),
+    Const(ConstDeclaration),
+    Function(FunctionDeclaration),
+    Start(Path),
+    Stage(Name, Vec<Rule>),
+    // With its condition, and the block that prints when a play ends in it.
+    Ending(Name, Option<usize>, Vec<usize>),
+    Assert(Name, usize),
+    Checkpoint(Name, Vec<usize>),
+}

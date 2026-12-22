@@ -1,11 +1,17 @@
 use crate::diagnostic::Diagnostic;
-use crate::parse::Span;
+use crate::syntax::Span;
 
-// Two-character symbols come first so `+=` wins over `+`, `::` over `:` and `!=` over `!`.
-// `++` and `--` are in no grammar; as symbols of their own they are errors, as a C++ reader expects, not two signs.
-const SYMBOLS: [&str; 27] = ["..", "::", "++", "--", ">=", "<=", "==", "!=", "&&", "||", "+=", "-=", "{", "}", "(", ")", "[", "]", ":", ";", ",", "+", "-", "=", ">", "<", "!"];
+// Two-character symbols come first so `+=` wins over `+` and `!=` over `!`.
+// `++` and `--` are in no grammar; as symbols of their own they are errors, not two signs.
+const SYMBOLS: [&str; 31] = [
+    "++", "--", ">=", "<=", "==", "!=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "{", "}", "(", ")", "[", "]", ";", ",", "+", "-", "*", "/", "%", "=", ">", "<", "!", ".",
+];
 
-// An `int` holds what a 32-bit C++ `int` does, so sums of them cannot overflow the 64 bits they are computed in.
+// The two ends of an interpolated string: `$"caps: {caps}"` is `$"`, a text, `{`, the words of the expression, `}`, a text and `"`.
+pub const OPEN_TEXT: &str = "$\"";
+pub const CLOSE_TEXT: &str = "\"";
+
+// An `int` holds what a C# `int` does, and numbers are worked out in 64 bits.
 pub const INT: std::ops::RangeInclusive<i64> = i32::MIN as i64..=i32::MAX as i64;
 pub const INT_NOTE: &str = "an `int` holds -2147483648 to 2147483647";
 
@@ -15,6 +21,8 @@ pub enum TokenKind {
     Word(String),
     Integer(i64),
     Quoted(String),
+    // A piece of an interpolated string outside its `{ }`.
+    Text(String),
     Symbol(&'static str),
     End,
 }
@@ -29,16 +37,47 @@ pub fn describe(kind: &TokenKind) -> String {
     match kind {
         TokenKind::Word(text) => format!("`{text}`"),
         TokenKind::Integer(n) => format!("`{n}`"),
-        TokenKind::Quoted(text) => format!("\"{text}\""),
+        TokenKind::Quoted(text) | TokenKind::Text(text) => format!("\"{text}\""),
         TokenKind::Symbol(symbol) => format!("`{symbol}`"),
         TokenKind::End => "end of file".to_string(),
     }
+}
+
+// The text up to the closing quote or, in an interpolated string, up to the next `{`, and how long it is written.
+fn text(source: &str, at: usize, interpolated: bool) -> Result<(String, usize), Diagnostic> {
+    let mut out = String::new();
+    let mut characters = source.char_indices().peekable();
+    while let Some((i, c)) = characters.next() {
+        let next = characters.peek().map(|(_, next)| *next);
+        match c {
+            '\n' => break,
+            '"' => return Ok((out, i)),
+            '\\' => match next {
+                Some(escaped @ ('"' | '\\')) => {
+                    out.push(escaped);
+                    characters.next();
+                }
+                _ => return Err(Diagnostic::error("unknown escape", at + i..at + i + 1, "here").note("write `\\\"` for a quote and `\\\\` for a backslash")),
+            },
+            '{' | '}' if interpolated && next == Some(c) => {
+                out.push(c);
+                characters.next();
+            }
+            '{' if interpolated => return Ok((out, i)),
+            '}' if interpolated => return Err(Diagnostic::error("`}` without `{`", at + i..at + i + 1, "here").note("write `}}` for the character itself")),
+            _ => out.push(c),
+        }
+    }
+
+    Err(Diagnostic::error("unterminated string", at.saturating_sub(1)..at, "string starts here"))
 }
 
 // `base` shifts every span so all files share one offset space.
 pub fn tokenize(source: &str, base: usize) -> Result<Vec<Token>, Diagnostic> {
     let mut out = Vec::new();
     let mut i = 0;
+    // Whether this is inside the `{ }` of an interpolated string.
+    let mut inside = false;
     while i < source.len() {
         let rest = &source[i..];
         let c = rest.chars().next().unwrap();
@@ -62,17 +101,28 @@ pub fn tokenize(source: &str, base: usize) -> Result<Vec<Token>, Diagnostic> {
             continue;
         }
 
-        let (kind, length) = if c == '"' {
-            let Some(length) = rest[1..].find(['"', '\n']).filter(|&n| rest[1 + n..].starts_with('"')) else {
-                return Err(Diagnostic::error("unterminated string", at..at + 1, "string starts here"));
-            };
+        let opens = !inside && rest.starts_with(OPEN_TEXT);
+        if opens || (inside && c == '}') {
+            let symbol = if opens { OPEN_TEXT } else { "}" };
+            out.push(Token { kind: TokenKind::Symbol(symbol), span: at..at + symbol.len() });
+            i += symbol.len();
+            let (piece, length) = text(&source[i..], base + i, true)?;
+            out.push(Token { kind: TokenKind::Text(piece), span: base + i..base + i + length });
+            i += length;
+            inside = source[i..].starts_with('{');
+            out.push(Token { kind: TokenKind::Symbol(if inside { "{" } else { CLOSE_TEXT }), span: base + i..base + i + 1 });
+            i += 1;
+            continue;
+        }
 
-            (TokenKind::Quoted(rest[1..1 + length].to_string()), length + 2)
+        let (kind, length) = if c == '"' {
+            let (text, length) = text(&rest[1..], at + 1, false)?;
+            (TokenKind::Quoted(text), length + 2)
         } else if c.is_ascii_digit() {
             // Takes in letters too, so `0x10` and `1_000` are one wrong number and not a number and a name.
             let length = rest.find(|ch: char| !unicode_ident::is_xid_continue(ch)).unwrap_or(rest.len());
             let text = &rest[..length];
-            // C++ reads a leading 0 as octal.
+            // Many languages read a leading 0 as octal.
             if !text.bytes().all(|b| b.is_ascii_digit()) || (text.len() > 1 && text.starts_with('0')) {
                 return Err(Diagnostic::error(format!("invalid number `{text}`"), at..at + length, "here").note("write a number in plain decimal digits, such as `1000`"));
             }

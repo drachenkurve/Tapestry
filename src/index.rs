@@ -1,49 +1,6 @@
-use std::collections::HashMap;
-
-use crate::parse::{Assertion, Assignment, ConstBody, Expression, Item, Name, Numeric, Parameter, Reference, Span, Statement, Term, Tree, VariableKind};
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SymbolKind {
-    Enum,
-    Constant,
-    Bool,
-    // An `int` or enum-typed variable.
-    Variable,
-    ConstInt,
-    ConstBool,
-    Stage,
-    Rule,
-    Ending,
-    Assertion,
-    Checkpoint,
-    Parameter,
-}
-
-impl SymbolKind {
-    pub fn word(self) -> &'static str {
-        match self {
-            SymbolKind::Enum => "enum",
-            SymbolKind::Constant => "constant",
-            SymbolKind::Bool => "bool",
-            SymbolKind::Variable => "variable",
-            SymbolKind::ConstInt => "const int",
-            SymbolKind::ConstBool => "const bool",
-            SymbolKind::Stage => "stage",
-            SymbolKind::Rule => "rule",
-            SymbolKind::Ending => "ending",
-            SymbolKind::Assertion => "assert",
-            SymbolKind::Checkpoint => "checkpoint",
-            SymbolKind::Parameter => "parameter",
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct Symbol {
-    pub name: String,
-    pub kind: SymbolKind,
-    pub span: Span,
-}
+use crate::load::Loaded;
+use crate::names::{Names, Space, Symbol, SymbolKind};
+use crate::syntax::{ExpressionKind, ItemKind, Name, Parameter, Path, Piece, Reference, Span, Statement, Tree, VariableKind};
 
 #[derive(Debug)]
 pub struct Occurrence {
@@ -53,41 +10,32 @@ pub struct Occurrence {
 }
 
 // Every declared name and every place it is used, over one loaded root.
-#[derive(Debug, Default)]
 pub struct Index {
-    pub symbols: Vec<Symbol>,
+    pub names: Names,
+    // By where they start.
     pub occurrences: Vec<Occurrence>,
     pub keywords: Vec<Span>,
-    globals: HashMap<String, Vec<usize>>,
-    // Each stage's rules by name.
-    rules: HashMap<(usize, String), usize>,
+    // Parameters and local consts around the part being looked through.
     scope: Vec<usize>,
 }
-
-// Everything a name can mean where a value is expected; the grounder checks the type.
-const VALUES: [SymbolKind; 6] = [SymbolKind::Bool, SymbolKind::Variable, SymbolKind::ConstBool, SymbolKind::ConstInt, SymbolKind::Parameter, SymbolKind::Constant];
-const ARGUMENTS: [SymbolKind; 2] = [SymbolKind::Parameter, SymbolKind::Constant];
 
 // A part of the story still to look through.
 enum Visit<'a> {
     Expression(usize),
-    Numeric(&'a Numeric),
     Statement(usize),
-    Assertion(usize),
-    // The parameters from here on are in scope until `Leave` drops them again.
-    Enter(&'a [Parameter]),
+    Type(&'a Path),
+    // The name is in scope from here on until `Leave` drops it again.
+    Enter(&'a Name, SymbolKind),
     Leave(usize),
 }
 
 impl Index {
-    pub fn build(items: &[Item], tree: &Tree, keywords: Vec<Span>) -> Index {
-        let mut index = Index { keywords, ..Index::default() };
-        for item in items {
-            index.declare_item(item);
-        }
-
-        for item in items {
-            index.use_item(item, tree);
+    pub fn new(loaded: &Loaded) -> Index {
+        let mut index = Index { names: Names::new(loaded), occurrences: Vec::new(), keywords: loaded.keywords.clone(), scope: Vec::new() };
+        let declarations = index.names.symbols.iter().enumerate().filter(|(_, symbol)| symbol.kind != SymbolKind::Module);
+        index.occurrences = declarations.map(|(i, symbol)| Occurrence { span: symbol.span.clone(), symbol: i, declaration: true }).collect();
+        for item in loaded.items() {
+            index.item(&item.kind, &loaded.tree);
         }
 
         index.occurrences.sort_by_key(|o| o.span.start);
@@ -103,117 +51,85 @@ impl Index {
         self.occurrences.iter().filter(move |o| o.symbol == symbol)
     }
 
-    fn declare(&mut self, name: &Name, kind: SymbolKind) -> usize {
-        let symbol = self.symbols.len();
-        self.symbols.push(Symbol { name: name.text.clone(), kind, span: name.span.clone() });
-        self.occurrences.push(Occurrence { span: name.span.clone(), symbol, declaration: true });
-        if kind != SymbolKind::Parameter {
-            self.globals.entry(name.text.clone()).or_default().push(symbol);
-        }
-
-        symbol
+    pub fn within(&self, span: &Span) -> &[Occurrence] {
+        let start = self.occurrences.partition_point(|o| o.span.start < span.start);
+        let end = self.occurrences.partition_point(|o| o.span.start < span.end);
+        &self.occurrences[start..end]
     }
 
-    fn declare_item(&mut self, item: &Item) {
+    fn found(&mut self, name: &Name, symbol: Option<usize>) {
+        self.occurrences.extend(symbol.map(|symbol| Occurrence { span: name.span.clone(), symbol, declaration: false }));
+    }
+
+    fn mention(&mut self, path: &Path, spaces: &[Space]) {
+        self.found_module(&path.around);
+        let symbol = self.names.look(path, spaces).ok().flatten();
+        self.found(&path.name, symbol);
+    }
+
+    fn found_module(&mut self, around: &[Name]) {
+        if let Some(last) = around.last() {
+            let symbol = self.names.module_symbol(around);
+            self.found(last, symbol);
+        }
+    }
+
+    // A parameter or local const in scope wins over global names, innermost first.
+    fn value(&mut self, path: &Path) {
+        let local = path.alone().and_then(|text| self.scope.iter().rev().copied().find(|&symbol| self.names.symbols[symbol].name == text));
+        match local {
+            Some(symbol) => self.found(&path.name, Some(symbol)),
+            None => self.mention(path, &[Space::Value, Space::Constant]),
+        }
+    }
+
+    fn rule(&mut self, reference: &Reference, inside: &mut Vec<Visit>) {
+        let path = &reference.path;
+        if let Some((name, around)) = path.around.split_last() {
+            let stage = Path { around: around.to_vec(), name: name.clone() };
+            match self.names.look(&stage, &[Space::Stage]) {
+                Ok(Some(_)) => self.mention(&stage, &[Space::Stage]),
+                _ => self.found_module(&path.around),
+            }
+        }
+
+        let symbol = self.names.find_rule(path, "").ok();
+        self.found(&path.name, symbol);
+        inside.extend(reference.arguments.iter().map(|&argument| Visit::Expression(argument)));
+    }
+
+    fn item(&mut self, item: &ItemKind, tree: &Tree) {
         match item {
-            Item::Enum(name, constants) => {
-                self.declare(name, SymbolKind::Enum);
-                for constant in constants {
-                    self.declare(constant, SymbolKind::Constant);
-                }
+            ItemKind::Import(path) => {
+                let whole: Vec<Name> = path.around.iter().chain([&path.name]).cloned().collect();
+                self.found_module(&whole);
             }
-            Item::Variable(declaration) => {
-                let kind = if matches!(declaration.kind, VariableKind::Bool(_)) { SymbolKind::Bool } else { SymbolKind::Variable };
-                self.declare(&declaration.name, kind);
-            }
-            Item::Const(declaration) => {
-                let kind = if matches!(declaration.body, ConstBody::Condition(_)) { SymbolKind::ConstBool } else { SymbolKind::ConstInt };
-                self.declare(&declaration.name, kind);
-            }
-            Item::Stage(name, rules) => {
-                let stage = self.declare(name, SymbolKind::Stage);
-                for rule in rules {
-                    let symbol = self.declare(&rule.name, SymbolKind::Rule);
-                    self.rules.entry((stage, rule.name.text.clone())).or_insert(symbol);
-                }
-            }
-            Item::Ending(name, ..) => {
-                self.declare(name, SymbolKind::Ending);
-            }
-            Item::Assert(name, _) => {
-                self.declare(name, SymbolKind::Assertion);
-            }
-            Item::Checkpoint(name, _) => {
-                self.declare(name, SymbolKind::Checkpoint);
-            }
-            Item::Start(_) | Item::Import(..) => {}
-        }
-    }
-
-    // Parameters in scope win over global names, innermost first.
-    fn resolve(&self, text: &str, kinds: &[SymbolKind]) -> Option<usize> {
-        if kinds.contains(&SymbolKind::Parameter)
-            && let Some(&symbol) = self.scope.iter().rev().find(|&&s| self.symbols[s].name == text)
-        {
-            return Some(symbol);
-        }
-
-        self.globals.get(text)?.iter().copied().find(|&s| kinds.contains(&self.symbols[s].kind))
-    }
-
-    fn mention(&mut self, name: &Name, kinds: &[SymbolKind]) {
-        if let Some(symbol) = self.resolve(&name.text, kinds) {
-            self.occurrences.push(Occurrence { span: name.span.clone(), symbol, declaration: false });
-        }
-    }
-
-    fn reference(&mut self, reference: &Reference, kinds: &[SymbolKind]) {
-        if let Some(stage) = &reference.stage {
-            self.mention(stage, &[SymbolKind::Stage]);
-        }
-
-        self.mention(&reference.name, kinds);
-        for argument in &reference.arguments {
-            self.mention(argument, &ARGUMENTS);
-        }
-    }
-
-    fn use_item<'a>(&mut self, item: &'a Item, tree: &'a Tree) {
-        match item {
-            Item::Variable(declaration) => {
-                if let VariableKind::Enum { type_name, .. } = &declaration.kind {
-                    self.mention(type_name, &[SymbolKind::Enum]);
-                }
-
-                for t in &declaration.indices {
-                    self.mention(t, &[SymbolKind::Enum]);
+            ItemKind::Variable(declaration) => {
+                for index in &declaration.indices {
+                    self.mention(index, &[Space::Type]);
                 }
 
                 match &declaration.kind {
-                    VariableKind::Int { min, max, initial, .. } => self.visit(tree, [min, max, initial].map(Visit::Numeric)),
-                    VariableKind::Enum { initial, .. } => self.mention(initial, &[SymbolKind::Constant]),
-                    VariableKind::Bool(initial) => self.visit(tree, [Visit::Expression(*initial)]),
+                    VariableKind::Int { min, max, .. } => self.visit(tree, [*min, *max].map(Visit::Expression)),
+                    VariableKind::Enum(type_name) => self.mention(type_name, &[Space::Type]),
+                    VariableKind::Bool => {}
                 }
+
+                self.visit(tree, [Visit::Expression(declaration.initial)]);
             }
-            Item::Const(declaration) => {
-                let body = match &declaration.body {
-                    ConstBody::Condition(body) => Visit::Expression(*body),
-                    ConstBody::Number(body) => Visit::Numeric(body),
-                };
-                self.visit(tree, [Visit::Enter(&declaration.parameters), body, Visit::Leave(0)]);
-            }
-            Item::Start(name) => self.mention(name, &[SymbolKind::Stage]),
-            Item::Stage(_, rules) => {
+            ItemKind::Const(declaration) => self.visit(tree, [Visit::Expression(declaration.body)]),
+            ItemKind::Function(declaration) => self.visit(tree, parameters(&declaration.parameters).chain(statements(&declaration.statements))),
+            ItemKind::Start(path) => self.mention(path, &[Space::Stage]),
+            ItemKind::Stage(_, rules) => {
                 for rule in rules {
-                    self.visit(tree, rule.limit.iter().chain(&rule.weight).map(Visit::Numeric));
-                    let body = rule.condition.iter().map(|&c| Visit::Expression(c)).chain(rule.statements.iter().map(|&s| Visit::Statement(s)));
-                    self.visit(tree, std::iter::once(Visit::Enter(&rule.parameters)).chain(body).chain([Visit::Leave(0)]));
+                    self.visit(tree, expressions(rule.limit.iter().chain(&rule.weight)));
+                    self.visit(tree, parameters(&rule.parameters).chain(expressions(&rule.condition)).chain(statements(&rule.statements)));
                 }
             }
-            Item::Ending(_, condition, _) => self.visit(tree, condition.iter().map(|&c| Visit::Expression(c))),
-            Item::Assert(_, assertion) => self.visit(tree, [Visit::Assertion(*assertion)]),
-            Item::Checkpoint(_, statements) => self.visit(tree, statements.iter().map(|&s| Visit::Statement(s))),
-            Item::Enum(..) | Item::Import(..) => {}
+            ItemKind::Ending(_, condition, block) => self.visit(tree, expressions(condition).chain(statements(block))),
+            ItemKind::Assert(_, claim) => self.visit(tree, [Visit::Expression(*claim)]),
+            ItemKind::Checkpoint(_, block) => self.visit(tree, statements(block)),
+            ItemKind::Enum(..) => {}
         }
     }
 
@@ -221,93 +137,83 @@ impl Index {
     fn visit<'a>(&mut self, tree: &'a Tree, first: impl IntoIterator<Item = Visit<'a>>) {
         let mut inside: Vec<Visit> = first.into_iter().collect();
         let mut left: Vec<Visit> = Vec::new();
+        self.scope.clear();
         loop {
             left.extend(inside.drain(..).rev());
             let Some(visit) = left.pop() else {
                 break;
             };
 
-            // A body with a parameter of its own.
             let depth = self.scope.len();
-            let mut scoped = |parameter: &'a Parameter, body: &mut dyn Iterator<Item = Visit<'a>>| {
-                inside.push(Visit::Enter(std::slice::from_ref(parameter)));
-                inside.extend(body);
-                inside.push(Visit::Leave(depth));
-            };
-
             match visit {
-                Visit::Enter(parameters) => {
-                    for parameter in parameters {
-                        let symbol = self.declare(&parameter.name, SymbolKind::Parameter);
-                        self.scope.push(symbol);
-                        self.mention(&parameter.type_name, &[SymbolKind::Enum]);
-                    }
+                Visit::Type(path) => self.mention(path, &[Space::Type]),
+                Visit::Enter(name, kind) => {
+                    let module = self.names.module_at(name.span.start);
+                    let symbol = self.names.add(Symbol { name: name.text.clone(), kind, span: name.span.clone(), module, exported: false });
+                    self.occurrences.push(Occurrence { span: name.span.clone(), symbol, declaration: true });
+                    self.scope.push(symbol);
                 }
                 Visit::Leave(depth) => self.scope.truncate(depth),
-                Visit::Numeric(numeric) => {
-                    for (_, term) in &numeric.terms {
-                        match term {
-                            Term::Integer(_) => {}
-                            Term::Name(reference) => self.reference(reference, &VALUES),
-                            Term::Times(reference) => self.times(reference),
-                            Term::Count(parameter, body) => scoped(parameter, &mut [Visit::Expression(*body)].into_iter()),
-                            Term::Sum(parameter, body) => scoped(parameter, &mut [Visit::Numeric(&tree.numerics[*body])].into_iter()),
+                Visit::Expression(expression) => match &tree.expressions[expression].kind {
+                    ExpressionKind::Integer(_) => {}
+                    ExpressionKind::Name(reference) => {
+                        if !reference.is_stage() {
+                            self.value(&reference.path);
                         }
+
+                        inside.extend(expressions(&reference.arguments));
                     }
-                }
-                Visit::Expression(expression) => match &tree.expressions[expression] {
-                    Expression::Atom(reference) => self.reference(reference, &VALUES),
-                    Expression::Value(numeric) => inside.push(Visit::Numeric(numeric)),
-                    Expression::Compare(left, _, right) => inside.extend([left, right].map(Visit::Numeric)),
-                    Expression::Stage(_, name) => self.mention(name, &[SymbolKind::Stage]),
-                    Expression::Not(inner) => inside.push(Visit::Expression(*inner)),
-                    Expression::And(parts) | Expression::Or(parts) => inside.extend(parts.iter().map(|&part| Visit::Expression(part))),
-                    Expression::Quantified(_, parameter, body) => scoped(parameter, &mut [Visit::Expression(*body)].into_iter()),
-                },
-                Visit::Assertion(assertion) => match &tree.assertions[assertion] {
-                    Assertion::Always(condition) | Assertion::Sometimes(condition) => inside.push(Visit::Expression(*condition)),
-                    Assertion::Reachable(reference) => self.mention(&reference.name, &[SymbolKind::Ending]),
-                    Assertion::Fires(reference) => self.times(reference),
-                    Assertion::Not(inner) => inside.push(Visit::Assertion(*inner)),
-                    Assertion::And(parts) | Assertion::Or(parts) => inside.extend(parts.iter().map(|&part| Visit::Assertion(part))),
+                    ExpressionKind::Compare(operator, left, right) => match tree.stage_test(*operator, *left, *right) {
+                        Some(Ok(stage)) => self.mention(stage, &[Space::Stage]),
+                        _ => inside.extend([*left, *right].map(Visit::Expression)),
+                    },
+                    ExpressionKind::Arithmetic(_, left, right) => inside.extend([*left, *right].map(Visit::Expression)),
+                    ExpressionKind::Clamp(parts) => inside.extend(expressions(parts)),
+                    ExpressionKind::And(parts) | ExpressionKind::Or(parts) => inside.extend(expressions(parts)),
+                    ExpressionKind::Negate(inner) | ExpressionKind::Not(inner) | ExpressionKind::Always(inner) | ExpressionKind::Sometimes(inner) => {
+                        inside.push(Visit::Expression(*inner));
+                    }
+                    ExpressionKind::Fold(_, parameter, body) => {
+                        inside.extend(parameters(std::slice::from_ref(parameter)).chain([Visit::Expression(*body), Visit::Leave(depth)]));
+                    }
+                    ExpressionKind::Reachable(reference) => self.mention(&reference.path, &[Space::Ending]),
+                    ExpressionKind::Times(reference) | ExpressionKind::Fires(reference) => self.rule(reference, &mut inside),
                 },
                 Visit::Statement(statement) => match &tree.statements[statement] {
-                    Statement::Move(name) => self.mention(name, &[SymbolKind::Stage]),
-                    Statement::Assign(reference, assignment, _) => {
-                        self.reference(reference, &VALUES);
-                        inside.push(match assignment {
-                            Assignment::Set(value) => Visit::Expression(*value),
-                            Assignment::Add(amount) => Visit::Numeric(amount),
-                        });
+                    Statement::Move(path) => self.mention(path, &[Space::Stage]),
+                    Statement::Assign(target, _, value, _) => {
+                        self.value(&target.path);
+                        inside.extend(expressions(target.arguments.iter().chain([value])));
                     }
-                    Statement::For(parameter, body) => scoped(parameter, &mut body.iter().map(|&s| Visit::Statement(s))),
+                    Statement::Foreach(parameter, body) => {
+                        inside.extend(parameters(std::slice::from_ref(parameter)).chain(statements(body)).chain([Visit::Leave(depth)]));
+                    }
                     Statement::If(condition, then, otherwise) => {
                         inside.push(Visit::Expression(*condition));
-                        inside.extend(then.iter().chain(otherwise).map(|&s| Visit::Statement(s)));
+                        for block in [then, otherwise] {
+                            inside.extend(statements(block).chain([Visit::Leave(depth)]));
+                        }
                     }
+                    Statement::Print(pieces) => {
+                        inside.extend(pieces.iter().filter_map(|piece| if let Piece::Value(value) = piece { Some(Visit::Expression(*value)) } else { None }));
+                    }
+                    // Its own value cannot read it yet.
+                    Statement::Local(declaration) => inside.extend([Visit::Expression(declaration.body), Visit::Enter(&declaration.name, SymbolKind::Local)]),
+                    Statement::Return(value, _) => inside.push(Visit::Expression(*value)),
                 },
             }
         }
     }
+}
 
-    fn times(&mut self, reference: &Reference) {
-        let rule = reference
-            .stage
-            .as_ref()
-            .and_then(|stage| self.resolve(&stage.text, &[SymbolKind::Stage]))
-            .and_then(|stage| self.rules.get(&(stage, reference.name.text.clone())).copied());
+fn expressions<'a>(list: impl IntoIterator<Item = &'a usize>) -> impl Iterator<Item = Visit<'a>> {
+    list.into_iter().map(|&expression| Visit::Expression(expression))
+}
 
-        if let Some(stage) = &reference.stage {
-            self.mention(stage, &[SymbolKind::Stage]);
-        }
+fn statements(list: &[usize]) -> impl Iterator<Item = Visit<'_>> {
+    list.iter().map(|&statement| Visit::Statement(statement))
+}
 
-        match rule {
-            Some(symbol) => self.occurrences.push(Occurrence { span: reference.name.span.clone(), symbol, declaration: false }),
-            None => self.mention(&reference.name, &[SymbolKind::Rule, SymbolKind::Variable, SymbolKind::Bool]),
-        }
-
-        for argument in &reference.arguments {
-            self.mention(argument, &ARGUMENTS);
-        }
-    }
+fn parameters(list: &[Parameter]) -> impl Iterator<Item = Visit<'_>> {
+    list.iter().flat_map(|parameter| parameter.type_name.iter().map(Visit::Type).chain([Visit::Enter(&parameter.name, SymbolKind::Parameter)]))
 }
