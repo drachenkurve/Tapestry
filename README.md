@@ -292,16 +292,16 @@ A trace of more than 100 steps shows only its first and last 50.
 
 Measured with `tapestry check` on Windows 11, on a Ryzen 7 5800H (8 cores, 16 threads) with 32 GB of memory.
 Each story has 5, 6 or 7 independent `int(0..9)` variables, each raised by a rule of its own, so it has 10^5, 10^6 or 10^7 states.
-Times are the median of five runs, start of the program included.
+Times are the median of at least five runs, start of the program included.
 
 | Threads \ states | 100,000 | 1,000,000 | 10,000,000 |
 | ---: | ---: | ---: | ---: |
-| 1 | 0.08 s | 1.08 s | 15.17 s |
-| 2 | 0.08 s | 0.74 s | 9.35 s |
-| 4 | 0.08 s | 0.53 s | 6.43 s |
-| 8 | 0.09 s | 0.45 s | 4.83 s |
-| 16 | 0.10 s | 0.48 s | 4.68 s |
-| Peak memory, any number of threads | 16 MB | 84 MB | 599 MB |
+| 1 | 0.09 s | 1.02 s | 12.91 s |
+| 2 | 0.08 s | 0.63 s | 8.81 s |
+| 4 | 0.07 s | 0.54 s | 5.64 s |
+| 8 | 0.08 s | 0.45 s | 4.45 s |
+| 16 | 0.09 s | 0.49 s | 4.40 s |
+| Peak memory, any number of threads | 17 MB | 88 MB | 522 MB |
 
 `check` stops with an error when free memory runs short, or above 2,000,000,000 states.
 The language server stops at 10,000,000 states, so that saving stays quick.
@@ -313,7 +313,7 @@ One story may have up to 100,000 variables and 20,000,000 rule instances, condit
 
 `editors/vscode` holds a VS Code extension that runs `tapestry lsp`:
 
-- name and type errors while typing; on save, the full search of the stories that changed
+- name and type errors while typing; on save, the full search of the stories that changed, in the background
 - go to definition, find references and rename across `import`ed files
 - outline, completion, hover
 - highlighting that follows the contextual keywords
