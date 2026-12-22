@@ -89,6 +89,15 @@ struct Grounder<'a> {
 }
 
 pub fn ground(items: &[Item]) -> Result<Model, Vec<Diagnostic>> {
+    // A rule or const with parameters is grounded once per instance, so one mistake can be found many times.
+    build(items).map_err(|mut errors| {
+        let mut seen = HashSet::new();
+        errors.retain(|e| seen.insert((e.message.clone(), e.span.clone())));
+        errors
+    })
+}
+
+fn build(items: &[Item]) -> Result<Model, Vec<Diagnostic>> {
     let mut g = Grounder::default();
     for item in items {
         if let Item::Enum(name, constants) = item {
