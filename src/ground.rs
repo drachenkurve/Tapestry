@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::diagnostic::Diagnostic;
 use crate::index::Index;
@@ -259,22 +260,24 @@ struct Grounder<'a> {
     at: Span,
     bytes: usize,
     room: usize,
+    stop: &'a AtomicBool,
     // Set once there is no more room; from then on nothing more is grounded, and this is the one error reported.
     too_large: Option<Diagnostic>,
 }
 
 // None for a file without `start`: its names and types are checked, but there is no story to search.
 // `room` is about how many bytes the story may take.
-pub fn ground(loaded: &Loaded, index: &Index, room: usize) -> Result<Option<Model>, Vec<Diagnostic>> {
+// Once `stop` is set the rest is skipped, and what comes back means nothing.
+pub fn ground(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Result<Option<Model>, Vec<Diagnostic>> {
     // A rule or function with parameters is grounded once per instance, so one mistake can be found many times.
-    build(loaded, index, room).map_err(|mut errors| {
+    build(loaded, index, room, stop).map_err(|mut errors| {
         let mut seen = HashSet::new();
         errors.retain(|e| seen.insert((e.message.clone(), e.span.clone())));
         errors
     })
 }
 
-fn build(loaded: &Loaded, index: &Index, room: usize) -> Result<Option<Model>, Vec<Diagnostic>> {
+fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Result<Option<Model>, Vec<Diagnostic>> {
     let names = &index.names;
     let mut g = Grounder {
         tree: &loaded.tree,
@@ -298,6 +301,7 @@ fn build(loaded: &Loaded, index: &Index, room: usize) -> Result<Option<Model>, V
         at: 0..0,
         bytes: 0,
         room,
+        stop,
         too_large: None,
     };
 
@@ -424,6 +428,10 @@ impl<'a> Grounder<'a> {
     // Asks for room before it is used; false when the story is too large.
     fn grow(&mut self, bytes: usize) -> bool {
         self.bytes = self.bytes.saturating_add(bytes);
+        if self.stop.load(Ordering::Relaxed) {
+            self.room = 0;
+        }
+
         if self.bytes > self.room && self.too_large.is_none() {
             let label = format!("would take more than {} MB", self.room >> 20);
             let error = Diagnostic::error("the story is too large", self.at.clone(), label);

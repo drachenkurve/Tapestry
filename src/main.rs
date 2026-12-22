@@ -20,6 +20,7 @@ mod tests;
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 
 use diagnostic::{Diagnostic, SourceMap};
 use model::Model;
@@ -186,5 +187,5 @@ fn report(diagnostics: &[Diagnostic], map: &SourceMap) {
 fn load(path: &Path, map: &mut SourceMap) -> Result<Option<Model>, Vec<Diagnostic>> {
     let loaded = load::load(path, map, &load::Disk).map_err(|d| vec![d])?;
     let room = if cfg!(test) { 64 << 20 } else { memory::available() / 2 };
-    ground::ground(&loaded, &index::Index::new(&loaded), room)
+    ground::ground(&loaded, &index::Index::new(&loaded), room, &AtomicBool::new(false))
 }

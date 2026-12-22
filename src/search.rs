@@ -1,6 +1,6 @@
 use std::ops::Range;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::memory;
 use crate::model::{Fault, Model, State, StepBuffers};
@@ -41,6 +41,8 @@ impl Graph {
     }
 }
 
+pub type Stop<'a> = dyn Fn() -> bool + Sync + 'a;
+
 // How to search: what to leave out, and when to give up.
 pub struct Search<'a> {
     // The counters to leave out, one entry per variable.
@@ -50,8 +52,8 @@ pub struct Search<'a> {
     pub forgotten: &'a [Bits],
     pub limit: usize,
     pub threads: usize,
-    // Set from outside once nobody wants the result any more.
-    pub stop: &'a AtomicBool,
+    // Asked between batches: true once nobody wants the result any more. It may take its time, to let others go first.
+    pub stop: &'a Stop<'a>,
 }
 
 // What a search is for. Each thread visits states in a row with a visitor of its own, and `join` puts them together in order.
@@ -274,7 +276,7 @@ fn too_many(graph: &Graph, new: usize, limit: usize) -> Option<String> {
 
 // Why a search cannot go on, if it cannot.
 fn stop(graph: &Graph, search: &Search, all_real: bool, edges: usize) -> Option<String> {
-    if search.stop.load(Ordering::Relaxed) {
+    if (search.stop)() {
         return Some("the search was called off".to_string());
     }
 

@@ -4,10 +4,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use crossbeam_channel::{Sender, after, never, select, unbounded};
+use crossbeam_channel::{Receiver, Sender, after, never, select, unbounded};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
 use lsp_types as lsp;
 use serde::de::DeserializeOwned;
@@ -18,7 +18,7 @@ use crate::diagnostic::{Diagnostic, Level, SourceMap};
 use crate::ground;
 use crate::index::Index;
 use crate::lexer::{self, TokenKind};
-use crate::load::{self, Files as _, Outline};
+use crate::load::{self, Files as _, Loaded, Outline};
 use crate::memory;
 use crate::model::Model;
 use crate::names::SymbolKind;
@@ -33,10 +33,6 @@ pub const KEYWORDS: [&str; 37] = [
 
 const TOKEN_TYPES: [&str; 12] = ["keyword", "type", "enumMember", "variable", "property", "function", "namespace", "method", "event", "macro", "class", "parameter"];
 
-// An editor searches on every save, so it gives up on a loose story much earlier than `tapestry check`.
-const STATE_LIMIT: usize = 10_000_000;
-// The same for how many bytes a story may take, while a line is only half written.
-const ROOM: usize = 1 << 28;
 
 // Bit 0: declaration, bit 1: read only.
 const TOKEN_MODIFIERS: [&str; 2] = ["declaration", "readonly"];
@@ -94,35 +90,52 @@ fn completion_kind(kind: SymbolKind) -> lsp::CompletionItemKind {
 // Edits that follow each other faster than this are analyzed once, together.
 const QUIET: Duration = Duration::from_millis(20);
 
+// Work on another thread, which is called off when nobody holds this any more.
+struct Work(Arc<AtomicBool>);
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 // One root file with every file it uses, as last analyzed.
 struct Analysis {
+    // Tells it from the analyses before it.
+    number: u64,
     root: PathBuf,
     map: SourceMap,
     // None when a file could not be read or parsed.
-    index: Option<Index>,
+    index: Option<Arc<Index>>,
     diagnostics: Vec<Diagnostic>,
-    // None when there are errors, or no `start`.
+    // What is left to ground, until a thread takes it.
+    loaded: Option<Loaded>,
+    grounding: Option<Work>,
+    // None until it is grounded, when there are errors or no `start`, and once it was searched.
     model: Option<Arc<Model>>,
+    // Whether it was saved and not searched yet.
+    search: bool,
+    // Whether its search ran short of memory beside others, and gets all of it next.
+    alone: bool,
 }
 
 // The files a story was read from, with their text.
 type Sources = Vec<(PathBuf, String)>;
 
 impl Analysis {
-    fn new(root: PathBuf, files: &Files) -> Self {
+    fn new(number: u64, root: PathBuf, files: &Files) -> Self {
         let mut map = SourceMap::default();
-        let (index, diagnostics, model) = match load::load(&root, &mut map, files) {
+        let (index, diagnostics, loaded) = match load::load(&root, &mut map, files) {
             Err(diagnostic) => (None, vec![diagnostic], None),
-            Ok(loaded) => {
-                let index = Index::new(&loaded);
-                match ground::ground(&loaded, &index, ROOM.min(memory::available() / 2)) {
-                    Ok(model) => (Some(index), Vec::new(), model.map(Arc::new)),
-                    Err(diagnostics) => (Some(index), diagnostics, None),
-                }
-            }
+            Ok(loaded) => (Some(Arc::new(Index::new(&loaded))), Vec::new(), Some(loaded)),
         };
 
-        Analysis { root, map, index, diagnostics, model }
+        Analysis { number, root, map, index, diagnostics, loaded, grounding: None, model: None, search: false, alone: false }
+    }
+
+    // Whether all its mistakes are known.
+    fn is_grounded(&self) -> bool {
+        self.loaded.is_none() && self.grounding.is_none()
     }
 
     fn sources(&self) -> Sources {
@@ -192,15 +205,45 @@ impl load::Files for Files {
     }
 }
 
-// A search on its own thread; only one runs at a time, because each uses every processor.
-struct Running {
-    root: PathBuf,
-    sources: Sources,
-    stop: Arc<AtomicBool>,
+// Searches take turns, a batch each, because each uses every processor: a small story is done soon, however large the others are.
+#[derive(Default)]
+struct Turns {
+    // The next number to give out, and the one whose turn it is.
+    numbers: Mutex<(u64, u64)>,
+    changed: Condvar,
 }
 
-// What a search found, or None if it was called off.
-type Found = Option<Vec<Diagnostic>>;
+impl Turns {
+    fn take(&self) {
+        let mut numbers = lock(&self.numbers);
+        let mine = numbers.0;
+        numbers.0 += 1;
+        while numbers.1 != mine {
+            numbers = self.changed.wait(numbers).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn give(&self) {
+        lock(&self.numbers).1 += 1;
+        self.changed.notify_all();
+    }
+}
+
+// A search on a thread of its own.
+struct Running {
+    number: u64,
+    root: PathBuf,
+    sources: Sources,
+    _work: Work,
+}
+
+// What another thread is done with.
+enum Event {
+    // The number of an analysis, and its story or its mistakes.
+    Grounded(u64, Result<Option<Arc<Model>>, Vec<Diagnostic>>),
+    // The number of a search, and what it found and whether it saw everything, or None if it was called off.
+    Searched(u64, Option<(Vec<Diagnostic>, bool)>),
+}
 
 // What has to be done before the next answer.
 #[derive(Default)]
@@ -221,12 +264,15 @@ struct Server {
     // What each file uses, with the text that says so.
     outlines: HashMap<PathBuf, (String, Outline)>,
     analyses: Vec<Analysis>,
+    // How many analyses there were.
+    analyzed: u64,
     // The last full search of each root, with the files it was made from.
     checked: HashMap<PathBuf, (Sources, Vec<Diagnostic>)>,
-    running: Option<Running>,
-    // Stories to search next, the last one first.
-    waiting: Vec<(PathBuf, Arc<Model>, Sources)>,
-    found: Sender<Found>,
+    running: Vec<Running>,
+    // How many searches there were.
+    searched: u64,
+    turns: Arc<Turns>,
+    events: Sender<Event>,
     pending: Pending,
     // What the editor was told about each file.
     published: HashMap<PathBuf, Vec<lsp::Diagnostic>>,
@@ -277,17 +323,19 @@ pub fn run(connection: &Connection) -> Result<(), Box<dyn Error + Sync + Send>> 
         None => parameters.root_uri.into_iter().collect(),
     };
 
-    let (sender, found) = unbounded();
+    let (sender, events) = unbounded();
     let mut server = Server {
         folders: folders.iter().filter_map(path_of).map(|folder| normalize(&folder)).collect(),
         files: Files::default(),
         on_disk: Vec::new(),
         outlines: HashMap::new(),
         analyses: Vec::new(),
+        analyzed: 0,
         checked: HashMap::new(),
-        running: None,
-        waiting: Vec::new(),
-        found: sender,
+        running: Vec::new(),
+        searched: 0,
+        turns: Arc::default(),
+        events: sender,
         pending: Pending { files: true, analysis: true, search: true, publish: true },
         published: HashMap::new(),
     };
@@ -315,7 +363,7 @@ pub fn run(connection: &Connection) -> Result<(), Box<dyn Error + Sync + Send>> 
                 Ok(Message::Response(_)) => {}
                 Err(_) => break,
             },
-            recv(found) -> result => server.finish(result.ok().flatten()),
+            recv(events) -> event => server.finish(event?, &events, connection)?,
             recv(quiet) -> _ => server.settle(connection)?,
         }
     }
@@ -401,6 +449,7 @@ impl Server {
 
         if pending.analysis {
             self.analyze();
+            self.ground_changed();
         }
 
         if pending.search {
@@ -464,70 +513,143 @@ impl Server {
         let mut shares: Vec<&mut [&mut (PathBuf, Option<Analysis>)]> = changed.chunks_mut(each).collect();
         search::on_threads(&mut shares, |_, share| {
             for (root, analysis) in share.iter_mut().map(|story| &mut **story) {
-                *analysis = Some(Analysis::new(root.clone(), &self.files));
+                *analysis = Some(Analysis::new(0, root.clone(), &self.files));
             }
         });
+        for analysis in changed.into_iter().filter_map(|(_, analysis)| analysis.as_mut()) {
+            self.analyzed += 1;
+            analysis.number = self.analyzed;
+        }
+
         self.analyses = stories.into_iter().filter_map(|(_, analysis)| analysis).collect();
     }
 
-    // Queues the stories whose files are not as they were at their last search.
-    fn plan_searches(&mut self) {
-        self.waiting.clear();
-        self.checked.retain(|root, _| self.analyses.iter().any(|a| a.root == *root));
-        let mut wanted = false;
-        for analysis in self.analyses.iter().rev() {
-            let Some(model) = &analysis.model else {
-                continue;
-            };
-
-            if self.running.as_ref().is_some_and(|running| running.root == analysis.root && analysis.is_from(&running.sources)) {
-                wanted = true;
-            } else if !self.checked.get(&analysis.root).is_some_and(|(sources, _)| analysis.is_from(sources)) {
-                self.waiting.push((analysis.root.clone(), model.clone(), analysis.sources()));
+    // Grounds the changed stories on other threads, because a large one takes longer than an answer may.
+    fn ground_changed(&mut self) {
+        let mut work = Vec::new();
+        for analysis in &mut self.analyses {
+            if let (Some(loaded), Some(index)) = (analysis.loaded.take(), &analysis.index) {
+                let stop = Arc::new(AtomicBool::new(false));
+                analysis.grounding = Some(Work(stop.clone()));
+                work.push((analysis.number, loaded, index.clone(), stop));
             }
         }
 
-        if !wanted && let Some(running) = &self.running {
-            running.stop.store(true, Ordering::Relaxed);
+        if work.is_empty() {
+            return;
+        }
+
+        let numbers: Vec<u64> = work.iter().map(|(number, ..)| *number).collect();
+        let events = self.events.clone();
+        let ground = move || {
+            let mut threads = vec![(); work.len().min(search::default_threads())];
+            // The search needs the other half of the memory.
+            let room = memory::available() / 2 / threads.len();
+            let left = Mutex::new(work.into_iter());
+            let next = || lock(&left).next();
+            search::on_threads(&mut threads, |_, _| {
+                while let Some((number, loaded, index, stop)) = next() {
+                    let grounded = catch_unwind(AssertUnwindSafe(|| ground::ground(&loaded, &index, room, &stop)));
+                    // Nobody listens any more once the server ends.
+                    let _ = events.send(Event::Grounded(number, grounded.unwrap_or(Ok(None)).map(|model| model.map(Arc::new))));
+                }
+            });
+        };
+
+        if std::thread::Builder::new().spawn(ground).is_err() {
+            self.analyses.iter_mut().filter(|a| numbers.contains(&a.number)).for_each(|a| a.grounding = None);
         }
     }
 
+    // Marks the stories whose files are not as they were at their last search.
+    fn plan_searches(&mut self) {
+        self.checked.retain(|root, _| self.analyses.iter().any(|a| a.root == *root));
+        for analysis in &mut self.analyses {
+            analysis.search = !self.checked.get(&analysis.root).is_some_and(|(sources, _)| analysis.is_from(sources));
+        }
+
+        self.running.retain(|running| self.analyses.iter().any(|a| a.root == running.root && a.is_from(&running.sources)));
+    }
+
+    // Starts every search that waits; those that need all the memory go one by one, after the others.
     fn search_next(&mut self) {
-        if self.running.is_some() {
-            return;
+        let waiting = |a: &&Analysis| a.search && a.model.is_some() && !self.running.iter().any(|running| running.root == a.root);
+        let mut next: Vec<&Analysis> = self.analyses.iter().filter(waiting).filter(|a| !a.alone).collect();
+        if next.is_empty() && self.running.is_empty() {
+            next.extend(self.analyses.iter().find(waiting));
         }
 
-        let Some((root, model, sources)) = self.waiting.pop() else {
-            return;
-        };
+        for analysis in next {
+            let Some(model) = analysis.model.clone() else {
+                continue;
+            };
 
-        let stop = Arc::new(AtomicBool::new(false));
-        self.running = Some(Running { root, sources, stop: stop.clone() });
-        let sender = self.found.clone();
-        let search = move || {
-            let found = catch_unwind(AssertUnwindSafe(|| check::check_until(&model, search::default_threads(), STATE_LIMIT, &stop)));
-            // Nobody listens any more once the server ends.
-            let _ = sender.send(found.ok().flatten().map(|(diagnostics, _)| diagnostics));
-        };
+            self.searched += 1;
+            let number = self.searched;
+            let stop = Arc::new(AtomicBool::new(false));
+            let work = Work(stop.clone());
+            let (events, turns) = (self.events.clone(), self.turns.clone());
+            let search = move || {
+                let pass = || {
+                    turns.give();
+                    turns.take();
+                    stop.load(Ordering::Relaxed)
+                };
+                turns.take();
+                let found = catch_unwind(AssertUnwindSafe(|| check::check_until(&model, search::default_threads(), search::STATE_LIMIT, &pass)));
+                turns.give();
+                let found = found.map(|found| found.map(|(diagnostics, summary)| (diagnostics, summary.complete)));
+                let _ = events.send(Event::Searched(number, found.unwrap_or_else(|_| Some((Vec::new(), true)))));
+            };
 
-        if std::thread::Builder::new().spawn(search).is_err() {
-            self.running = None;
+            if std::thread::Builder::new().spawn(search).is_ok() {
+                self.running.push(Running { number, root: analysis.root.clone(), sources: analysis.sources(), _work: work });
+            }
         }
     }
 
-    fn finish(&mut self, found: Found) {
-        if let (Some(running), Some(found)) = (self.running.take(), found) {
-            self.checked.insert(running.root, (running.sources, found));
+    // Takes over what another thread did, and tells the editor once nothing else is done.
+    fn finish(&mut self, event: Event, events: &Receiver<Event>, connection: &Connection) -> Result<(), Box<dyn Error + Sync + Send>> {
+        match event {
+            Event::Grounded(number, grounded) => {
+                if let Some(analysis) = self.analyses.iter_mut().find(|a| a.number == number) {
+                    analysis.grounding = None;
+                    match grounded {
+                        Ok(model) => analysis.model = model,
+                        Err(diagnostics) => analysis.diagnostics = diagnostics,
+                    }
+                }
+            }
+            Event::Searched(number, found) => {
+                let running = self.running.iter().position(|running| running.number == number).map(|at| self.running.remove(at));
+                if let (Some(running), Some((diagnostics, complete))) = (running, found) {
+                    let again = !complete && !self.running.is_empty();
+                    if let Some(analysis) = self.analyses.iter_mut().find(|a| a.root == running.root && a.is_from(&running.sources)) {
+                        analysis.search = again;
+                        analysis.alone = again;
+                        if !again {
+                            analysis.model = None;
+                        }
+                    }
+
+                    if !again {
+                        self.checked.insert(running.root.clone(), (running.sources.clone(), diagnostics));
+                    }
+                }
+            }
         }
 
         self.pending.publish = true;
+        if events.is_empty() && !self.pending.analysis {
+            self.settle(connection)?;
+        }
+
+        Ok(())
     }
 
     fn call_off(&mut self) {
-        self.waiting.clear();
-        if let Some(running) = &self.running {
-            running.stop.store(true, Ordering::Relaxed);
-        }
+        self.analyses.clear();
+        self.running.clear();
     }
 
     fn publish(&mut self, connection: &Connection) -> Result<(), Box<dyn Error + Sync + Send>> {
@@ -565,8 +687,14 @@ impl Server {
             }
         }
 
+        // Until its story is grounded, a file keeps what was said about it, instead of losing it for a moment.
+        for file in self.analyses.iter().filter(|a| !a.is_grounded()).flat_map(|a| &a.map.files) {
+            by_file.remove(&self.files.canonical(&file.path));
+        }
+
         // A file that is gone has nothing to report any more.
-        for path in self.published.keys() {
+        let files: HashSet<PathBuf> = self.files().into_iter().collect();
+        for path in self.published.keys().filter(|path| !files.contains(*path)) {
             by_file.entry(path.clone()).or_default();
         }
 
@@ -655,7 +783,7 @@ impl Server {
 
     fn occurrence_at(&self, position: &lsp::TextDocumentPositionParams) -> Option<(&Analysis, &Index, usize)> {
         let (analysis, file) = self.locate(&position.text_document.uri)?;
-        let index = analysis.index.as_ref()?;
+        let index = analysis.index.as_deref()?;
         let offset = analysis.map.offset(file, position.position.line, position.position.character);
         let occurrence = index.at(offset)?;
         Some((analysis, index, occurrence.symbol))
@@ -755,7 +883,7 @@ impl Server {
 
     fn outline(&self, uri: &lsp::Uri) -> Option<lsp::DocumentSymbolResponse> {
         let (analysis, file) = self.locate(uri)?;
-        let index = analysis.index.as_ref()?;
+        let index = analysis.index.as_deref()?;
         let in_file = |span: &Span| analysis.map.file_of(span.start) == Some(file);
         #[allow(deprecated)]
         let entry = |symbol: usize, children: Option<Vec<lsp::DocumentSymbol>>| {
@@ -818,7 +946,7 @@ impl Server {
 
     fn semantic_tokens(&self, uri: &lsp::Uri) -> Option<lsp::SemanticTokensResult> {
         let (analysis, file) = self.locate(uri)?;
-        let index = analysis.index.as_ref()?;
+        let index = analysis.index.as_deref()?;
         let mut spans: Vec<(Span, u32, u32)> = index.keywords.iter().map(|span| (span.clone(), 0, 0)).collect();
         spans.extend(index.occurrences.iter().map(|o| {
             let (token, modifiers) = token_type(index.names.symbols[o.symbol].kind);
@@ -939,6 +1067,47 @@ mod tests {
         json!({ "textDocument": { "uri": uri }, "position": { "line": line, "character": character } })
     }
 
+    fn serve_folder(directory: &Path) -> (std::thread::JoinHandle<()>, Client) {
+        let (server_side, client_side) = Connection::memory();
+        let server = std::thread::spawn(move || run(&server_side).unwrap());
+        let mut client = Client { connection: client_side, next_id: 0 };
+        client.request("initialize", json!({ "capabilities": {}, "workspaceFolders": [{ "uri": uri_of(&normalize(directory)), "name": "test" }] }));
+        client.notify("initialized", json!({}));
+        (server, client)
+    }
+
+    fn flags(count: usize, rule: &str) -> String {
+        let names: Vec<String> = (0..count).map(|i| format!("황무지_{i}")).collect();
+        format!("enum 장소 {{ {} }}\nbool 방문[장소] = false;\nstart 메가톤;\nstage 메가톤 {{ {rule} }}\nending 끝;\n", names.join(", "))
+    }
+
+    // Neither a story with more states than fit nor one that takes long to ground keeps the others waiting.
+    #[test]
+    fn a_huge_story_gives_way() {
+        let directory = std::env::temp_dir().join(format!("tapestry-lsp-huge-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("a.tap"), flags(60, "rule 탐험(장소 x) when !방문[x] { 방문[x] = true; }")).unwrap();
+        std::fs::write(directory.join("b.tap"), flags(1500, "rule 이동(장소 x, 장소 y) when !방문[x] && !방문[y] { 방문[x] = true; }")).unwrap();
+        let small = "bool 문_열림 = false;\nstart 볼트;\nstage 볼트 { rule 열기 when !문_열림 { 문_열림 = true; } }\nending 탈출 when !문_열림;\n";
+        std::fs::write(directory.join("c.tap"), small).unwrap();
+        let uri = uri_of(&normalize(&directory.join("c.tap")));
+
+        let (server, mut client) = serve_folder(&directory);
+        client.wait_for(&uri, "dead end");
+
+        // The same once the huge one is well on its way.
+        std::thread::sleep(Duration::from_millis(500));
+        let changed = small.replace("탈출", "탈출_실패");
+        std::fs::write(directory.join("c.tap"), &changed).unwrap();
+        client.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri, "languageId": "tapestry", "version": 1, "text": changed } }));
+        client.notify("textDocument/didSave", json!({ "textDocument": { "uri": uri } }));
+        client.wait_for(&uri, "ending `탈출_실패` is unreachable");
+
+        client.request("shutdown", Value::Null);
+        client.notify("exit", Value::Null);
+        server.join().unwrap();
+    }
+
     #[test]
     fn server_answers_over_a_connection() {
         let directory = std::env::temp_dir().join(format!("tapestry-lsp-{}", std::process::id()));
@@ -946,14 +1115,9 @@ mod tests {
         std::fs::write(directory.join("flags.tap"), "export bool 텐페니_사망 = false;\nexport bool 타워_완료 = false;\nexport bool 계약_완료 = false;\n").unwrap();
         let main = "import flags;\nstart 텐페니_타워;\nstage 텐페니_타워 {\n    rule 구울_입주_협상 when !텐페니_사망 && !타워_완료 { 타워_완료 = true; }\n    rule 텐페니_처형 when !텐페니_사망 && !계약_완료 { 텐페니_사망 = true; 계약_완료 = true; }\n}\nending 둘_다_완료 when 타워_완료 && 계약_완료;\n";
         std::fs::write(directory.join("main.tap"), main).unwrap();
-        let folder = uri_of(&normalize(&directory));
         let main_uri = uri_of(&normalize(&directory.join("main.tap")));
 
-        let (server_side, client_side) = Connection::memory();
-        let server = std::thread::spawn(move || run(&server_side).unwrap());
-        let mut client = Client { connection: client_side, next_id: 0 };
-        client.request("initialize", json!({ "capabilities": {}, "workspaceFolders": [{ "uri": folder, "name": "test" }] }));
-        client.notify("initialized", json!({}));
+        let (server, mut client) = serve_folder(&directory);
 
         // The full search runs at startup and finds Holloway's Tenpenny dead end.
         client.wait_for(&main_uri, "dead end");
