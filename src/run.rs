@@ -1,13 +1,15 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
+use std::time::{Duration, Instant};
 
+use crate::memory;
 use crate::model::{Fault, Model, State, ValueKind};
 use crate::report::Report;
-use crate::search::{Choices, Search, Visit, explore};
-use crate::store::Bits;
+use crate::search::{Choices, STATE_LIMIT, Search, Visit, explore};
+use crate::store::{Bits, States, hash};
 
-// A play that is still going after this many steps counts as endless.
-const STEP_LIMIT: usize = 100_000;
+// How often a long play says that it is still going.
+const PATIENCE: Duration = Duration::from_secs(1);
 
 // SplitMix64: small, seedable and good enough for picking choices.
 pub struct Random(u64);
@@ -36,20 +38,63 @@ enum Outcome {
     // The ending could not be worked out.
     Failed(Box<Fault>),
     Stuck,
-    TooLong,
+    Endless,
+}
+
+// Every state that can follow `from`, if a play can stop in none of them.
+// `None` if it can stop, or if there are more than `limit` states.
+fn endless_from(model: &Model, from: &State, limit: usize) -> Result<Option<States>, String> {
+    let mut states = States::new(model, &vec![false; model.variables.len()]);
+    let (mut state, mut packed) = (State::new(), Vec::new());
+    states.pack(from, &mut packed);
+    states.add(&packed);
+    let mut at = 0;
+    let mut checked = 1;
+    while at < states.len() {
+        states.read(at, &mut state);
+        let mut stops = true;
+        for next in model.steps(&state).into_iter().filter_map(|choice| choice.next.ok()) {
+            stops = false;
+            states.pack(&next, &mut packed);
+            states.add(&packed);
+        }
+
+        if stops || states.len() > limit {
+            return Ok(None);
+        }
+
+        // Arrays double as they grow, so twice the states have to fit beside these.
+        if states.len() >= checked {
+            checked = states.len() * 2;
+            if checked > STATE_LIMIT || memory::available() < checked * (states.size() * 4 + 16) {
+                return Err(format!("no end after {limit} steps, and memory ran short after {} states while looking for one", states.len()));
+            }
+        }
+
+        at += 1;
+    }
+
+    Ok(Some(states))
 }
 
 // Plays `runs` games picking among valid choices by rule weight and reports how they end.
-pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random) -> String {
+// A play is endless only once a search from where it stands finds no way to stop.
+// It searches each time the play doubles in length, for no more states than steps, so searching costs about as much as playing.
+pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random) -> Result<String, String> {
     let mut outcomes: BTreeMap<String, usize> = BTreeMap::new();
     let mut total_steps = 0;
+    let mut longest = 0;
+    let mut ended = 0;
+    let mut endless: Vec<States> = Vec::new();
+    let mut packed = Vec::new();
     let values: Vec<usize> = (0..model.variables.len()).filter(|&v| model.variables[v].kind == ValueKind::Int && !model.variables[v].hidden).collect();
     // The least, the sum and the most of each.
     let mut finals: Vec<Option<(i64, i128, i64)>> = vec![None; values.len()];
     let mut report = Report::default();
-    for _ in 0..runs {
+    for run in 1..=runs {
         let mut state = model.checkpoints[checkpoint].state.clone();
-        let mut steps = 0;
+        let mut steps: usize = 0;
+        let mut told = Instant::now();
         let outcome = loop {
             let choices = model.steps(&state);
             if choices.is_empty() {
@@ -65,8 +110,27 @@ pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random
                 break Outcome::Stuck;
             }
 
-            if steps == STEP_LIMIT {
-                break Outcome::TooLong;
+            if let Some(first) = endless.first() {
+                first.pack(&state, &mut packed);
+                let hash = hash(&packed);
+                if endless.iter().any(|states| states.find(hash, &packed).is_some()) {
+                    break Outcome::Endless;
+                }
+            }
+
+            if steps.is_power_of_two() {
+                // A play no longer than one that ended is not worth a search.
+                if steps >= longest
+                    && let Some(states) = endless_from(model, &state, steps)?
+                {
+                    endless.push(states);
+                    break Outcome::Endless;
+                }
+            }
+
+            if told.elapsed() >= PATIENCE {
+                crate::complain(&format!("play {run} of {runs} is still going after {steps} steps and is not known to be endless; Ctrl+C stops it\n"));
+                told = Instant::now();
             }
 
             // Weighted pick: a rule with `weight 3` is three times as likely as one with the default 1.
@@ -82,15 +146,23 @@ pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random
             steps += 1;
         };
 
+        let is_endless = matches!(outcome, Outcome::Endless);
         let label = match outcome {
             Outcome::Ending(ending) => format!("ending `{}`", model.endings[ending].name),
             Outcome::DeadEnd => "dead end".to_string(),
             Outcome::Failed(fault) => format!("stuck: the ending {}", fault.brief()),
             Outcome::Stuck => "stuck: every choice goes out of range or fails".to_string(),
-            Outcome::TooLong => format!("no end after {STEP_LIMIT} steps"),
+            Outcome::Endless => "endless: no ending or dead end can be reached".to_string(),
         };
 
         *outcomes.entry(label).or_default() += 1;
+        // An endless play has no length and no final values.
+        if is_endless {
+            continue;
+        }
+
+        ended += 1;
+        longest = longest.max(steps);
         total_steps += steps;
         for (i, &variable) in values.iter().enumerate() {
             let value = state[variable + 1];
@@ -114,17 +186,21 @@ pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random
         }
     }
 
-    out += &format!("average length: {:.1} steps\n", total_steps as f64 / runs.max(1) as f64);
+    if ended == 0 {
+        return Ok(out);
+    }
+
+    out += &format!("average length: {:.1} steps\n", total_steps as f64 / ended as f64);
     if !values.is_empty() {
         out += "final ints (min / average / max):\n";
     }
 
     for (i, &variable) in values.iter().enumerate() {
         let (least, sum, most) = finals[i].unwrap_or_default();
-        out += &format!("  {}: {least} / {:.2} / {most}\n", model.variables[variable].name, sum as f64 / runs.max(1) as f64);
+        out += &format!("  {}: {least} / {:.2} / {most}\n", model.variables[variable].name, sum as f64 / ended as f64);
     }
 
-    out
+    Ok(out)
 }
 
 // Step-by-step play on the terminal: pick a numbered choice, `u` undoes, 0 quits.

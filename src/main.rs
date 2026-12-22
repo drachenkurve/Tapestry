@@ -139,8 +139,13 @@ fn main() -> ExitCode {
             let seed = arguments
                 .seed
                 .unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64));
-            let report = run::random(&model, checkpoint, arguments.runs, &mut run::Random::new(seed));
-            return print(&format!("{report}seed: {seed}\n"));
+            match run::random(&model, checkpoint, arguments.runs, &mut run::Random::new(seed)) {
+                Ok(report) => return print(&format!("{report}seed: {seed}\n")),
+                Err(message) => {
+                    complain(&format!("error: {message}\nseed: {seed}\n"));
+                    return ExitCode::FAILURE;
+                }
+            }
         }
         "play" => {
             if let Err(error) = run::play(&model, checkpoint, &mut std::io::stdin().lock(), &mut std::io::stdout()) {

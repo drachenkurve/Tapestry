@@ -624,8 +624,8 @@ fn random_runs_are_reproducible() {
         ending 끝 when 결정함;
     ";
     let model = model(source).1.unwrap();
-    let a = run::random(&model, 0, 200, &mut run::Random::new(7));
-    let b = run::random(&model, 0, 200, &mut run::Random::new(7));
+    let a = run::random(&model, 0, 200, &mut run::Random::new(7)).unwrap();
+    let b = run::random(&model, 0, 200, &mut run::Random::new(7)).unwrap();
     assert_eq!(a, b);
     assert!(a.contains("100.00%  ending `끝` (200)"), "{a}");
 }
@@ -832,7 +832,7 @@ fn weights_bias_random_plays() {
         ending 폭파 when stage == 텐페니_타워;
     ";
     let model = model(source).1.unwrap();
-    let report = run::random(&model, 0, 4000, &mut run::Random::new(11));
+    let report = run::random(&model, 0, 4000, &mut run::Random::new(11)).unwrap();
     let share = |name: &str| -> f64 {
         let line = report.lines().find(|l| l.contains(&format!("`{name}`"))).unwrap();
         line.trim().split('%').next().unwrap().trim().parse().unwrap()
@@ -891,6 +891,37 @@ fn state_nobody_reads_is_a_warning() {
 }
 
 #[test]
+fn random_plays_that_can_never_end_are_endless() {
+    // Half the plays fall into a loop of 1000 states; the others end after one step.
+    let source = "int[0, 999] 캡 = 0; bool 감금 = false; bool 자유 = false; start 볼트; stage 볼트 {
+            rule 탈출 when !감금 && !자유 { 자유 = true; }
+            rule 갇힘 when !감금 && !자유 { 감금 = true; }
+            rule 세기 when 감금 && 캡 < 999 { 캡 += 1; }
+            rule 다시 when 감금 && 캡 == 999 { 캡 = 0; }
+        } ending 끝 when 자유;";
+    let report = run::random(&model(source).1.unwrap(), 0, 100, &mut run::Random::new(1)).unwrap();
+    assert!(report.contains("endless: no ending or dead end can be reached (") && report.contains("ending `끝` ("), "{report}");
+    // Endless plays count for neither the average length nor the final values.
+    assert!(report.contains("average length: 1.0 steps\n") && report.contains("캡: 0 / 0.00 / 0\n"), "{report}");
+
+    let always = source.replace("자유 = false", "자유 = false; bool 문 = false").replace("탈출 when", "탈출 when 문 &&");
+    let report = run::random(&model(&always).1.unwrap(), 0, 100, &mut run::Random::new(1)).unwrap();
+    assert_eq!(report, "100 random plays from `start`\n  100.00%  endless: no ending or dead end can be reached (100)\n");
+}
+
+#[test]
+fn a_long_random_play_may_finish() {
+    let source = "int[0, 150000] 캡 = 0; start 메가톤; stage 메가톤 { rule 줍기 when 캡 < 150000 { 캡 += 1; } } ending 끝 when 캡 == 150000;";
+    let report = run::random(&model(source).1.unwrap(), 0, 2, &mut run::Random::new(1)).unwrap();
+    assert!(report.contains("ending `끝` (2)") && report.contains("average length: 150000.0 steps"), "{report}");
+
+    // Every choice of the last state fails, which stops a play too.
+    let stuck = source.replace(" when 캡 < 150000", "").replace("150000", "3000");
+    let report = run::random(&model(&stuck).1.unwrap(), 0, 2, &mut run::Random::new(1)).unwrap();
+    assert!(report.contains("stuck: every choice goes out of range or fails (2)"), "{report}");
+}
+
+#[test]
 fn enum_variables_hold_one_constant() {
     let source = "
         enum 동료 { 도그미트, 파우크스, 찰리 }
@@ -908,7 +939,7 @@ fn enum_variables_hold_one_constant() {
     assert_eq!(summary.unwrap().reached, vec!["파우크스와", "그대로"]);
 
     // An enum is not a number, so random runs leave it out of the final int ranges.
-    let text = run::random(&model(source).1.unwrap(), 0, 10, &mut run::Random::new(1));
+    let text = run::random(&model(source).1.unwrap(), 0, 10, &mut run::Random::new(1)).unwrap();
     assert!(!text.contains("동행"), "{text}");
 }
 
@@ -1643,7 +1674,7 @@ fn a_long_chain_of_modules_works() {
 #[test]
 fn weights_may_add_up_to_more_than_32_bits() {
     let source = "start 메가톤; stage 메가톤 { rule 가 limit 1 weight 2147483647 { } rule 나 limit 1 weight 2147483647 { } rule 다 limit 1 weight 2 { } } ending 끝;";
-    let report = run::random(&model(source).1.unwrap(), 0, 100, &mut run::Random::new(1));
+    let report = run::random(&model(source).1.unwrap(), 0, 100, &mut run::Random::new(1)).unwrap();
     assert!(report.contains("ending `끝` (100)"), "{report}");
 }
 
@@ -1806,7 +1837,7 @@ fn endings_print_ranges_and_rules_print_in_traces() {
     assert_eq!(trace, "trace: start `메가톤` -> 메가톤.줍기 (\"캡 3\") -> 메가톤.줍기 (\"캡 4\") -> 메가톤.떠나기(도그미트)");
 
     let model = model(source).1.unwrap();
-    let report = run::random(&model, 0, 500, &mut run::Random::new(3));
+    let report = run::random(&model, 0, 500, &mut run::Random::new(3)).unwrap();
     assert!(report.contains("ending `끝` prints (min / average / max):\n  캡 2 / "), "{report}");
     let mut output = Vec::new();
     run::play(&model, 0, &mut "1\n3\n".as_bytes(), &mut output).unwrap();
