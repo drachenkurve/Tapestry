@@ -404,7 +404,7 @@ cargo build --release
 cd editors/vscode
 npm install
 npm run package
-code --install-extension tapestry-0.3.3.vsix
+code --install-extension tapestry-0.4.0.vsix
 ```
 
 Put `target/release/tapestry` on `PATH`, or set `tapestry.serverPath`. In a folder, every `.tap` file with a `start` is checked as its own story, and the names and types of files that no story uses are checked on their own.
