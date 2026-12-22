@@ -31,6 +31,9 @@ tapestry lsp
 
 `check` uses every processor. The result is the same for any number of threads.
 
+`run` plays on until each play stops. A play counts as endless only when no ending or dead end can be reached any more.
+It reports a long play on stderr every second; Ctrl+C stops it.
+
 The number next to an ending is how many different end states land on it, told apart only by the values the endings read.
 
 ## Example
@@ -370,7 +373,7 @@ The claims of an assert, and the "unreachable" and "never fires" diagnostics, lo
 | warning | a variable is never read; read it in an `assert` if it is only a marker |
 | information | why an ending is unreachable |
 | hint | an earlier ending always matches first |
-| hint | rule counters multiply the states (1,000,000 states or more, at least 4 times) |
+| hint | rule counters add 1,000,000 states or more |
 
 A rule or ending named in an `assert` is left to the assert and gets no diagnostic of its own.
 
