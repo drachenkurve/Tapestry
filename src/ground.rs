@@ -143,6 +143,7 @@ fn build(items: &[Item]) -> Result<Model, Vec<Diagnostic>> {
 
     // Counters must exist before any condition can read them through `times`.
     let schemas = g.declare_schemas(items);
+    g.check_consts(items);
     let rules = g.ground_rules();
     let endings = g.endings(items);
     let mut assertions = Assertions::default();
@@ -836,6 +837,30 @@ impl<'a> Grounder<'a> {
     fn hidden(&mut self, name: String, max: i64, rule: &Span) -> usize {
         self.variables.push(Variable { name, kind: ValueKind::Int, hidden: true, min: 0, max, initial: 0, clamp: false, declaration: rule.clone() });
         self.variables.len() - 1
+    }
+
+    // Grounds every const once, so a mistake in one that nothing uses is reported too.
+    fn check_consts(&mut self, items: &[Item]) {
+        for item in items {
+            let Item::Const(declaration) = item else {
+                continue;
+            };
+
+            let types = self.parameter_types(&declaration.parameters);
+            if types.len() != declaration.parameters.len() {
+                continue;
+            }
+
+            let first = types.iter().map(|&t| self.enumerations[t].constants[0]);
+            let bindings: Bindings = declaration.parameters.iter().map(|p| p.name.text.clone()).zip(first).collect();
+            self.expansion_stack.push(declaration.name.text.clone());
+            match &declaration.body {
+                ConstBody::Condition(body) => drop(self.condition(body, &bindings)),
+                ConstBody::Number(body) => drop(self.number(body, &bindings)),
+            }
+
+            self.expansion_stack.pop();
+        }
     }
 
     // The constant after `limit` or `weight`; one below `least` is reported and raised to it.

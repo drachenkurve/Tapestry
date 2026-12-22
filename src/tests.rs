@@ -1203,6 +1203,11 @@ fn numbers_stay_inside_an_int() {
 }
 
 #[test]
+fn a_const_nothing_uses_is_checked() {
+    assert_eq!(messages("enum 동료 { 도그미트 } const bool 틀림(동료 x) = x >= 1 && 없음; start 메가톤; stage 메가톤 { } ending 끝;"), ["cannot compare a `동료` with an int", "unknown name `없음`"]);
+}
+
+#[test]
 fn clamp_goes_before_int_only() {
     assert_eq!(messages("clamp bool 떠남 = false;"), ["expected `int` after `clamp`, found `bool`"]);
     assert_eq!(messages("int(0..3) 캡 = 0 clamp;"), ["expected `;`, found `clamp`"]);
