@@ -295,12 +295,12 @@ Times are the median of five runs, start of the program included.
 
 | Threads \ states | 100,000 | 1,000,000 | 10,000,000 |
 | ---: | ---: | ---: | ---: |
-| 1 | 0.07 s | 0.90 s | 13.27 s |
-| 2 | 0.07 s | 0.63 s | 9.37 s |
-| 4 | 0.07 s | 0.48 s | 6.00 s |
-| 8 | 0.08 s | 0.38 s | 4.39 s |
-| 16 | 0.09 s | 0.42 s | 4.36 s |
-| Peak memory, any number of threads | 16 MB | 83 MB | 599 MB |
+| 1 | 0.08 s | 1.08 s | 15.17 s |
+| 2 | 0.08 s | 0.74 s | 9.35 s |
+| 4 | 0.08 s | 0.53 s | 6.43 s |
+| 8 | 0.09 s | 0.45 s | 4.83 s |
+| 16 | 0.10 s | 0.48 s | 4.68 s |
+| Peak memory, any number of threads | 16 MB | 84 MB | 599 MB |
 
 `check` stops with an error when free memory runs short, or above 2,000,000,000 states.
 The language server stops at 10,000,000 states, so that saving stays quick.
