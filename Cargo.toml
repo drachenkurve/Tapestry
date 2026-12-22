@@ -5,6 +5,7 @@ edition = "2024"
 license = "PolyForm-Shield-1.0.0"
 
 [dependencies]
+crossbeam-channel = "0.5"
 lsp-server = "0.10.0"
 lsp-types = "0.97.0"
 serde = { version = "1.0.230", features = ["derive"] }

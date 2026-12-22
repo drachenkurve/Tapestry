@@ -43,8 +43,6 @@ pub struct Symbol {
     pub name: String,
     pub kind: SymbolKind,
     pub span: Span,
-    // The stage that holds a rule.
-    pub container: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -61,6 +59,8 @@ pub struct Index {
     pub occurrences: Vec<Occurrence>,
     pub keywords: Vec<Span>,
     globals: HashMap<String, Vec<usize>>,
+    // Each stage's rules by name.
+    rules: HashMap<(usize, String), usize>,
     scope: Vec<usize>,
 }
 
@@ -103,9 +103,9 @@ impl Index {
         self.occurrences.iter().filter(move |o| o.symbol == symbol)
     }
 
-    fn declare(&mut self, name: &Name, kind: SymbolKind, container: Option<usize>) -> usize {
+    fn declare(&mut self, name: &Name, kind: SymbolKind) -> usize {
         let symbol = self.symbols.len();
-        self.symbols.push(Symbol { name: name.text.clone(), kind, span: name.span.clone(), container });
+        self.symbols.push(Symbol { name: name.text.clone(), kind, span: name.span.clone() });
         self.occurrences.push(Occurrence { span: name.span.clone(), symbol, declaration: true });
         if kind != SymbolKind::Parameter {
             self.globals.entry(name.text.clone()).or_default().push(symbol);
@@ -117,33 +117,34 @@ impl Index {
     fn declare_item(&mut self, item: &Item) {
         match item {
             Item::Enum(name, constants) => {
-                self.declare(name, SymbolKind::Enum, None);
+                self.declare(name, SymbolKind::Enum);
                 for constant in constants {
-                    self.declare(constant, SymbolKind::Constant, None);
+                    self.declare(constant, SymbolKind::Constant);
                 }
             }
             Item::Variable(declaration) => {
                 let kind = if matches!(declaration.kind, VariableKind::Bool(_)) { SymbolKind::Bool } else { SymbolKind::Variable };
-                self.declare(&declaration.name, kind, None);
+                self.declare(&declaration.name, kind);
             }
             Item::Const(declaration) => {
                 let kind = if matches!(declaration.body, ConstBody::Condition(_)) { SymbolKind::ConstBool } else { SymbolKind::ConstInt };
-                self.declare(&declaration.name, kind, None);
+                self.declare(&declaration.name, kind);
             }
             Item::Stage(name, rules) => {
-                let stage = self.declare(name, SymbolKind::Stage, None);
+                let stage = self.declare(name, SymbolKind::Stage);
                 for rule in rules {
-                    self.declare(&rule.name, SymbolKind::Rule, Some(stage));
+                    let symbol = self.declare(&rule.name, SymbolKind::Rule);
+                    self.rules.entry((stage, rule.name.text.clone())).or_insert(symbol);
                 }
             }
             Item::Ending(name, ..) => {
-                self.declare(name, SymbolKind::Ending, None);
+                self.declare(name, SymbolKind::Ending);
             }
             Item::Assert(name, _) => {
-                self.declare(name, SymbolKind::Assertion, None);
+                self.declare(name, SymbolKind::Assertion);
             }
             Item::Checkpoint(name, _) => {
-                self.declare(name, SymbolKind::Checkpoint, None);
+                self.declare(name, SymbolKind::Checkpoint);
             }
             Item::Start(_) | Item::Import(..) => {}
         }
@@ -237,7 +238,7 @@ impl Index {
             match visit {
                 Visit::Enter(parameters) => {
                     for parameter in parameters {
-                        let symbol = self.declare(&parameter.name, SymbolKind::Parameter, None);
+                        let symbol = self.declare(&parameter.name, SymbolKind::Parameter);
                         self.scope.push(symbol);
                         self.mention(&parameter.type_name, &[SymbolKind::Enum]);
                     }
@@ -294,7 +295,7 @@ impl Index {
             .stage
             .as_ref()
             .and_then(|stage| self.resolve(&stage.text, &[SymbolKind::Stage]))
-            .and_then(|stage| self.symbols.iter().position(|s| s.kind == SymbolKind::Rule && s.container == Some(stage) && s.name == reference.name.text));
+            .and_then(|stage| self.rules.get(&(stage, reference.name.text.clone())).copied());
 
         if let Some(stage) = &reference.stage {
             self.mention(stage, &[SymbolKind::Stage]);

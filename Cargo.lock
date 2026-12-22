@@ -163,6 +163,7 @@ dependencies = [
 name = "tapestry"
 version = "0.3.2"
 dependencies = [
+ "crossbeam-channel",
  "lsp-server",
  "lsp-types",
  "serde",

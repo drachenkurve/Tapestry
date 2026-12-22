@@ -169,6 +169,6 @@ fn report(diagnostics: &[Diagnostic], map: &SourceMap) {
 }
 
 fn load(path: &Path, map: &mut SourceMap) -> Result<Model, Vec<Diagnostic>> {
-    let loaded = load::load(path, map, &load::read_disk).map_err(|d| vec![d])?;
+    let loaded = load::load(path, map, &load::Disk).map_err(|d| vec![d])?;
     ground::ground(&loaded.items, &loaded.tree)
 }
