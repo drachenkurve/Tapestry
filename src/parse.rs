@@ -212,7 +212,7 @@ enum Declared {
 
 // Items plus the spans of every word that was read as a keyword, for highlighting.
 pub fn parse(tokens: Vec<Token>) -> Result<(Vec<Item>, Vec<Span>), Diagnostic> {
-    let mut parser = Parser { tokens, position: 0, keywords: Vec::new() };
+    let mut parser = Parser { tokens, position: 0, depth: 0, keywords: Vec::new() };
     let items = parser.file()?;
     Ok((items, parser.keywords))
 }
@@ -221,12 +221,16 @@ const DECLARATION_WORDS: [&str; 11] = ["import", "enum", "bool", "int", "clamp",
 
 const DECLARATIONS: &str = "`import`, `enum`, `bool`, `int`, `clamp int`, an enum name, `const`, `start`, `stage`, `ending`, `assert` or `checkpoint`";
 
+// How deep expressions and blocks may nest. Everything that walks a story recurses, so this keeps it all inside the stack.
+pub const NESTING: usize = 256;
+
 // The one reserved word.
 pub const STAGE: &str = "stage";
 
 struct Parser {
     tokens: Vec<Token>,
     position: usize,
+    depth: usize,
     keywords: Vec<Span>,
 }
 
@@ -310,6 +314,18 @@ impl Parser {
     fn keyword(&mut self) {
         let span = self.advance().span;
         self.keywords.push(span);
+    }
+
+    // Runs a part of the grammar that can hold itself, unless it is nested too deep.
+    fn nested<T>(&mut self, part: impl FnOnce(&mut Self) -> Result<T, Diagnostic>) -> Result<T, Diagnostic> {
+        if self.depth == NESTING {
+            return Err(Diagnostic::error("nested too deep", self.span(), format!("more than {NESTING} levels")).note("split it with a `const`, or into several rules"));
+        }
+
+        self.depth += 1;
+        let out = part(self);
+        self.depth -= 1;
+        out
     }
 
     fn unexpected(&self, wanted: &str) -> Diagnostic {
@@ -618,6 +634,10 @@ impl Parser {
     }
 
     fn statement(&mut self) -> Result<Statement, Diagnostic> {
+        self.nested(Self::one_statement)
+    }
+
+    fn one_statement(&mut self) -> Result<Statement, Diagnostic> {
         let start = self.span().start;
         if self.eat_keyword("if") {
             self.expect_symbol("(")?;
@@ -674,12 +694,12 @@ impl Parser {
         Ok(Statement::Assign(target, assignment, span))
     }
 
-    fn starts_term(&self, n: usize) -> bool {
-        match self.peek_ahead(n) {
-            TokenKind::Word(_) | TokenKind::Integer(_) | TokenKind::Symbol("(") => true,
-            TokenKind::Symbol("-") => self.starts_term(n + 1),
-            _ => false,
+    fn starts_term(&self, mut n: usize) -> bool {
+        while self.is_symbol_at(n, "-") {
+            n += 1;
         }
+
+        matches!(self.peek_ahead(n), TokenKind::Word(_) | TokenKind::Integer(_) | TokenKind::Symbol("("))
     }
 
     // `a + b - 3`.
@@ -715,6 +735,10 @@ impl Parser {
 
     // `sign` times one term, which may have a `-` in front; a parenthesized numeric gives all of its terms.
     fn term(&mut self, sign: i64) -> Result<Vec<(i64, Term)>, Diagnostic> {
+        self.nested(|parser| parser.one_term(sign))
+    }
+
+    fn one_term(&mut self, sign: i64) -> Result<Vec<(i64, Term)>, Diagnostic> {
         if self.eat_symbol("-") {
             return self.term(-sign);
         }
@@ -856,6 +880,10 @@ impl Parser {
     // What `!`, `all`, `any` and `count` apply to: one name, number or `( )`, with more of them in front if need be.
     // It ends before any `+` or comparison.
     fn operand(&mut self) -> Result<Expression, Diagnostic> {
+        self.nested(Self::one_operand)
+    }
+
+    fn one_operand(&mut self) -> Result<Expression, Diagnostic> {
         if self.eat_symbol("!") {
             return Ok(Expression::Not(Box::new(self.operand()?)));
         }
@@ -908,6 +936,10 @@ impl Parser {
     }
 
     fn assertion_unary(&mut self) -> Result<Assertion, Diagnostic> {
+        self.nested(Self::one_assertion)
+    }
+
+    fn one_assertion(&mut self) -> Result<Assertion, Diagnostic> {
         if self.eat_symbol("!") {
             return Ok(Assertion::Not(Box::new(self.assertion_unary()?)));
         }

@@ -4,9 +4,14 @@ use crate::diagnostic::Diagnostic;
 use crate::lexer::{INT, INT_NOTE};
 use crate::model::{Assert, Change, Check, Checkpoint, Condition, Model, NamedCondition, Number, Rule, Schema, Stage, State, ValueKind, Variable};
 use crate::parse::{
-    Assertion, Assignment, ConstBody, Expression, Item, Name, Numeric, Operator, Parameter, Reference, Rule as WrittenRule, RuleKind,
+    Assertion, Assignment, ConstBody, Expression, Item, NESTING, Name, Numeric, Operator, Parameter, Reference, Rule as WrittenRule, RuleKind,
     Span, Statement, Term, VariableDeclaration, VariableKind,
 };
+
+// How many variables, and how many rule instances, conditions and effects in all, one story may ground to.
+// Every parameter and index multiplies them, so without a bound a few words could take all the memory.
+const VARIABLES: usize = if cfg!(test) { 10_000 } else { 100_000 };
+const PARTS: usize = if cfg!(test) { 100_000 } else { 4_000_000 };
 
 // Grounded asserts plus the state conditions their `always` and `sometimes` refer to.
 #[derive(Default)]
@@ -86,6 +91,12 @@ struct Grounder<'a> {
     schemas: Vec<SchemaEntry<'a>>,
     expansion_stack: Vec<String>,
     errors: Vec<Diagnostic>,
+    // The declaration being grounded, how many parts there are so far and how deep the current one is.
+    at: Span,
+    parts: usize,
+    depth: usize,
+    // Set once a bound is passed; from then on nothing more is grounded, and this is the one error reported.
+    too_large: Option<Diagnostic>,
 }
 
 pub fn ground(items: &[Item]) -> Result<Model, Vec<Diagnostic>> {
@@ -154,6 +165,7 @@ fn build(items: &[Item]) -> Result<Model, Vec<Diagnostic>> {
                 continue;
             }
 
+            g.at = name.span.clone();
             let check = g.check(assertion, &endings, &mut assertions);
             assertions.asserts.push(Assert { name: name.text.clone(), span: name.span.clone(), check });
         }
@@ -162,8 +174,14 @@ fn build(items: &[Item]) -> Result<Model, Vec<Diagnostic>> {
     let mut checkpoint_changes = Vec::new();
     for item in items {
         if let Item::Checkpoint(name, statements) = item {
+            g.at = name.span.clone();
             checkpoint_changes.push((name, g.statements(statements, &Bindings::new())));
         }
+    }
+
+    // Whatever is missing because of it would only show up as more errors.
+    if let Some(error) = g.too_large {
+        return Err(vec![error]);
     }
 
     if start.is_none() {
@@ -224,6 +242,48 @@ fn unknown(what: &str, name: &Name) -> Diagnostic {
 }
 
 impl<'a> Grounder<'a> {
+    // Makes room for `more` parts; false when the story is too large.
+    fn grow(&mut self, more: usize) -> bool {
+        self.parts = self.parts.saturating_add(more);
+        if self.parts > PARTS && self.too_large.is_none() {
+            self.too_large = Some(self.too_many(format!("more than {PARTS} rule instances, conditions and effects")));
+        }
+
+        self.too_large.is_none()
+    }
+
+    fn too_many(&self, label: String) -> Diagnostic {
+        Diagnostic::error("the story is too large", self.at.clone(), label).note("every parameter, index and quantifier multiplies the instances; use fewer, or smaller enums")
+    }
+
+    // Grounds one part that can hold others, unless it is nested too deep or the story is too large.
+    fn part<T>(&mut self, ground: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        if !self.grow(1) {
+            return None;
+        }
+
+        if self.depth == NESTING {
+            self.too_large = Some(Diagnostic::error("nested too deep", self.at.clone(), format!("more than {NESTING} levels")).note("the levels inside every `const` it uses count too"));
+            return None;
+        }
+
+        self.depth += 1;
+        let out = ground(self);
+        self.depth -= 1;
+        out
+    }
+
+    // The new variable's index.
+    fn add_variable(&mut self, variable: Variable) -> usize {
+        if self.variables.len() < VARIABLES {
+            self.variables.push(variable);
+        } else if self.too_large.is_none() {
+            self.too_large = Some(self.too_many(format!("more than {VARIABLES} variables, counting one for each `limit` and two for each `offer`")));
+        }
+
+        self.variables.len() - 1
+    }
+
     fn declare_enum(&mut self, name: &Name, constants: &[Name]) {
         if self.enumeration_index.contains_key(&name.text) {
             self.errors.push(duplicate("enum", name));
@@ -260,6 +320,7 @@ impl<'a> Grounder<'a> {
 
     fn declare_variable(&mut self, declaration: &VariableDeclaration) {
         let name = &declaration.name;
+        self.at = name.span.clone();
         if self.taken(name) {
             return;
         }
@@ -308,7 +369,7 @@ impl<'a> Grounder<'a> {
         self.declarations.insert(name.text.clone(), Declaration { base: self.variables.len(), indices: indices.clone(), kind });
         for arguments in self.combinations(&indices) {
             let instance = self.instance_name(&name.text, &arguments, "[]");
-            self.variables.push(Variable { name: instance, kind, hidden: false, min, max, initial, clamp, declaration: name.span.clone() });
+            self.add_variable(Variable { name: instance, kind, hidden: false, min, max, initial, clamp, declaration: name.span.clone() });
         }
     }
 
@@ -340,8 +401,13 @@ impl<'a> Grounder<'a> {
         index
     }
 
-    // Every combination of constants for the given enums, first enum slowest.
-    fn combinations(&self, enumerations: &[usize]) -> Vec<Vec<usize>> {
+    // Every combination of constants for the given enums, first enum slowest; none when that is too many.
+    fn combinations(&mut self, enumerations: &[usize]) -> Vec<Vec<usize>> {
+        let count = enumerations.iter().fold(1usize, |n, &e| n.saturating_mul(self.enumerations[e].constants.len()));
+        if !self.grow(count) {
+            return Vec::new();
+        }
+
         let mut out = vec![Vec::new()];
         for &enumeration in enumerations {
             out = out
@@ -549,6 +615,14 @@ impl<'a> Grounder<'a> {
 
     // An `int` expression; every term must be an int.
     fn number(&mut self, numeric: &Numeric, bindings: &Bindings) -> Option<Number> {
+        self.part(|g| g.one_number(numeric, bindings))
+    }
+
+    fn one_number(&mut self, numeric: &Numeric, bindings: &Bindings) -> Option<Number> {
+        if !self.grow(numeric.terms.len()) {
+            return None;
+        }
+
         let mut terms = Vec::new();
         for (sign, term) in &numeric.terms {
             let grounded = match term {
@@ -605,6 +679,10 @@ impl<'a> Grounder<'a> {
         let enumeration = self.enumeration_of(&parameter.type_name)?;
         let mut out = Vec::new();
         for constant in self.enumerations[enumeration].constants.clone() {
+            if !self.grow(1) {
+                return None;
+            }
+
             let mut inner = bindings.clone();
             inner.insert(parameter.name.text.clone(), constant);
             out.push(body(self, &inner));
@@ -635,6 +713,10 @@ impl<'a> Grounder<'a> {
     }
 
     fn condition(&mut self, expression: &Expression, bindings: &Bindings) -> Option<Condition> {
+        self.part(|g| g.one_condition(expression, bindings))
+    }
+
+    fn one_condition(&mut self, expression: &Expression, bindings: &Bindings) -> Option<Condition> {
         match expression {
             Expression::Atom(_) | Expression::Value(_) => match self.value_of(expression, ValueKind::Bool, &(0..0), bindings)? {
                 Typed::Bool(condition) => Some(condition),
@@ -779,6 +861,10 @@ impl<'a> Grounder<'a> {
 
     // A numeric expression made only of integers and `const int` names, evaluated now.
     fn constant_number(&mut self, numeric: &Numeric) -> Option<i64> {
+        self.part(|g| g.one_constant_number(numeric))
+    }
+
+    fn one_constant_number(&mut self, numeric: &Numeric) -> Option<i64> {
         let mut total = 0;
         for (sign, term) in &numeric.terms {
             let value = match term {
@@ -806,6 +892,10 @@ impl<'a> Grounder<'a> {
 
     // A condition made only of `true`, `false`, constant numbers and `const bool` names, evaluated now.
     fn constant_bool(&mut self, expression: &Expression, around: &Span) -> Option<bool> {
+        self.part(|g| g.one_constant_bool(expression, around))
+    }
+
+    fn one_constant_bool(&mut self, expression: &Expression, around: &Span) -> Option<bool> {
         match expression {
             Expression::Atom(reference) if reference.arguments.is_empty() && reference.stage.is_none() => {
                 let n = &reference.name.text;
@@ -841,8 +931,7 @@ impl<'a> Grounder<'a> {
 
     // A counter the grounder adds for a rule; its declaration is the rule's name.
     fn hidden(&mut self, name: String, max: i64, rule: &Span) -> usize {
-        self.variables.push(Variable { name, kind: ValueKind::Int, hidden: true, min: 0, max, initial: 0, clamp: false, declaration: rule.clone() });
-        self.variables.len() - 1
+        self.add_variable(Variable { name, kind: ValueKind::Int, hidden: true, min: 0, max, initial: 0, clamp: false, declaration: rule.clone() })
     }
 
     // Grounds every const once, so a mistake in one that nothing uses is reported too.
@@ -852,6 +941,7 @@ impl<'a> Grounder<'a> {
                 continue;
             };
 
+            self.at = declaration.name.span.clone();
             let types = self.parameter_types(&declaration.parameters);
             if types.len() != declaration.parameters.len() {
                 continue;
@@ -898,6 +988,7 @@ impl<'a> Grounder<'a> {
             }
 
             for written in rules {
+                self.at = written.name.span.clone();
                 if !seen.insert((stage, written.name.text.clone())) {
                     self.errors.push(duplicate("rule", &written.name));
                     continue;
@@ -936,6 +1027,7 @@ impl<'a> Grounder<'a> {
         for schema in 0..self.schemas.len() {
             let (stage, written, types) = (self.schemas[schema].stage, self.schemas[schema].written, self.schemas[schema].types.clone());
             let weight = self.schemas[schema].weight;
+            self.at = written.name.span.clone();
             for arguments in self.combinations(&types) {
                 let bindings: Bindings = written.parameters.iter().map(|p| p.name.text.clone()).zip(arguments.iter().copied()).collect();
                 let condition = written.condition.as_ref().map_or(Some(Condition::Constant(true)), |c| self.condition(c, &bindings));
@@ -978,7 +1070,10 @@ impl<'a> Grounder<'a> {
     fn statements(&mut self, statements: &[Statement], bindings: &Bindings) -> Vec<Change> {
         let mut out = Vec::new();
         for statement in statements {
-            self.statement(statement, bindings, &mut out);
+            self.part(|g| {
+                g.statement(statement, bindings, &mut out);
+                Some(())
+            });
         }
 
         out
@@ -1053,6 +1148,7 @@ impl<'a> Grounder<'a> {
             },
         }
     }
+
     fn endings(&mut self, items: &[Item]) -> Vec<NamedCondition> {
         let mut out: Vec<NamedCondition> = Vec::new();
         for item in items {
@@ -1065,6 +1161,7 @@ impl<'a> Grounder<'a> {
                 continue;
             }
 
+            self.at = name.span.clone();
             let condition = expression.as_ref().map_or(Some(Condition::Constant(true)), |e| self.condition(e, &Bindings::new()));
 
             // The parts repeat the whole condition, whose errors are already reported.

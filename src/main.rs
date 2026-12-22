@@ -5,6 +5,7 @@ mod index;
 mod lexer;
 mod load;
 mod lsp;
+mod memory;
 mod model;
 mod parse;
 mod run;
@@ -71,18 +72,25 @@ fn parse_arguments(raw: &[String]) -> Result<Arguments, String> {
 }
 
 fn main() -> ExitCode {
-    let raw: Vec<String> = std::env::args().skip(1).collect();
-    let arguments = match parse_arguments(&raw) {
+    search::with_stack(run_command).unwrap_or_else(|error| {
+        complain(&format!("error: cannot start a thread: {error}\n"));
+        ExitCode::FAILURE
+    })
+}
+
+fn run_command() -> ExitCode {
+    let raw: Result<Vec<String>, _> = std::env::args_os().skip(1).map(|word| word.into_string()).collect();
+    let arguments = match raw.map_err(|word| format!("`{}` is not valid Unicode", word.display())).and_then(|raw| parse_arguments(&raw)) {
         Ok(a) => a,
         Err(message) => {
-            eprintln!("{message}");
+            complain(&format!("{message}\n"));
             return ExitCode::from(2);
         }
     };
 
     if arguments.command == "lsp" {
         if let Err(error) = lsp::serve() {
-            eprintln!("error: {error}");
+            complain(&format!("error: {error}\n"));
             return ExitCode::FAILURE;
         }
 
@@ -99,19 +107,19 @@ fn main() -> ExitCode {
     };
 
     if arguments.command == "check" {
-        let (diagnostics, summary) = check::check(&model, arguments.threads);
+        let (diagnostics, summary) = check::check(&model, arguments.threads, search::STATE_LIMIT);
         report(&diagnostics, &map);
         let counted: Vec<String> = summary.reached.iter().zip(&summary.end_states).map(|(name, count)| format!("{name} ({count})")).collect();
         let reached = if counted.is_empty() { "none".to_string() } else { counted.join(", ") };
-        println!("{} states, endings reached: {reached}", summary.states);
-        return if diagnostics.iter().any(Diagnostic::is_error) { ExitCode::FAILURE } else { ExitCode::SUCCESS };
+        let printed = print(&format!("{} states, endings reached: {reached}\n", summary.states));
+        return if diagnostics.iter().any(Diagnostic::is_error) { ExitCode::FAILURE } else { printed };
     }
 
     let checkpoint = match &arguments.checkpoint {
         Some(name) => match model.checkpoints.iter().position(|s| s.name == *name) {
             Some(index) => index,
             None => {
-                eprintln!("error: unknown checkpoint `{name}`");
+                complain(&format!("error: unknown checkpoint `{name}`\n"));
                 return ExitCode::from(2);
             }
         },
@@ -128,14 +136,14 @@ fn main() -> ExitCode {
         }
         "play" => {
             if let Err(error) = run::play(&model, checkpoint, &mut std::io::stdin().lock(), &mut std::io::stdout()) {
-                eprintln!("error: {error}");
+                complain(&format!("error: {error}\n"));
                 return ExitCode::FAILURE;
             }
         }
         _ => match run::dot(&model, arguments.limit) {
             Ok(text) => return print(&text),
             Err(message) => {
-                eprintln!("error: {message}");
+                complain(&format!("error: {message}\n"));
                 return ExitCode::FAILURE;
             }
         },
@@ -149,16 +157,21 @@ fn print(text: &str) -> ExitCode {
     let mut out = std::io::stdout().lock();
     match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
         Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
-            eprintln!("error: cannot write the output: {error}");
+            complain(&format!("error: cannot write the output: {error}\n"));
             ExitCode::FAILURE
         }
         _ => ExitCode::SUCCESS,
     }
 }
 
+// `eprint!` panics when nobody can read the errors any more.
+fn complain(text: &str) {
+    let _ = std::io::stderr().write_all(text.as_bytes());
+}
+
 fn report(diagnostics: &[Diagnostic], map: &SourceMap) {
     for diagnostic in diagnostics {
-        eprint!("{}", diagnostic.render(map));
+        complain(&diagnostic.render(map));
     }
 }
 

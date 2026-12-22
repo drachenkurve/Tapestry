@@ -5,10 +5,7 @@ use crate::diagnostic::Diagnostic;
 use crate::model::{Change, Check, Condition, Model, Number, RangeError, State, StepBuffers, ValueKind};
 use crate::parse::Span;
 use crate::search::{Choices, Graph, Search, Visit, explore, on_threads, real_state};
-use crate::store::{FxHasher, States};
-
-// Stops the search before memory runs out on a model that is too loose.
-const STATE_LIMIT: usize = 10_000_000;
+use crate::store::{FxHasher, SHARDS, States};
 
 pub struct Summary {
     pub states: usize,
@@ -45,14 +42,13 @@ impl Edges {
             }
         }
 
-        self.end.push(u32::try_from(self.to.len()).expect("the edges of a search fit in 32 bits"));
+        self.end.push(self.to.len() as u32);
     }
 
-    // Adds the edges of the states after these.
+    // Adds the edges of the states after these. The search stops before there are more than 32 bits can count.
     fn join(&mut self, later: &Edges) {
         let before = self.to.len() as u32;
         self.to.extend_from_slice(&later.to);
-        assert!(u32::try_from(self.to.len()).is_ok(), "the edges of a search fit in 32 bits");
         self.end.extend(later.end.iter().map(|end| before + end));
     }
 
@@ -211,6 +207,10 @@ impl Visit for Findings<'_> {
         }
     }
 
+    fn edges(&self) -> usize {
+        self.edges.to.len()
+    }
+
     fn join(&mut self, later: Self) {
         // What was found first stays.
         fn first<T>(found: &mut Option<T>, later: Option<T>) {
@@ -264,12 +264,12 @@ pub fn trace(model: &Model, graph: &Graph, mut at: usize) -> String {
 // CEGAR: search first without the rule counters that only their own `limit` reads.
 // Every finding the abstract search makes is replayed with real counters; a replay that fails brings the counters it needed back.
 // Once nothing is masked, the search is the plain one, so the answer is always the same as without abstraction.
-pub fn check(model: &Model, threads: usize) -> (Vec<Diagnostic>, Summary) {
+pub fn check(model: &Model, threads: usize, limit: usize) -> (Vec<Diagnostic>, Summary) {
     let owners = counter_owners(model);
     let forgotten = forgotten_from(model);
     let mut mask: Vec<bool> = owners.iter().map(Option::is_some).collect();
     loop {
-        let search = Search { mask: &mask, forgotten: &forgotten, limit: STATE_LIMIT, threads };
+        let search = Search { mask: &mask, forgotten: &forgotten, limit, threads };
         match check_masked(model, &search, &owners) {
             Ok(result) => return result,
             Err(_) if !mask.contains(&true) => unreachable!("with nothing masked every choice is sure and every state is real"),
@@ -288,7 +288,7 @@ pub fn check(model: &Model, threads: usize) -> (Vec<Diagnostic>, Summary) {
 #[cfg(test)]
 pub fn check_unmasked(model: &Model) -> (Vec<Diagnostic>, Summary) {
     let nothing = vec![false; model.variables.len()];
-    let search = Search { mask: &nothing, forgotten: &vec![Vec::new(); model.stages.len()], limit: STATE_LIMIT, threads: 1 };
+    let search = Search { mask: &nothing, forgotten: &vec![Vec::new(); model.stages.len()], limit: crate::search::STATE_LIMIT, threads: 1 };
     check_masked(model, &search, &vec![None; model.variables.len()]).unwrap_or_else(|_| unreachable!("nothing is masked"))
 }
 
@@ -423,7 +423,7 @@ fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Res
     model.endings.iter().for_each(|e| count_condition(&e.condition, &mut ending_reads));
     let told_apart: Vec<usize> = (0..ending_reads.len()).filter(|&v| ending_reads[v] > 0).collect();
     let (graph, findings) = explore(model, search, || Findings::new(model, &told_apart));
-    let complete = !graph.truncated && graph.undecided.is_none();
+    let complete = graph.truncated.is_none() && graph.undecided.is_none();
     let endless_at = if complete { endless(&findings.edges, &findings.terminal) } else { Ok(None) };
 
     // The abstract search over-approximates: what it rules out is ruled out.
@@ -446,8 +446,8 @@ fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Res
 
     let endless_at = endless_at.unwrap_or(None);
     let mut diagnostics = Vec::new();
-    if graph.truncated {
-        diagnostics.push(Diagnostic::error(format!("state space is larger than {STATE_LIMIT} states"), 0..0, "search stopped")
+    if let Some(stopped) = &graph.truncated {
+        diagnostics.push(Diagnostic::error(stopped, 0..0, "search stopped")
             .note("narrow int ranges or split the story into smaller files"));
     }
 
@@ -482,7 +482,7 @@ fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Res
         }
     }
 
-    if !graph.truncated {
+    if graph.truncated.is_none() {
         for assert in &model.asserts {
             let holds = |leaf: &Check| match leaf {
                 Check::Always(i) => findings.always_broken[*i].is_none(),
@@ -539,7 +539,7 @@ fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Res
         diagnostics.push(error.diagnostic(model).note(format!("{} -> {}", trace(model, &graph, *at), model.rule_label(rule))).note(describe(*at)));
     }
 
-    if !graph.truncated {
+    if graph.truncated.is_none() {
         for (index, (ending, at)) in model.endings.iter().zip(&findings.ending_at).enumerate() {
             if at.is_none() && !asserted_endings.contains(&index) {
                 diagnostics.push(Diagnostic::error(format!("ending `{}` is unreachable", ending.name), ending.span.clone(), "no play from `start` reaches this ending"));
@@ -555,7 +555,7 @@ fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Res
     }
 
     diagnostics.extend(unread(model));
-    if !graph.truncated {
+    if graph.truncated.is_none() {
         diagnostics.extend(counter_cost(model, &graph, search.threads));
     }
 
@@ -577,6 +577,8 @@ const COSTLY_FACTOR: f64 = 4.0;
 // Rule counters (`limit`, `offer`) that split one declared state into many.
 // Worth knowing, because a model that does not need how often a rule fired can drop the `limit` and check far faster.
 fn counter_cost(model: &Model, graph: &Graph, threads: usize) -> Option<Diagnostic> {
+    // More threads than the search itself can use would only cost memory.
+    let threads = threads.min(SHARDS);
     let distinct_without = |skip: &(dyn Fn(usize) -> bool + Sync)| {
         let hash = |state: &State| {
             let mut hasher = FxHasher::default();

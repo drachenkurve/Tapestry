@@ -23,8 +23,8 @@ impl Random {
         z ^ (z >> 31)
     }
 
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
     }
 }
 
@@ -40,7 +40,8 @@ pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random
     let mut outcomes: BTreeMap<String, usize> = BTreeMap::new();
     let mut total_steps = 0;
     let values: Vec<usize> = (0..model.variables.len()).filter(|&v| model.variables[v].kind == ValueKind::Int && !model.variables[v].hidden).collect();
-    let mut finals: Vec<Vec<i64>> = vec![Vec::new(); values.len()];
+    // The least, the sum and the most of each.
+    let mut finals: Vec<Option<(i64, i128, i64)>> = vec![None; values.len()];
     for _ in 0..runs {
         let mut state = model.checkpoints[checkpoint].state.clone();
         let mut steps = 0;
@@ -60,11 +61,11 @@ pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random
             }
 
             // Weighted pick: a rule with `weight 3` is three times as likely as one with the default 1.
-            let total: u32 = valid.iter().map(|(weight, _)| weight).sum();
-            let mut pick = random.below(total as usize) as u32;
+            let total: u64 = valid.iter().map(|(weight, _)| u64::from(*weight)).sum();
+            let mut pick = random.below(total);
             let chosen = valid.iter().find(|(weight, _)| {
-                let hit = pick < *weight;
-                pick = pick.saturating_sub(*weight);
+                let hit = pick < u64::from(*weight);
+                pick = pick.saturating_sub(u64::from(*weight));
                 hit
             });
 
@@ -82,7 +83,9 @@ pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random
         *outcomes.entry(label).or_default() += 1;
         total_steps += steps;
         for (i, &variable) in values.iter().enumerate() {
-            finals[i].push(state[variable + 1]);
+            let value = state[variable + 1];
+            let (least, sum, most) = finals[i].unwrap_or((value, 0, value));
+            finals[i] = Some((least.min(value), sum + i128::from(value), most.max(value)));
         }
     }
 
@@ -99,14 +102,8 @@ pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random
     }
 
     for (i, &variable) in values.iter().enumerate() {
-        let samples = &finals[i];
-        let average = samples.iter().sum::<i64>() as f64 / samples.len().max(1) as f64;
-        out += &format!(
-            "  {}: {} / {average:.2} / {}\n",
-            model.variables[variable].name,
-            samples.iter().min().unwrap_or(&0),
-            samples.iter().max().unwrap_or(&0)
-        );
+        let (least, sum, most) = finals[i].unwrap_or_default();
+        out += &format!("  {}: {least} / {:.2} / {most}\n", model.variables[variable].name, sum as f64 / runs.max(1) as f64);
     }
 
     out
@@ -177,6 +174,10 @@ impl Visit for Drawn {
         self.edges.extend(choices.iter().filter_map(|(rule, _, next)| next.as_ref().ok().map(|&to| (at, to, *rule))));
     }
 
+    fn edges(&self) -> usize {
+        self.edges.len()
+    }
+
     fn join(&mut self, later: Self) {
         self.terminal.extend(later.terminal);
         self.edges.extend(later.edges);
@@ -188,8 +189,8 @@ pub fn dot(model: &Model, limit: usize) -> Result<String, String> {
     // Every state as it is: the graph is for reading.
     let search = Search { mask: &vec![false; model.variables.len()], forgotten: &vec![Vec::new(); model.stages.len()], limit, threads: 1 };
     let (graph, Drawn { terminal, edges }) = explore(model, &search, Drawn::default);
-    if graph.truncated {
-        return Err(format!("more than {limit} states; narrow the model or raise --limit"));
+    if let Some(stopped) = graph.truncated {
+        return Err(format!("{stopped}; narrow the model or raise --limit"));
     }
 
     let escape = |text: &str| text.replace('"', "\\\"");

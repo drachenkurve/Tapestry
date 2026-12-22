@@ -24,6 +24,9 @@ pub const KEYWORDS: [&str; 31] = [
 
 const TOKEN_TYPES: [&str; 12] = ["keyword", "type", "enumMember", "variable", "property", "function", "namespace", "method", "event", "macro", "class", "parameter"];
 
+// An editor waits for the search on every save, so it gives up on a loose story much earlier than `tapestry check`.
+const STATE_LIMIT: usize = 10_000_000;
+
 // Bit 0: declaration, bit 1: read only.
 const TOKEN_MODIFIERS: [&str; 2] = ["declaration", "readonly"];
 
@@ -178,8 +181,8 @@ fn path_of(uri: &lsp::Uri) -> Option<PathBuf> {
     let mut i = 0;
     while i < raw.len() {
         if raw[i] == b'%'
-            && i + 2 < raw.len()
-            && let Ok(byte) = u8::from_str_radix(&text[i + 1..i + 3], 16)
+            && let Some(digits) = text.get(i + 1..i + 3)
+            && let Ok(byte) = u8::from_str_radix(digits, 16)
         {
             bytes.push(byte);
             i += 3;
@@ -285,17 +288,15 @@ impl Server {
         }
 
         if full {
-            // One thread per story: they share nothing.
-            let checked = &self.checked;
-            let searched: Vec<_> = std::thread::scope(|scope| {
-                let searches: Vec<_> = loaded_roots
-                    .iter()
-                    .filter(|(root, .., sources)| checked.get(root).is_none_or(|(searched, _)| searched != sources))
-                    .filter_map(|(root, .., model, sources)| model.as_ref().map(|model| (root, sources, scope.spawn(move || check::check(model, search::default_threads()).0))))
-                    .collect();
-                searches.into_iter().map(|(root, sources, search)| (root.clone(), (sources.clone(), search.join().expect("a search does not panic")))).collect()
-            });
-            self.checked.extend(searched);
+            // One story after another: each search uses every processor, and only one takes memory at a time.
+            for (root, .., model, sources) in &loaded_roots {
+                if let Some(model) = model
+                    && self.checked.get(root).is_none_or(|(searched, _)| searched != sources)
+                {
+                    let found = check::check(model, search::default_threads(), STATE_LIMIT).0;
+                    self.checked.insert(root.clone(), (sources.clone(), found));
+                }
+            }
         }
 
         let mut analyses = Vec::new();
@@ -617,24 +618,33 @@ fn location(map: &SourceMap, span: &Span) -> lsp::Location {
     lsp::Location { uri: uri_of(&path), range: range_of(map, span) }
 }
 
-fn collect_tap_files(directory: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        if path.is_dir() {
-            if !name.starts_with('.') && name != "target" && name != "node_modules" {
-                collect_tap_files(&path, out);
-            }
-
+// Every `.tap` file under a folder. A link can lead back up, so each folder is read once.
+fn collect_tap_files(folder: &Path, out: &mut Vec<PathBuf>) {
+    let mut seen = HashSet::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        if !seen.insert(normalize(&folder)) {
             continue;
         }
 
-        if path.extension().is_some_and(|e| e == "tap") {
-            out.push(normalize(&path));
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                if !name.starts_with('.') && name != "target" && name != "node_modules" {
+                    folders.push(path);
+                }
+
+                continue;
+            }
+
+            if path.extension().is_some_and(|e| e == "tap") {
+                out.push(normalize(&path));
+            }
         }
     }
 }

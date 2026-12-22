@@ -1,6 +1,8 @@
 use std::ops::Range;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::memory;
 use crate::model::{Model, RangeError, State, StepBuffers};
 use crate::store::{Find, Reader, SHARDS, Shard, States, hash, shard_of};
 
@@ -15,7 +17,8 @@ pub struct Graph {
     pub states: States,
     // For each state, the one before it and the rule between them, or `ROOT` and its checkpoint.
     steps: Vec<(u32, u32)>,
-    pub truncated: bool,
+    // Why the search stopped before it was done, if it did.
+    pub truncated: Option<String>,
     // The masked counters of a real state behind each abstract one, reached by playing its search path with real counters.
     // One array for all states, each with as many counters as are masked; with nothing masked the abstract state is the real one.
     pub real: Vec<i64>,
@@ -54,32 +57,63 @@ pub trait Visit: Send {
     // `maybe_stop`: a real state behind the abstract one may stop while it cannot tell.
     fn visit(&mut self, at: usize, state: &State, choices: &Choices, from_start: bool, maybe_stop: bool);
     fn join(&mut self, later: Self);
+    // How many edges it keeps.
+    fn edges(&self) -> usize;
 }
 
 // States taken at a time; also how far a search can go past its limit.
 const BATCH: usize = if cfg!(test) { 64 } else { 1 << 15 };
 // Rules tried at a time, which bounds the memory of a batch when a stage has very many.
 const BATCH_RULES: usize = 1 << 22;
+// The same for a story with very many variables: how many words of packed states a batch may find.
+const BATCH_WORDS: usize = 1 << 27;
+// States are numbered in 31 bits and edges in 32, and the last batch can still go past these.
+pub const STATE_LIMIT: usize = 2_000_000_000;
+const EDGE_LIMIT: usize = u32::MAX as usize - 2 * BATCH_RULES;
+// Below this many bytes a search does not look at how much memory is left.
+const SMALL: usize = 1 << 30;
 // Fewer states than this are not worth a thread.
 const SHARE: usize = if cfg!(test) { 4 } else { 512 };
+
+// Enough for everything that recurses over a story nested as deep as `NESTING` allows, with room to spare even in a debug build.
+const STACK: usize = 32 << 20;
+
+// Runs `work` on a thread with that much stack.
+pub fn with_stack<T: Send>(work: impl FnOnce() -> T + Send) -> std::io::Result<T> {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(STACK).spawn_scoped(scope, work)?;
+        Ok(thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    })
+}
 
 pub fn default_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
-// Runs `work` on every item, each on a thread of its own.
+// Runs `work` on every item, on as many threads as there are items; if the system gives fewer, those do the rest too.
 pub fn on_threads<T: Send>(items: &mut [T], work: impl Fn(usize, &mut T) + Sync) {
-    let Some((first, rest)) = items.split_first_mut() else {
-        return;
+    let threads = items.len();
+    let queue = Mutex::new(items.iter_mut().enumerate());
+    let run = || {
+        loop {
+            // Taken in a statement of its own, so the lock is free again before the work starts.
+            let next = queue.lock().expect("nothing panics while it holds the queue").next();
+            let Some((i, item)) = next else {
+                break;
+            };
+
+            work(i, item);
+        }
     };
 
     std::thread::scope(|scope| {
-        let work = &work;
-        for (i, item) in rest.iter_mut().enumerate() {
-            scope.spawn(move || work(i + 1, item));
+        for _ in 1..threads {
+            if std::thread::Builder::new().stack_size(STACK).spawn_scoped(scope, run).is_err() {
+                break;
+            }
         }
 
-        work(0, first);
+        run();
     });
 }
 
@@ -127,13 +161,13 @@ impl Share {
 // States are taken in batches, and every step of a batch is shared between threads.
 // New states get their numbers in the order one thread would find them in, so the result does not depend on the threads.
 pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V) -> (Graph, V) {
-    let mut graph = Graph { states: States::new(model), steps: Vec::new(), truncated: false, real: Vec::new(), undecided: None };
+    let mut graph = Graph { states: States::new(model), steps: Vec::new(), truncated: None, real: Vec::new(), undecided: None };
     let mut visited = visitor();
     let masked: Vec<usize> = (0..search.mask.len()).filter(|&v| search.mask[v]).collect();
     let forget = |state: &mut State| search.forgotten[state[0] as usize].iter().for_each(|&v| state[v + 1] = model.variables[v].initial);
     let most_rules = model.stages.iter().map(|s| s.rules.len() + s.fallback.len()).max().unwrap_or(0).max(1);
-    let batch = (BATCH_RULES / most_rules).clamp(1, BATCH);
     let size = graph.states.size();
+    let batch = (BATCH_RULES.min(BATCH_WORDS / size) / most_rules).clamp(1, BATCH);
     let mut all_shares: Vec<Share> = Vec::new();
     let mut head = 0;
     for (checkpoint_index, checkpoint) in model.checkpoints.iter().enumerate() {
@@ -148,8 +182,8 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
         }
 
         while head < graph.states.len() {
-            if graph.states.len() > search.limit {
-                graph.truncated = true;
+            graph.truncated = stop(&graph, search.limit, masked.len(), visited.edges());
+            if graph.truncated.is_some() {
                 return (graph, visited);
             }
 
@@ -224,6 +258,23 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
     }
 
     (graph, visited)
+}
+
+// Why a search cannot go on, if it cannot.
+fn stop(graph: &Graph, limit: usize, masked: usize, edges: usize) -> Option<String> {
+    let states = graph.states.len();
+    if states > limit {
+        return Some(format!("state space is larger than {limit} states"));
+    }
+
+    if edges > EDGE_LIMIT {
+        return Some(format!("state space has more than {EDGE_LIMIT} steps between states"));
+    }
+
+    // The packed state, its place in a table, the step to it, its masked counters and its edges.
+    // Arrays double as they grow, so half as much again has to stay free.
+    let used = states * (graph.states.size() * 4 + 24 + masked * 8) + edges * 4;
+    (used > SMALL && memory::available() < used / 2).then(|| format!("memory ran short after {states} states"))
 }
 
 // Works out the choices of a share's states, and which of the states they lead to have no number yet.

@@ -302,8 +302,11 @@ Times are the median of five runs, start of the program included.
 | 16 | 0.09 s | 0.42 s | 4.36 s |
 | Peak memory, any number of threads | 16 MB | 83 MB | 599 MB |
 
-A search stops with an error above 10,000,000 states.
-Every independent flag doubles the states, so 24 of them (2^24 states) are already too many.
+`check` stops with an error when free memory runs short, or above 2,000,000,000 states.
+The language server stops at 10,000,000 states, so that saving stays quick.
+Every independent flag doubles the states, so each one also doubles the time and the memory.
+
+One story may have up to 100,000 variables and 4,000,000 rule instances, conditions and effects once its parameters are filled in, and may nest 256 levels deep.
 
 ## Editor support
 

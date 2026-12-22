@@ -14,7 +14,7 @@ fn model(source: &str) -> (SourceMap, Result<Model, Vec<Diagnostic>>) {
 fn run(source: &str) -> (Vec<Diagnostic>, Option<check::Summary>) {
     match model(source).1 {
         Ok(model) => {
-            let (diagnostics, summary) = check::check(&model, 4);
+            let (diagnostics, summary) = check::check(&model, 4, search::STATE_LIMIT);
 
             // Every test also checks that the abstraction changes nothing but the number of states searched.
             let (plain, plain_summary) = check::check_unmasked(&model);
@@ -494,7 +494,7 @@ fn include_splices_another_file() {
     std::fs::write(directory.join("main.tap"), "import \"variables.tap\";\nstart 메가톤;\nstage 메가톤 {\n rule 약탈 requires 캡 < 3 { 캡 += 1; }\n}\n\nending 끝 requires 캡 == 3;\n").unwrap();
     let mut map = SourceMap::default();
     let model = load(&directory.join("main.tap"), &mut map).unwrap();
-    assert!(check::check(&model, 4).0.is_empty());
+    assert!(check::check(&model, 4, search::STATE_LIMIT).0.is_empty());
 
     let mut map = SourceMap::default();
     let errors = load(&directory.join("loop.tap"), &mut map).unwrap_err();
@@ -896,7 +896,7 @@ fn a_file_included_twice_is_read_once() {
     std::fs::write(directory.join("main.tap"), "import \"a.tap\";\nimport \"b.tap\";\nstart 메가톤;\nstage 메가톤 {\n rule 약탈 requires 캡 < 3 { 캡 += 1; }\n}\n\nending 끝 requires 캡 == 3;\n").unwrap();
     let mut map = SourceMap::default();
     let model = load(&directory.join("main.tap"), &mut map).unwrap();
-    assert!(check::check(&model, 4).0.is_empty());
+    assert!(check::check(&model, 4, search::STATE_LIMIT).0.is_empty());
 }
 
 #[test]
@@ -1462,7 +1462,7 @@ fn abstraction_matches_the_plain_search_on_random_stories() {
             continue;
         };
 
-        let (diagnostics, summary) = check::check(&model, 4);
+        let (diagnostics, summary) = check::check(&model, 4, search::STATE_LIMIT);
         let (plain, plain_summary) = check::check_unmasked(&model);
         // The state count hint differs by design: the abstraction searches fewer states.
         let headline = |list: &[Diagnostic]| list.iter().filter(|d| !d.message.starts_with("rule counters multiply")).map(|d| (d.level, d.message.clone())).collect::<Vec<_>>();
@@ -1484,4 +1484,79 @@ fn command_line_arguments_parse() {
     assert_eq!(parse_arguments(&["x.tap".to_string()]).unwrap().command, "check");
     let threads = |n: &str| parse_arguments(&["x.tap", "--threads", n].map(String::from)).map(|a| a.threads);
     assert_eq!((threads("3"), threads("0").is_err()), (Ok(3), true));
+}
+
+// Whatever a story holds, it ends in a result or an error, never in a crash.
+#[test]
+fn extreme_stories_give_errors_not_crashes() {
+    search::with_stack(extreme_stories).unwrap();
+}
+
+fn extreme_stories() {
+    let story = |declarations: &str, effect: &str, ending: &str| {
+        format!("bool 떠남 = false; {declarations} start 메가톤; stage 메가톤 {{ rule 이별 limit 1 {{ {effect} 떠남 = true; }} }} ending 끝 requires {ending};")
+    };
+    let nested = |open: &str, middle: &str, close: &str, n: usize| format!("{}{middle}{}", open.repeat(n), close.repeat(n));
+    for n in [300, 20_000] {
+        for source in [
+            story("", "", &nested("(", "떠남", ")", n)),
+            story("", "", &nested("!", "떠남", "", n)),
+            story("", "", &format!("1 == {}", nested("- ", "1", "", n))),
+            story("", &nested("if (떠남) { ", "", "}", n), "떠남"),
+            story("", &format!("if (떠남) {{ }} {}", "else if (떠남) { } ".repeat(n)), "떠남"),
+            story("", "", "떠남; assert 확인: ").replace(": ;", &format!(": {};", nested("!", "reachable(끝)", "", n))),
+        ] {
+            assert_eq!(messages(&source), ["nested too deep"]);
+        }
+
+        let chain = |first: &str, kind: &str| (1..n).fold(format!("const {kind} c0 = {first};"), |all, i| all + &format!(" const {kind} c{i} = c{};", i - 1));
+        assert_eq!(messages(&story(&chain("떠남", "bool"), "", &format!("c{}", n - 1))), ["nested too deep"]);
+        assert_eq!(messages(&story(&format!("{} int(0..c{}) 캡 = 0;", chain("1", "int"), n - 1), "", "떠남 && 캡 == 0")), ["nested too deep"]);
+    }
+
+    // Just inside the bounds everything runs, the search included.
+    assert_eq!(messages(&story("", &nested("if (!떠남) { ", "", "}", 250), &nested("!", "떠남", "", 250))), Vec::<String>::new());
+
+    let doubling = |first: &str| (1..60).fold(format!("const bool c0 = {first};"), |all, i| all + &format!(" const bool c{i} = c{} && c{};", i - 1, i - 1));
+    let many = format!("enum 상점 {{ {} }}", (0..40).map(|i| format!("k{i}")).collect::<Vec<_>>().join(", "));
+    let all = |word: &str, after: &str| (0..8).map(|i| format!("{word}(상점 x{i}) {after}")).collect::<String>();
+    let parameters = (0..8).map(|i| format!("상점 x{i}")).collect::<Vec<_>>().join(", ");
+    for source in [
+        story(&doubling("떠남"), "", "c59"),
+        story(&format!("{} bool 켜짐 = c59;", doubling("true")), "", "떠남 && 켜짐"),
+        story(&format!("{many} bool 방문[{}] = false;", ["상점"; 8].join(", ")), "", "떠남"),
+        story(&format!("{many} bool 방문[{}] = false;", ["상점"; 3].join(", ")), "", "떠남"),
+        story(&many, "", &format!("{}떠남", all("any", ""))),
+        story(&many, &format!("{}{}", all("for", "{ "), "}".repeat(8)), "떠남"),
+        story(&many, "", "떠남").replace("이별 limit", &format!("이별({parameters}) limit")),
+    ] {
+        assert_eq!(messages(&source), ["the story is too large"]);
+    }
+}
+
+#[test]
+fn imports_nested_too_deep_are_an_error() {
+    let directory = std::env::temp_dir().join(format!("tapestry-chain-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    for i in 0..300 {
+        std::fs::write(directory.join(format!("{i}.tap")), format!("import \"{}.tap\";", i + 1)).unwrap();
+    }
+
+    let errors = load(&directory.join("0.tap"), &mut SourceMap::default()).unwrap_err();
+    std::fs::remove_dir_all(&directory).unwrap();
+    assert_eq!(errors[0].message, "imports are nested too deep");
+}
+
+#[test]
+fn weights_may_add_up_to_more_than_32_bits() {
+    let source = "start 메가톤; stage 메가톤 { rule 가 limit 1 weight 2147483647 { } rule 나 limit 1 weight 2147483647 { } rule 다 limit 1 weight 2 { } } ending 끝;";
+    let report = run::random(&model(source).1.unwrap(), 0, 100, &mut run::Random::new(1));
+    assert!(report.contains("ending `끝` (100)"), "{report}");
+}
+
+#[test]
+fn a_search_stops_at_its_limit() {
+    let source = "int(0..1000) 캡 = 0; start 메가톤; stage 메가톤 { rule 줍기 requires 캡 < 1000 { 캡 += 1; } } ending 끝 requires 캡 == 1000;";
+    let (diagnostics, _) = check::check(&model(source).1.unwrap(), 4, 100);
+    assert_eq!(diagnostics.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["state space is larger than 100 states"]);
 }

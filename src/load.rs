@@ -2,7 +2,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::diagnostic::{Diagnostic, SourceMap};
-use crate::parse::{Item, Span};
+use crate::parse::{Item, NESTING, Span};
 use crate::{lexer, parse};
 
 // Everything read from one root file and the files it includes.
@@ -61,6 +61,10 @@ fn load_file(
 
     if loaded.files.contains(&canonical) {
         return Ok(());
+    }
+
+    if stack.len() == NESTING {
+        return Err(Diagnostic::error("imports are nested too deep", at, format!("more than {NESTING} files, each imported by the one before")));
     }
 
     let raw = read(path).map_err(|error| Diagnostic::error(format!("cannot read `{}`: {error}", path.display()), at.clone(), "here"))?;
