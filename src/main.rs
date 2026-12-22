@@ -8,6 +8,7 @@ mod lsp;
 mod model;
 mod parse;
 mod run;
+mod search;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -20,7 +21,7 @@ use diagnostic::{Diagnostic, SourceMap};
 use model::Model;
 
 const USAGE: &str = "usage:
-  tapestry [check] <file.tap>
+  tapestry [check] <file.tap> [--threads N]
   tapestry run <file.tap> [--runs N] [--seed SEED] [--checkpoint NAME]
   tapestry play <file.tap> [--checkpoint NAME]
   tapestry dot <file.tap> [--limit STATES]
@@ -33,13 +34,14 @@ struct Arguments {
     seed: Option<u64>,
     checkpoint: Option<String>,
     limit: usize,
+    threads: usize,
 }
 
 fn parse_arguments(raw: &[String]) -> Result<Arguments, String> {
     let mut words = raw.iter();
     let first = words.next().ok_or(USAGE)?;
     if first == "lsp" {
-        return Ok(Arguments { command: first.clone(), file: String::new(), runs: 0, seed: None, checkpoint: None, limit: 0 });
+        return Ok(Arguments { command: first.clone(), file: String::new(), runs: 0, seed: None, checkpoint: None, limit: 0, threads: 0 });
     }
 
     let (command, file) = if ["check", "run", "play", "dot"].contains(&first.as_str()) {
@@ -48,7 +50,7 @@ fn parse_arguments(raw: &[String]) -> Result<Arguments, String> {
         ("check".to_string(), first.clone())
     };
 
-    let mut arguments = Arguments { command, file, runs: 1000, seed: None, checkpoint: None, limit: 5000 };
+    let mut arguments = Arguments { command, file, runs: 1000, seed: None, checkpoint: None, limit: 5000, threads: search::default_threads() };
     while let Some(option) = words.next() {
         let value = words.next().ok_or_else(|| format!("`{option}` needs a value"))?;
         let number = || value.parse::<u64>().map_err(|_| format!("`{option}` needs a number, got `{value}`"));
@@ -56,6 +58,10 @@ fn parse_arguments(raw: &[String]) -> Result<Arguments, String> {
             "--runs" => arguments.runs = number()? as usize,
             "--seed" => arguments.seed = Some(number()?),
             "--limit" => arguments.limit = number()? as usize,
+            "--threads" => match number()? as usize {
+                0 => return Err("`--threads` must be at least 1".to_string()),
+                threads => arguments.threads = threads,
+            },
             "--checkpoint" => arguments.checkpoint = Some(value.clone()),
             _ => return Err(format!("unknown option `{option}`\n{USAGE}")),
         }
@@ -93,7 +99,7 @@ fn main() -> ExitCode {
     };
 
     if arguments.command == "check" {
-        let (diagnostics, summary) = check::check(&model);
+        let (diagnostics, summary) = check::check(&model, arguments.threads);
         report(&diagnostics, &map);
         let counted: Vec<String> = summary.reached.iter().zip(&summary.end_states).map(|(name, count)| format!("{name} ({count})")).collect();
         let reached = if counted.is_empty() { "none".to_string() } else { counted.join(", ") };

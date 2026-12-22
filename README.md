@@ -11,14 +11,14 @@ From Ceptre it takes the structure: stages that end when no rule applies, rules 
 Ceptre's linear logic is not used; a resource is a bounded `int`, so the search stays finite.
 
 ```
-tapestry [check] story.tap
+tapestry [check] story.tap [--threads N]
 tapestry run story.tap [--runs N] [--seed SEED] [--checkpoint NAME]
 tapestry play story.tap [--checkpoint NAME]
 tapestry dot story.tap [--limit STATES] > graph.dot
 tapestry lsp
 ```
 
-- `check`: exhaustive search over every play (default command); for each ending reached, prints how many different end states from `start` land on it, told apart by the variables the endings read.
+- `check`: exhaustive search over every play (default command); for each ending reached, prints how many different end states from `start` land on it, told apart by the variables the endings read. It uses every processor; `--threads N` sets how many threads, and the result is the same for any number.
 - `run`: random plays, picking among the choices by rule `weight`; prints how plays end and the final range of each `int`.
 - `play`: step through by hand; type a choice number, `u` to undo, `0` to quit.
 - `dot`: the whole state graph for GraphViz; endings are double circles, dead ends red.

@@ -236,12 +236,12 @@ pub struct Step {
     pub next: Result<State, RangeError>,
 }
 
-// A choice in an abstract state, where masked counters are unknown.
-pub struct MaskedStep {
-    pub rule: usize,
-    // Taken in every real state behind this abstract one; otherwise only in some.
-    pub sure: bool,
-    pub next: Result<State, RangeError>,
+// What `Model::each_step` works in, kept between calls so no step needs memory of its own.
+#[derive(Default)]
+pub struct StepBuffers {
+    // Rules that may apply, whether each is a main rule, and whether it surely applies.
+    held: Vec<(usize, bool, bool)>,
+    next: State,
 }
 
 impl Model {
@@ -253,50 +253,52 @@ impl Model {
         applies.then(|| self.apply(&self.rules[rule].changes, state))
     }
 
-    // `steps` over an abstract state: masked variables are unknown and stay at their start value.
-    // The flag is true when a real state behind this one may have no choice that stays in range, so may stop, while this one cannot tell.
-    // `masked` lists the variables `mask` marks.
-    pub fn masked_steps(&self, state: &State, mask: &[bool], masked: &[usize]) -> (Vec<MaskedStep>, bool) {
+    // The choices of an abstract state, where the variables in `mask`, listed in `masked`, are unknown and stay at their start value.
+    // `emit` gets each rule, whether it surely applies, and the next state: a sure rule is taken in every real state behind this one, another only in some.
+    // Returns true when a real state behind this one may have no choice that stays in range, so may stop, while this one cannot tell.
+    pub fn each_step(&self, state: &State, mask: &[bool], masked: &[usize], buffers: &mut StepBuffers, mut emit: impl FnMut(usize, bool, Result<&mut State, RangeError>)) -> bool {
         let stage = &self.stages[state[0] as usize];
-        let judge = |rules: &[usize]| -> Vec<(usize, Option<bool>)> {
-            rules.iter().map(|&rule| (rule, self.rules[rule].condition.evaluate_masked(state, mask))).filter(|(_, holds)| *holds != Some(false)).collect()
+        let StepBuffers { held, next } = buffers;
+        held.clear();
+        let mut judge = |rules: &[usize], main: bool| {
+            let before = held.len();
+            held.extend(rules.iter().filter_map(|&rule| match self.rules[rule].condition.evaluate_masked(state, mask) {
+                Some(false) => None,
+                holds => Some((rule, main, holds == Some(true))),
+            }));
+            held[before..].iter().any(|(_, _, holds)| *holds)
         };
 
-        // A masked variable keeps its value: the abstract state does not track it.
-        let step = |&(rule, holds): &(usize, Option<bool>), sure: bool| {
-            let next = self.apply(&self.rules[rule].changes, state).map(|mut next| {
-                masked.iter().for_each(|v| next[v + 1] = state[v + 1]);
-                next
-            });
-            MaskedStep { rule, sure: sure && holds == Some(true), next }
-        };
-
-        // A real state takes the sure choices and some of the unsure ones; it stops when none of those stays in range.
-        // So it may stop exactly when the sure choices all go out of range and some unsure choice could be what is left.
-        let may_stop = |steps: &[MaskedStep]| steps.iter().any(|s| !s.sure) && !steps.iter().any(|s| s.sure && s.next.is_ok());
-
-        let main = judge(&stage.rules);
-        if main.iter().any(|(_, holds)| *holds == Some(true)) {
-            let steps: Vec<MaskedStep> = main.iter().map(|c| step(c, true)).collect();
-            let maybe_stop = may_stop(&steps);
-            return (steps, maybe_stop);
+        let main_applies = judge(&stage.rules, true);
+        if !main_applies {
+            judge(&stage.fallback, false);
         }
 
-        // No main rule surely applies: fallback rules surely apply only when every main rule surely does not.
-        let fallback = judge(&stage.fallback);
-        let fallback_steps: Vec<MaskedStep> = fallback.iter().map(|c| step(c, main.is_empty())).collect();
-        if main.is_empty() {
-            let maybe_stop = may_stop(&fallback_steps);
-            return (fallback_steps, maybe_stop);
+        // Fallback rules surely apply only when every main rule surely does not.
+        let no_main = !held.iter().any(|(_, main, _)| *main);
+        let (mut unsure, mut sure_goes_on, mut main_fails, mut fallback_goes_on) = (false, false, false, false);
+        for &(rule, main, holds) in held.iter() {
+            next.clone_from(state);
+            let done = self.apply_into(&self.rules[rule].changes, next);
+            // A masked variable keeps its value: the abstract state does not track it.
+            masked.iter().for_each(|v| next[v + 1] = state[v + 1]);
+            let sure = holds && (main || no_main);
+            unsure |= !sure;
+            sure_goes_on |= sure && done.is_ok();
+            main_fails |= main && done.is_err();
+            fallback_goes_on |= !main && holds && done.is_ok();
+            emit(rule, sure, done.map(|()| &mut *next));
         }
 
-        // Some main rules may apply. A real state stops if those that do all go out of range,
-        // or if none does and no fallback rule surely holds and stays in range.
-        let mut out: Vec<MaskedStep> = main.iter().map(|c| step(c, true)).collect();
-        let fallback_holds = fallback.iter().zip(&fallback_steps).any(|((_, holds), s)| *holds == Some(true) && s.next.is_ok());
-        let maybe_stop = out.iter().any(|s| s.next.is_err()) || !fallback_holds;
-        out.extend(fallback_steps);
-        (out, maybe_stop)
+        if main_applies || no_main {
+            // A real state takes the sure choices and some of the unsure ones.
+            // So it may stop exactly when the sure choices all go out of range and some unsure choice could be what is left.
+            unsure && !sure_goes_on
+        } else {
+            // Some main rules may apply. A real state stops if those that do all go out of range,
+            // or if none does and no fallback rule surely holds and stays in range.
+            main_fails || !fallback_goes_on
+        }
     }
 
     // Choices from a state: the stage's rules that apply, or its fallback rules when none do.

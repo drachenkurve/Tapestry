@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 
-use crate::check::explore;
 use crate::model::{Model, State, ValueKind};
+use crate::search::{Choices, Search, Visit, explore};
 
 // A play that is still going after this many steps counts as endless.
 const STEP_LIMIT: usize = 100_000;
@@ -164,13 +164,30 @@ pub fn play(model: &Model, checkpoint: usize, input: &mut impl BufRead, output: 
     }
 }
 
+#[derive(Default)]
+struct Drawn {
+    terminal: Vec<bool>,
+    // From, to and the rule between them.
+    edges: Vec<(usize, usize, usize)>,
+}
+
+impl Visit for Drawn {
+    fn visit(&mut self, at: usize, _: &State, choices: &Choices, _: bool, _: bool) {
+        self.terminal.push(choices.is_empty());
+        self.edges.extend(choices.iter().filter_map(|(rule, _, next)| next.as_ref().ok().map(|&to| (at, to, *rule))));
+    }
+
+    fn join(&mut self, later: Self) {
+        self.terminal.extend(later.terminal);
+        self.edges.extend(later.edges);
+    }
+}
+
 // The full state graph in GraphViz format; endings are double circles, dead ends red.
 pub fn dot(model: &Model, limit: usize) -> Result<String, String> {
-    let (mut terminal, mut edges) = (Vec::new(), Vec::new());
-    let graph = explore(model, &vec![false; model.variables.len()], &vec![Vec::new(); model.stages.len()], limit, |at, _, choices, _, _| {
-        terminal.push(choices.is_empty());
-        edges.extend(choices.iter().filter_map(|(rule, _, next)| next.as_ref().ok().map(|&to| (at, to, *rule))));
-    });
+    // Every state as it is: the graph is for reading.
+    let search = Search { mask: &vec![false; model.variables.len()], forgotten: &vec![Vec::new(); model.stages.len()], limit, threads: 1 };
+    let (graph, Drawn { terminal, edges }) = explore(model, &search, Drawn::default);
     if graph.truncated {
         return Err(format!("more than {limit} states; narrow the model or raise --limit"));
     }

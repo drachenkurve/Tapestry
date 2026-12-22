@@ -15,6 +15,7 @@ use crate::index::{Index, SymbolKind};
 use crate::lexer::{self, TokenKind};
 use crate::load;
 use crate::parse::{STAGE, Span};
+use crate::search;
 
 pub const KEYWORDS: [&str; 31] = [
     "import", "enum", "bool", "int", "const", "start", "stage", "rule", "default", "offer", "limit", "weight", "requires", "clamp", "ending", "assert",
@@ -290,7 +291,7 @@ impl Server {
                 let searches: Vec<_> = loaded_roots
                     .iter()
                     .filter(|(root, .., sources)| checked.get(root).is_none_or(|(searched, _)| searched != sources))
-                    .filter_map(|(root, .., model, sources)| model.as_ref().map(|model| (root, sources, scope.spawn(move || check::check(model).0))))
+                    .filter_map(|(root, .., model, sources)| model.as_ref().map(|model| (root, sources, scope.spawn(move || check::check(model, search::default_threads()).0))))
                     .collect();
                 searches.into_iter().map(|(root, sources, search)| (root.clone(), (sources.clone(), search.join().expect("a search does not panic")))).collect()
             });

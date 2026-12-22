@@ -2,8 +2,9 @@ use std::collections::HashSet;
 use std::hash::Hasher;
 
 use crate::diagnostic::Diagnostic;
-use crate::model::{Change, Check, Condition, Model, Number, RangeError, State, ValueKind};
+use crate::model::{Change, Check, Condition, Model, Number, RangeError, State, StepBuffers, ValueKind};
 use crate::parse::Span;
+use crate::search::{Choices, Graph, Search, Visit, explore, on_threads, real_state};
 use crate::store::{FxHasher, States};
 
 // Stops the search before memory runs out on a model that is too loose.
@@ -14,35 +15,6 @@ pub struct Summary {
     pub reached: Vec<String>,
     // For each reached ending, how many different end states from `start` land on it, told apart by what the endings read.
     pub end_states: Vec<usize>,
-}
-
-// What one visited state offers: the rule, whether it surely applies, and either the next state's index or the range error it hits.
-// Without masked counters every choice is sure.
-pub type Choices = [(usize, bool, Result<usize, RangeError>)];
-
-// Every abstract state reachable from any checkpoint, with the shortest way it was first reached.
-// An abstract state is a real one with the masked counters left out; with nothing masked the two are the same.
-// Edges are not kept: callers collect what they need from the choices they visit.
-pub struct Graph {
-    pub states: States,
-    // For each state, the one before it and the rule between them, or `ROOT` and its checkpoint.
-    steps: Vec<(u32, u32)>,
-    pub truncated: bool,
-    // The masked counters of a real state behind each abstract one, reached by playing its search path with real counters.
-    // One array for all states, each with as many counters as are masked; with nothing masked the abstract state is the real one.
-    pub real: Vec<i64>,
-    // The abstract state where a step that found a new state could not be played for real; the search stops there.
-    pub undecided: Option<usize>,
-}
-
-const ROOT: u32 = u32::MAX;
-
-impl Graph {
-    // The state before `at` on its search path, and the rule that led on.
-    pub fn parent(&self, at: usize) -> Option<(usize, usize)> {
-        let (previous, rule) = self.steps[at];
-        (previous != ROOT).then_some((previous as usize, rule as usize))
-    }
 }
 
 // The distinct edges of the search, grouped by the state they leave.
@@ -74,6 +46,14 @@ impl Edges {
         }
 
         self.end.push(u32::try_from(self.to.len()).expect("the edges of a search fit in 32 bits"));
+    }
+
+    // Adds the edges of the states after these.
+    fn join(&mut self, later: &Edges) {
+        let before = self.to.len() as u32;
+        self.to.extend_from_slice(&later.to);
+        assert!(u32::try_from(self.to.len()).is_ok(), "the edges of a search fit in 32 bits");
+        self.end.extend(later.end.iter().map(|end| before + end));
     }
 
     fn of(&self, state: usize) -> &[u32] {
@@ -125,8 +105,11 @@ impl Edges {
     }
 }
 
-#[derive(Default)]
-struct Findings {
+struct Findings<'a> {
+    model: &'a Model,
+    // The variables the endings read.
+    told_apart: &'a [usize],
+    edges: Edges,
     dead_end: Option<usize>,
     ending_at: Vec<Option<usize>>,
     // Different end states from `start` per ending, told apart only by what the endings read.
@@ -146,87 +129,113 @@ struct Findings {
     ends_from_start: Vec<usize>,
 }
 
-// Breadth-first, so each reported trace is a shortest one.
-// The `start` checkpoint is explored first; only it decides whether an ending is reachable.
-// `mask` has one entry per variable; `visit` also learns whether a real state behind the abstract one may stop while it cannot tell.
-// `forgotten` lists, for each stage, the variables nothing reads from there on: they go back to their start value, so states that differ only in them are one.
-pub fn explore(model: &Model, mask: &[bool], forgotten: &[Vec<usize>], limit: usize, mut visit: impl FnMut(usize, &State, &Choices, bool, bool)) -> Graph {
-    let mut graph = Graph { states: States::new(model), steps: Vec::new(), truncated: false, real: Vec::new(), undecided: None };
-    let masked: Vec<usize> = (0..mask.len()).filter(|&v| mask[v]).collect();
-    let forget = |state: &mut State| forgotten[state[0] as usize].iter().for_each(|&v| state[v + 1] = model.variables[v].initial);
-    let mut head = 0;
-    for (checkpoint_index, checkpoint) in model.checkpoints.iter().enumerate() {
-        let mut first = checkpoint.state.clone();
-        forget(&mut first);
-        if graph.states.find(&first).is_none() {
-            graph.states.push(&first);
-            graph.steps.push((ROOT, checkpoint_index as u32));
-            graph.real.extend(masked.iter().map(|&v| checkpoint.state[v + 1]));
+impl<'a> Findings<'a> {
+    fn new(model: &'a Model, told_apart: &'a [usize]) -> Self {
+        Findings {
+            model,
+            told_apart,
+            edges: Edges::default(),
+            dead_end: None,
+            ending_at: vec![None; model.endings.len()],
+            end_states: model.endings.iter().map(|_| States::of(model, told_apart.iter().copied())).collect(),
+            always_broken: vec![None; model.always.len()],
+            sometimes_at: vec![None; model.sometimes.len()],
+            fired: vec![None; model.schemas.len()],
+            range_hits: vec![None; model.rules.len()],
+            applied: vec![None; model.schemas.len()],
+            terminal: Vec::new(),
+            maybe_stop: None,
+            ends_from_start: Vec::new(),
+        }
+    }
+}
+
+impl Visit for Findings<'_> {
+    fn visit(&mut self, at: usize, state: &State, choices: &Choices, from_start: bool, maybe_stop: bool) {
+        let model = self.model;
+        // A state whose every choice goes out of range is stuck, and that is reported as a range error.
+        let stuck = choices.iter().all(|(_, _, next)| next.is_err());
+        self.terminal.push(stuck);
+        if maybe_stop {
+            self.maybe_stop.get_or_insert(at);
         }
 
-        while head < graph.states.len() {
-            if graph.states.len() > limit {
-                graph.truncated = true;
-                return graph;
+        for (i, condition) in model.always.iter().enumerate() {
+            if from_start && self.always_broken[i].is_none() && !condition.evaluate(state) {
+                self.always_broken[i] = Some(at);
+            }
+        }
+
+        for (i, condition) in model.sometimes.iter().enumerate() {
+            if from_start && self.sometimes_at[i].is_none() && condition.evaluate(state) {
+                self.sometimes_at[i] = Some(at);
+            }
+        }
+
+        self.edges.add(choices);
+        for (rule, _, next) in choices {
+            let schema = model.rules[*rule].schema;
+            if from_start && !model.rules[*rule].declines {
+                self.applied[schema].get_or_insert((at, *rule, next.is_ok()));
+                if next.is_ok() {
+                    self.fired[schema].get_or_insert((at, *rule));
+                }
             }
 
-            let at = head;
-            head += 1;
-
-            let current = graph.states.get(at);
-            let (steps, maybe_stop) = model.masked_steps(&current, mask, &masked);
-
-            let mut choices = Vec::new();
-            for step in steps {
-                let next = match step.next {
-                    Ok(mut next) => {
-                        forget(&mut next);
-                        next
-                    }
-                    Err(error) => {
-                        choices.push((step.rule, step.sure, Err(error)));
-                        continue;
-                    }
-                };
-
-                let next_index = match graph.states.find(&next) {
-                    Some(known) => known,
-                    None => {
-                        // A new abstract state gets a real one behind it, or the counters were masked too early.
-                        // A sure rule never reads or changes a masked counter, so its real step keeps the counters as they were.
-                        if step.sure {
-                            graph.real.extend_from_within(at * masked.len()..(at + 1) * masked.len());
-                        } else {
-                            let real = model.step(&real_state(&graph, &masked, at), step.rule).map(|real| {
-                                real.map(|mut real| {
-                                    forget(&mut real);
-                                    real
-                                })
-                            });
-                            match real {
-                                Some(Ok(real)) if real[0] == next[0] && (0..mask.len()).all(|v| mask[v] || real[v + 1] == next[v + 1]) => {
-                                    graph.real.extend(masked.iter().map(|&v| real[v + 1]));
-                                }
-                                _ => {
-                                    graph.undecided = Some(at);
-                                    return graph;
-                                }
-                            }
-                        }
-
-                        graph.steps.push((at as u32, step.rule as u32));
-                        graph.states.push(&next)
-                    }
-                };
-
-                choices.push((step.rule, step.sure, Ok(next_index)));
+            if let Err(error) = next {
+                self.range_hits[*rule].get_or_insert((at, error.clone()));
             }
+        }
 
-            visit(at, &current, &choices, checkpoint_index == 0, maybe_stop);
+        if !choices.is_empty() {
+            return;
+        }
+
+        // No rule applies: the play is over, so it must land on an ending.
+        if from_start {
+            self.ends_from_start.push(at);
+        }
+
+        match model.ending(state) {
+            Some(ending) if from_start => {
+                self.ending_at[ending].get_or_insert(at);
+                let shown = std::iter::once(state[0]).chain(self.told_apart.iter().map(|&v| state[v + 1])).collect();
+                let mut packed = Vec::new();
+                self.end_states[ending].pack(&shown, &mut packed);
+                self.end_states[ending].add(&packed);
+            }
+            Some(_) => {}
+            None => {
+                self.dead_end.get_or_insert(at);
+            }
         }
     }
 
-    graph
+    fn join(&mut self, later: Self) {
+        // What was found first stays.
+        fn first<T>(found: &mut Option<T>, later: Option<T>) {
+            if found.is_none() {
+                *found = later;
+            }
+        }
+
+        fn firsts<T>(found: &mut [Option<T>], later: Vec<Option<T>>) {
+            found.iter_mut().zip(later).for_each(|(found, later)| first(found, later));
+        }
+
+        self.edges.join(&later.edges);
+        first(&mut self.dead_end, later.dead_end);
+        firsts(&mut self.ending_at, later.ending_at);
+        self.end_states.iter_mut().zip(&later.end_states).for_each(|(states, later)| states.join(later));
+        firsts(&mut self.always_broken, later.always_broken);
+        firsts(&mut self.sometimes_at, later.sometimes_at);
+        firsts(&mut self.fired, later.fired);
+        firsts(&mut self.range_hits, later.range_hits);
+        firsts(&mut self.applied, later.applied);
+        self.terminal.extend(later.terminal);
+        first(&mut self.maybe_stop, later.maybe_stop);
+        self.ends_from_start.extend(later.ends_from_start);
+    }
 }
 
 pub fn trace(model: &Model, graph: &Graph, mut at: usize) -> String {
@@ -237,7 +246,7 @@ pub fn trace(model: &Model, graph: &Graph, mut at: usize) -> String {
     }
 
     steps.reverse();
-    let root = graph.steps[at].1 as usize;
+    let root = graph.checkpoint(at);
     let checkpoint = &model.checkpoints[root];
     let mut out = if root == 0 {
         format!("trace: start `{}`", model.stages[checkpoint.state[0] as usize].name)
@@ -255,12 +264,13 @@ pub fn trace(model: &Model, graph: &Graph, mut at: usize) -> String {
 // CEGAR: search first without the rule counters that only their own `limit` reads.
 // Every finding the abstract search makes is replayed with real counters; a replay that fails brings the counters it needed back.
 // Once nothing is masked, the search is the plain one, so the answer is always the same as without abstraction.
-pub fn check(model: &Model) -> (Vec<Diagnostic>, Summary) {
+pub fn check(model: &Model, threads: usize) -> (Vec<Diagnostic>, Summary) {
     let owners = counter_owners(model);
     let forgotten = forgotten_from(model);
     let mut mask: Vec<bool> = owners.iter().map(Option::is_some).collect();
     loop {
-        match check_masked(model, &mask, &forgotten, &owners) {
+        let search = Search { mask: &mask, forgotten: &forgotten, limit: STATE_LIMIT, threads };
+        match check_masked(model, &search, &owners) {
             Ok(result) => return result,
             Err(_) if !mask.contains(&true) => unreachable!("with nothing masked every choice is sure and every state is real"),
             Err(needed) => {
@@ -274,11 +284,12 @@ pub fn check(model: &Model) -> (Vec<Diagnostic>, Summary) {
     }
 }
 
-// The search with nothing masked and nothing forgotten; tests compare `check` with it.
+// The search with nothing masked and nothing forgotten, on one thread; tests compare `check` with it.
 #[cfg(test)]
 pub fn check_unmasked(model: &Model) -> (Vec<Diagnostic>, Summary) {
     let nothing = vec![false; model.variables.len()];
-    check_masked(model, &nothing, &vec![Vec::new(); model.stages.len()], &vec![None; model.variables.len()]).unwrap_or_else(|_| unreachable!("nothing is masked"))
+    let search = Search { mask: &nothing, forgotten: &vec![Vec::new(); model.stages.len()], limit: STATE_LIMIT, threads: 1 };
+    check_masked(model, &search, &vec![None; model.variables.len()]).unwrap_or_else(|_| unreachable!("nothing is masked"))
 }
 
 // For each stage, the variables that nothing reads from there on.
@@ -365,8 +376,12 @@ fn condition_reads(condition: &Condition, variable: usize) -> bool {
 // Counters behind the choices of an abstract state that it could not decide.
 fn undecided(model: &Model, mask: &[bool], owners: &[Option<usize>], state: &State) -> Vec<usize> {
     let masked: Vec<usize> = (0..mask.len()).filter(|&v| mask[v]).collect();
-    let (steps, _) = model.masked_steps(state, mask, &masked);
-    let unsure: HashSet<usize> = steps.iter().filter(|s| !s.sure).map(|s| s.rule).collect();
+    let mut unsure = HashSet::new();
+    model.each_step(state, mask, &masked, &mut StepBuffers::default(), |rule, sure, _| {
+        if !sure {
+            unsure.insert(rule);
+        }
+    });
     let of = |rules: &HashSet<usize>| -> Vec<usize> { (0..owners.len()).filter(|&v| mask[v] && owners[v].is_some_and(|r| rules.contains(&r))).collect() };
     let counters = of(&unsure);
     if !counters.is_empty() {
@@ -386,17 +401,10 @@ fn played(model: &Model, graph: &Graph, mut at: usize) -> State {
         at = previous;
     }
 
-    rules.iter().rev().fold(model.checkpoints[graph.steps[at].1 as usize].state.clone(), |state, &rule| match model.step(&state, rule) {
+    rules.iter().rev().fold(model.checkpoints[graph.checkpoint(at)].state.clone(), |state, &rule| match model.step(&state, rule) {
         Some(Ok(next)) => next,
         _ => unreachable!("every step of a search path can be played"),
     })
-}
-
-// The real state behind abstract state `at`: the abstract one with its masked counters filled in.
-fn real_state(graph: &Graph, masked: &[usize], at: usize) -> State {
-    let mut real = graph.states.get(at);
-    masked.iter().zip(&graph.real[at * masked.len()..]).for_each(|(&v, &value)| real[v + 1] = value);
-    real
 }
 
 // Checks for real that `rule` applies in the real state behind abstract state `at`, with the given range outcome.
@@ -409,80 +417,14 @@ fn witness(model: &Model, graph: &Graph, mask: &[bool], owners: &[Option<usize>]
     }
 }
 
-fn check_masked(model: &Model, mask: &[bool], forgotten: &[Vec<usize>], owners: &[Option<usize>]) -> Result<(Vec<Diagnostic>, Summary), Vec<usize>> {
+fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Result<(Vec<Diagnostic>, Summary), Vec<usize>> {
+    let mask = search.mask;
     let mut ending_reads = vec![0; model.variables.len()];
     model.endings.iter().for_each(|e| count_condition(&e.condition, &mut ending_reads));
     let told_apart: Vec<usize> = (0..ending_reads.len()).filter(|&v| ending_reads[v] > 0).collect();
-    let mut findings = Findings {
-        ending_at: vec![None; model.endings.len()],
-        end_states: model.endings.iter().map(|_| States::of(model, told_apart.iter().copied())).collect(),
-        always_broken: vec![None; model.always.len()],
-        sometimes_at: vec![None; model.sometimes.len()],
-        range_hits: vec![None; model.rules.len()],
-        applied: vec![None; model.schemas.len()],
-        fired: vec![None; model.schemas.len()],
-        ..Findings::default()
-    };
-
-    let mut edges = Edges::default();
-    let graph = explore(model, mask, forgotten, STATE_LIMIT, |at, state, choices, from_start, maybe_stop| {
-        // A state whose every choice goes out of range is stuck, and that is reported as a range error.
-        let stuck = choices.iter().all(|(_, _, next)| next.is_err());
-        findings.terminal.push(stuck);
-        if maybe_stop {
-            findings.maybe_stop.get_or_insert(at);
-        }
-
-        for (i, condition) in model.always.iter().enumerate() {
-            if from_start && findings.always_broken[i].is_none() && !condition.evaluate(state) {
-                findings.always_broken[i] = Some(at);
-            }
-        }
-
-        for (i, condition) in model.sometimes.iter().enumerate() {
-            if from_start && findings.sometimes_at[i].is_none() && condition.evaluate(state) {
-                findings.sometimes_at[i] = Some(at);
-            }
-        }
-
-        edges.add(choices);
-        for (rule, _, next) in choices {
-            let schema = model.rules[*rule].schema;
-            if from_start && !model.rules[*rule].declines {
-                findings.applied[schema].get_or_insert((at, *rule, next.is_ok()));
-                if next.is_ok() {
-                    findings.fired[schema].get_or_insert((at, *rule));
-                }
-            }
-
-            if let Err(error) = next {
-                findings.range_hits[*rule].get_or_insert((at, error.clone()));
-            }
-        }
-
-        if !choices.is_empty() {
-            return;
-        }
-
-        // No rule applies: the play is over, so it must land on an ending.
-        if from_start {
-            findings.ends_from_start.push(at);
-        }
-
-        match model.ending(state) {
-            Some(ending) if from_start => {
-                findings.ending_at[ending].get_or_insert(at);
-                findings.end_states[ending].insert(&std::iter::once(state[0]).chain(told_apart.iter().map(|&v| state[v + 1])).collect());
-            }
-            Some(_) => {}
-            None => {
-                findings.dead_end.get_or_insert(at);
-            }
-        }
-    });
-
+    let (graph, findings) = explore(model, search, || Findings::new(model, &told_apart));
     let complete = !graph.truncated && graph.undecided.is_none();
-    let endless_at = if complete { endless(&edges, &findings.terminal) } else { Ok(None) };
+    let endless_at = if complete { endless(&findings.edges, &findings.terminal) } else { Ok(None) };
 
     // The abstract search over-approximates: what it rules out is ruled out.
     // What it finds is real: every abstract state has a real one behind it, and a rule that fires is checked there.
@@ -614,7 +556,7 @@ fn check_masked(model: &Model, mask: &[bool], forgotten: &[Vec<usize>], owners: 
 
     diagnostics.extend(unread(model));
     if !graph.truncated {
-        diagnostics.extend(counter_cost(model, &graph));
+        diagnostics.extend(counter_cost(model, &graph, search.threads));
     }
 
     let reached: Vec<usize> = (0..model.endings.len()).filter(|&e| findings.ending_at[e].is_some()).collect();
@@ -634,9 +576,9 @@ const COSTLY_FACTOR: f64 = 4.0;
 
 // Rule counters (`limit`, `offer`) that split one declared state into many.
 // Worth knowing, because a model that does not need how often a rule fired can drop the `limit` and check far faster.
-fn counter_cost(model: &Model, graph: &Graph) -> Option<Diagnostic> {
-    let distinct_without = |skip: &dyn Fn(usize) -> bool| {
-        let hash = |state: State| {
+fn counter_cost(model: &Model, graph: &Graph, threads: usize) -> Option<Diagnostic> {
+    let distinct_without = |skip: &(dyn Fn(usize) -> bool + Sync)| {
+        let hash = |state: &State| {
             let mut hasher = FxHasher::default();
             for (variable, value) in state[1..].iter().enumerate() {
                 if !skip(variable) {
@@ -648,12 +590,29 @@ fn counter_cost(model: &Model, graph: &Graph) -> Option<Diagnostic> {
             hasher.finish()
         };
 
+        // Each thread hashes some of the states and deals the hashes out; then each counts the different ones it was dealt.
         // Sorted instead of put in a set, which would take several times the memory.
-        let mut seen: Vec<u64> = Vec::with_capacity(graph.states.len());
-        seen.extend(graph.states.iter().map(hash));
-        seen.sort_unstable();
-        seen.dedup();
-        seen.len()
+        let states = graph.states.len();
+        let each = states.div_ceil(threads);
+        let mut dealt = vec![vec![Vec::new(); threads]; threads];
+        on_threads(&mut dealt, |i, dealt| {
+            let mut state = State::new();
+            for at in (i * each).min(states)..((i + 1) * each).min(states) {
+                graph.states.read(at, &mut state);
+                let hash = hash(&state);
+                dealt[(hash % threads as u64) as usize].push(hash);
+            }
+        });
+
+        let mut different = vec![0; threads];
+        on_threads(&mut different, |i, different| {
+            let mut seen: Vec<u64> = dealt.iter().flat_map(|dealt| &dealt[i]).copied().collect();
+            seen.sort_unstable();
+            seen.dedup();
+            *different = seen.len();
+        });
+
+        different.iter().sum::<usize>()
     };
 
     let states = graph.states.len();

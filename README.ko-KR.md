@@ -11,14 +11,14 @@ Ceptre에서는 구조를 가져왔습니다. 적용할 규칙이 없으면 끝�
 Ceptre의 선형 논리는 쓰지 않습니다. 자원은 범위가 있는 `int`로 나타내서, 탐색할 상태 수가 유한하게 유지됩니다.
 
 ```
-tapestry [check] story.tap
+tapestry [check] story.tap [--threads N]
 tapestry run story.tap [--runs N] [--seed SEED] [--checkpoint NAME]
 tapestry play story.tap [--checkpoint NAME]
 tapestry dot story.tap [--limit STATES] > graph.dot
 tapestry lsp
 ```
 
-- `check`: 모든 플레이를 빠짐없이 탐색합니다. 명령을 생략하면 이 명령이 실행됩니다. 도달한 엔딩마다, `start`에서 시작한 플레이가 그 엔딩으로 끝나는 서로 다른 끝 상태가 몇 개인지 함께 출력합니다. 엔딩이 읽는 변수의 값이 다를 때만 다른 끝 상태로 셉니다.
+- `check`: 모든 플레이를 빠짐없이 탐색합니다. 명령을 생략하면 이 명령이 실행됩니다. 도달한 엔딩마다, `start`에서 시작한 플레이가 그 엔딩으로 끝나는 서로 다른 끝 상태가 몇 개인지 함께 출력합니다. 엔딩이 읽는 변수의 값이 다를 때만 다른 끝 상태로 셉니다. 모든 코어를 쓰며, `--threads N`으로 스레드 수를 정할 수 있습니다. 몇 개로 돌려도 결과는 같습니다.
 - `run`: 규칙의 `weight`에 따라 선택지를 골라 무작위로 플레이합니다. 플레이가 어떻게 끝났는지와 각 `int`의 마지막 값 범위를 출력합니다.
 - `play`: 직접 한 단계씩 진행합니다. 선택지 번호를 입력하고, `u`로 되돌리고, `0`으로 끝냅니다.
 - `dot`: 전체 상태 그래프를 GraphViz 형식으로 출력합니다. 엔딩은 이중 원으로, 막다른 길은 빨간색으로 표시합니다.

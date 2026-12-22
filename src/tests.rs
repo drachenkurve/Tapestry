@@ -14,7 +14,7 @@ fn model(source: &str) -> (SourceMap, Result<Model, Vec<Diagnostic>>) {
 fn run(source: &str) -> (Vec<Diagnostic>, Option<check::Summary>) {
     match model(source).1 {
         Ok(model) => {
-            let (diagnostics, summary) = check::check(&model);
+            let (diagnostics, summary) = check::check(&model, 4);
 
             // Every test also checks that the abstraction changes nothing but the number of states searched.
             let (plain, plain_summary) = check::check_unmasked(&model);
@@ -494,7 +494,7 @@ fn include_splices_another_file() {
     std::fs::write(directory.join("main.tap"), "import \"variables.tap\";\nstart 메가톤;\nstage 메가톤 {\n rule 약탈 requires 캡 < 3 { 캡 += 1; }\n}\n\nending 끝 requires 캡 == 3;\n").unwrap();
     let mut map = SourceMap::default();
     let model = load(&directory.join("main.tap"), &mut map).unwrap();
-    assert!(check::check(&model).0.is_empty());
+    assert!(check::check(&model, 4).0.is_empty());
 
     let mut map = SourceMap::default();
     let errors = load(&directory.join("loop.tap"), &mut map).unwrap_err();
@@ -896,7 +896,7 @@ fn a_file_included_twice_is_read_once() {
     std::fs::write(directory.join("main.tap"), "import \"a.tap\";\nimport \"b.tap\";\nstart 메가톤;\nstage 메가톤 {\n rule 약탈 requires 캡 < 3 { 캡 += 1; }\n}\n\nending 끝 requires 캡 == 3;\n").unwrap();
     let mut map = SourceMap::default();
     let model = load(&directory.join("main.tap"), &mut map).unwrap();
-    assert!(check::check(&model).0.is_empty());
+    assert!(check::check(&model, 4).0.is_empty());
 }
 
 #[test]
@@ -1345,16 +1345,20 @@ fn stored_states_come_back_unchanged() {
     let mut states = store::States::with_ranges(ranges.into_iter());
     let state = |i: i64| vec![i % 4, i % 31 - 10, 7, i % 601 - 300, if i % 2 == 0 { low + i } else { high - i }, i * 20, i % 2];
 
+    let mut packed = Vec::new();
     // Enough states to grow the table several times.
     for i in 0..5000 {
-        assert_eq!(states.find(&state(i)), None);
-        assert_eq!(states.push(&state(i)), i as usize);
+        states.pack(&state(i), &mut packed);
+        assert_eq!(states.find(store::hash(&packed), &packed), None);
+        states.add(&packed);
     }
 
     assert_eq!(states.len(), 5000);
     for i in 0..5000 {
         assert_eq!(states.get(i as usize), state(i));
-        assert_eq!(states.find(&state(i)), Some(i as usize));
+        states.pack(&state(i), &mut packed);
+        states.add(&packed);
+        assert_eq!(states.find(store::hash(&packed), &packed), Some(i as usize));
     }
 }
 
@@ -1458,7 +1462,7 @@ fn abstraction_matches_the_plain_search_on_random_stories() {
             continue;
         };
 
-        let (diagnostics, summary) = check::check(&model);
+        let (diagnostics, summary) = check::check(&model, 4);
         let (plain, plain_summary) = check::check_unmasked(&model);
         // The state count hint differs by design: the abstraction searches fewer states.
         let headline = |list: &[Diagnostic]| list.iter().filter(|d| !d.message.starts_with("rule counters multiply")).map(|d| (d.level, d.message.clone())).collect::<Vec<_>>();
@@ -1478,4 +1482,6 @@ fn command_line_arguments_parse() {
     let a = parse_arguments(&raw).unwrap();
     assert_eq!((a.command.as_str(), a.file.as_str(), a.runs, a.seed, a.checkpoint.as_deref()), ("run", "a.tap", 5, Some(3), Some("c")));
     assert_eq!(parse_arguments(&["x.tap".to_string()]).unwrap().command, "check");
+    let threads = |n: &str| parse_arguments(&["x.tap", "--threads", n].map(String::from)).map(|a| a.threads);
+    assert_eq!((threads("3"), threads("0").is_err()), (Ok(3), true));
 }

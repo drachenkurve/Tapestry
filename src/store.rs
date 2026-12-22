@@ -37,22 +37,164 @@ struct Field {
     mask: u64,
 }
 
-// Distinct states, numbered in the order they are added.
-// Each value takes only the bits its declared range needs, with no gaps between them.
-pub struct States {
+// Where states are kept, by number, each taking only the bits its variables need, with no gaps between them.
+struct Stored {
     fields: Vec<Field>,
     // Words per state.
     size: usize,
     count: usize,
     // Fixed blocks instead of one growing array, which would be copied, and held twice, each time it grows.
     blocks: Vec<Vec<u32>>,
-    // Open addressing: a state's number plus one, or 0 for a free slot. The length is a power of two.
-    table: Vec<u32>,
-    // The state being looked up, with a spare word so the last value can be written like any other.
-    packed: Vec<u32>,
 }
 
 const BLOCK_STATES: usize = 1 << 14;
+
+impl Stored {
+    fn read(&self, at: usize, state: &mut State) {
+        let packed = self.packed_at(at);
+        let two = |word: usize| u64::from(packed.get(word).copied().unwrap_or(0)) | u64::from(packed.get(word + 1).copied().unwrap_or(0)) << 32;
+        state.clear();
+        state.extend(self.fields.iter().map(|f| f.min + (two(f.word) >> f.shift & f.mask) as i64));
+    }
+
+    fn packed_at(&self, at: usize) -> &[u32] {
+        let place = at % BLOCK_STATES * self.size;
+        &self.blocks[at / BLOCK_STATES][place..place + self.size]
+    }
+
+    // Adds packed states one after another.
+    fn append(&mut self, mut packed: &[u32]) {
+        while !packed.is_empty() {
+            let used = self.count % BLOCK_STATES;
+            if used == 0 {
+                self.blocks.push(Vec::new());
+            }
+
+            let states = (packed.len() / self.size).min(BLOCK_STATES - used);
+            let (now, later) = packed.split_at(states * self.size);
+            self.blocks.last_mut().expect("a block was just added").extend_from_slice(now);
+            self.count += states;
+            packed = later;
+        }
+    }
+}
+
+pub fn hash(packed: &[u32]) -> u64 {
+    let mut hasher = FxHasher::default();
+    packed.iter().for_each(|&word| hasher.write_u64(u64::from(word)));
+    hasher.finish()
+}
+
+// States are looked up in this many tables, by the first bits of their hash, so several threads can add to them at once.
+pub const SHARDS: usize = 64;
+
+pub fn shard_of(hash: u64) -> usize {
+    (hash >> (64 - SHARDS.trailing_zeros())) as usize
+}
+
+// A state found but not numbered yet: the thread that found it, and its place among that thread's finds.
+pub type Find = (u32, u32);
+
+// Open addressing: a state's number plus one, or 0 for a free slot. The length is 0 or a power of two.
+// While a batch is being added, `NEW` marks a slot that holds a place in `new` instead.
+#[derive(Default)]
+pub struct Shard {
+    table: Vec<u32>,
+    count: usize,
+    // The slot of each new state, and who found it first.
+    new: Vec<(usize, Find)>,
+}
+
+const NEW: u32 = 1 << 31;
+
+impl Shard {
+    // FxHash mixes upward, so the slot comes from the high bits, after those that chose the shard.
+    fn first_slot(&self, hash: u64) -> usize {
+        (hash << SHARDS.trailing_zeros() >> (64 - self.table.len().trailing_zeros())) as usize
+    }
+
+    // The number of a packed state, or the free slot where it belongs.
+    fn slot(&self, stored: &Stored, hash: u64, packed: &[u32]) -> Result<usize, usize> {
+        let mut slot = self.first_slot(hash);
+        loop {
+            match self.table[slot] as usize {
+                0 => return Err(slot),
+                number if stored.packed_at(number - 1) == packed => return Ok(number - 1),
+                _ => slot = (slot + 1) % self.table.len(),
+            }
+        }
+    }
+
+    // Makes room for `more` states: at most three quarters full, so probing stays short.
+    pub fn make_room(&mut self, states: Reader, more: usize) {
+        let needed = (self.count + more) * 4;
+        if needed <= self.table.len() * 3 {
+            return;
+        }
+
+        let old = std::mem::take(&mut self.table);
+        self.table = vec![0; needed.div_ceil(3).next_power_of_two().max(16)];
+        for number in old.into_iter().filter(|&number| number != 0) {
+            let mut slot = self.first_slot(hash(states.0.packed_at(number as usize - 1)));
+            while self.table[slot] != 0 {
+                slot = (slot + 1) % self.table.len();
+            }
+
+            self.table[slot] = number;
+        }
+    }
+
+    // Who found a state first in this batch: `find`, unless an earlier call had the same state.
+    // `packed` gives the state of a find; it must not have a number yet, and there must be room for it.
+    pub fn claim<'a>(&mut self, hash: u64, find: Find, packed: impl Fn(Find) -> &'a [u32]) -> Find {
+        let mut slot = self.first_slot(hash);
+        loop {
+            match self.table[slot] {
+                0 => {
+                    self.table[slot] = NEW | self.new.len() as u32;
+                    self.new.push((slot, find));
+                    self.count += 1;
+                    return find;
+                }
+                entry if entry & NEW != 0 => {
+                    let (_, first) = self.new[(entry & !NEW) as usize];
+                    if packed(first) == packed(find) {
+                        return first;
+                    }
+                }
+                // A state that has a number is not this one.
+                _ => {}
+            }
+
+            slot = (slot + 1) % self.table.len();
+        }
+    }
+
+    // Puts the numbers of the states claimed in this batch in the table.
+    pub fn number(&mut self, number: impl Fn(Find) -> usize) {
+        for (slot, find) in self.new.drain(..) {
+            self.table[slot] = number(find) as u32 + 1;
+        }
+    }
+}
+
+// The states, for reading while the shards change.
+#[derive(Clone, Copy)]
+pub struct Reader<'a>(&'a Stored);
+
+impl Reader<'_> {
+    pub fn read(&self, at: usize, state: &mut State) {
+        self.0.read(at, state);
+    }
+}
+
+// Distinct states, numbered in the order they are added.
+// Threads add many at once in three steps: `Shard::claim` settles, in each shard on its own, which finds are new;
+// `append` stores those in the order of their numbers; `Shard::number` puts the numbers in the tables.
+pub struct States {
+    stored: Stored,
+    shards: Vec<Shard>,
+}
 
 impl States {
     pub fn new(model: &Model) -> Self {
@@ -76,99 +218,81 @@ impl States {
             })
             .collect();
         let size = (used as usize).div_ceil(32).max(1);
-        States { fields, size, count: 0, blocks: Vec::new(), table: vec![0; 64], packed: vec![0; size + 1] }
+        let stored = Stored { fields, size, count: 0, blocks: Vec::new() };
+        States { stored, shards: (0..SHARDS).map(|_| Shard::default()).collect() }
     }
 
     pub fn len(&self) -> usize {
-        self.count
+        self.stored.count
     }
 
     pub fn get(&self, at: usize) -> State {
-        let packed = self.packed_at(at);
-        let two = |word: usize| u64::from(packed.get(word).copied().unwrap_or(0)) | u64::from(packed.get(word + 1).copied().unwrap_or(0)) << 32;
-        self.fields.iter().map(|f| f.min + (two(f.word) >> f.shift & f.mask) as i64).collect()
+        let mut state = State::new();
+        self.read(at, &mut state);
+        state
+    }
+
+    // `get` into a state that is already there.
+    pub fn read(&self, at: usize, state: &mut State) {
+        self.stored.read(at, state);
     }
 
     pub fn iter(&self) -> impl Iterator<Item = State> {
-        (0..self.count).map(|at| self.get(at))
+        (0..self.len()).map(|at| self.get(at))
     }
 
-    pub fn find(&mut self, state: &State) -> Option<usize> {
-        self.pack(state);
-        self.slot().1
-    }
-
-    pub fn insert(&mut self, state: &State) {
-        if self.find(state).is_none() {
-            self.push(state);
-        }
-    }
-
-    // Adds a state that `find` did not find.
-    pub fn push(&mut self, state: &State) -> usize {
-        // At most three quarters full, so probing stays short.
-        if (self.count + 1) * 4 > self.table.len() * 3 {
-            self.grow();
-        }
-
-        self.pack(state);
-        let (slot, known) = self.slot();
-        debug_assert!(known.is_none(), "a state is added once");
-        if self.count.is_multiple_of(BLOCK_STATES) {
-            self.blocks.push(Vec::new());
-        }
-
-        self.blocks.last_mut().expect("a block was just added").extend_from_slice(&self.packed[..self.size]);
-        self.count += 1;
-        self.table[slot] = u32::try_from(self.count).expect("the state limit fits in 32 bits");
-        self.count - 1
-    }
-
-    fn pack(&mut self, state: &State) {
-        self.packed.fill(0);
-        for (&value, f) in state.iter().zip(&self.fields) {
+    // `state` as it is stored, for `find` and `add`.
+    pub fn pack(&self, state: &State, packed: &mut Vec<u32>) {
+        packed.clear();
+        // A spare word lets the last value be written like any other.
+        packed.resize(self.stored.size + 1, 0);
+        for (&value, f) in state.iter().zip(&self.stored.fields) {
             let bits = ((value - f.min) as u64) << f.shift;
-            self.packed[f.word] |= bits as u32;
-            self.packed[f.word + 1] |= (bits >> 32) as u32;
+            packed[f.word] |= bits as u32;
+            packed[f.word + 1] |= (bits >> 32) as u32;
+        }
+
+        packed.pop();
+    }
+
+    // Words in a packed state.
+    pub fn size(&self) -> usize {
+        self.stored.size
+    }
+
+    // The number of a packed state with this hash.
+    pub fn find(&self, hash: u64, packed: &[u32]) -> Option<usize> {
+        let shard = &self.shards[shard_of(hash)];
+        if shard.table.is_empty() {
+            return None;
+        }
+
+        shard.slot(&self.stored, hash, packed).ok()
+    }
+
+    // Adds one packed state, unless it is there already.
+    pub fn add(&mut self, packed: &[u32]) {
+        let hash = hash(packed);
+        let shard = &mut self.shards[shard_of(hash)];
+        shard.make_room(Reader(&self.stored), 1);
+        if let Err(slot) = shard.slot(&self.stored, hash, packed) {
+            self.stored.append(packed);
+            shard.count += 1;
+            shard.table[slot] = self.stored.count as u32;
         }
     }
 
-    fn packed_at(&self, at: usize) -> &[u32] {
-        let place = at % BLOCK_STATES * self.size;
-        &self.blocks[at / BLOCK_STATES][place..place + self.size]
+    // Adds every state of `other`, which holds the same variables.
+    pub fn join(&mut self, other: &States) {
+        (0..other.len()).for_each(|at| self.add(other.stored.packed_at(at)));
     }
 
-    // FxHash mixes upward, so the slot comes from the high bits.
-    fn first_slot(&self, packed: &[u32]) -> usize {
-        let mut hasher = FxHasher::default();
-        packed.iter().for_each(|&word| hasher.write_u64(u64::from(word)));
-        (hasher.finish() >> (64 - self.table.len().trailing_zeros())) as usize
+    pub fn append(&mut self, packed: &[u32]) {
+        self.stored.append(packed);
+        assert!(self.stored.count < NEW as usize, "the state limit fits in 31 bits");
     }
 
-    // The slot of the packed state and its number, or the free slot where it belongs.
-    fn slot(&self) -> (usize, Option<usize>) {
-        let mut slot = self.first_slot(&self.packed[..self.size]);
-        loop {
-            match self.table[slot] as usize {
-                0 => return (slot, None),
-                number if self.packed_at(number - 1) == &self.packed[..self.size] => return (slot, Some(number - 1)),
-                _ => slot = (slot + 1) % self.table.len(),
-            }
-        }
-    }
-
-    fn grow(&mut self) {
-        let length = self.table.len() * 2;
-        // The old table goes first, so the two are never held together.
-        self.table = Vec::new();
-        self.table = vec![0; length];
-        for at in 0..self.count {
-            let mut slot = self.first_slot(self.packed_at(at));
-            while self.table[slot] != 0 {
-                slot = (slot + 1) % self.table.len();
-            }
-
-            self.table[slot] = at as u32 + 1;
-        }
+    pub fn split(&mut self) -> (&mut [Shard], Reader<'_>) {
+        (&mut self.shards, Reader(&self.stored))
     }
 }
