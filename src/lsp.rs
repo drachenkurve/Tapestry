@@ -83,13 +83,17 @@ struct Analysis {
     diagnostics: Vec<Diagnostic>,
 }
 
+// The files a story was read from, with their text.
+type Sources = Vec<(PathBuf, String)>;
+
 #[derive(Default)]
 struct Server {
     folders: Vec<PathBuf>,
     open: HashMap<PathBuf, String>,
     analyses: Vec<Analysis>,
     // Full-search results per root, kept until a file of that root changes.
-    checked: HashMap<PathBuf, Vec<Diagnostic>>,
+    // The last full search of each root, with the files it was made from.
+    checked: HashMap<PathBuf, (Sources, Vec<Diagnostic>)>,
     published: HashSet<PathBuf>,
 }
 
@@ -140,7 +144,7 @@ pub fn run(connection: &Connection) -> Result<(), Box<dyn Error + Sync + Send>> 
     };
 
     server.folders = folders.iter().filter_map(path_of).collect();
-    server.analyze(None, true);
+    server.analyze(true);
     server.publish(connection)?;
 
     for message in &connection.receiver {
@@ -244,8 +248,8 @@ impl Server {
         out
     }
 
-    // Re-reads every `.tap` file; `changed` drops cached full-search results that used it.
-    fn analyze(&mut self, changed: Option<&Path>, full: bool) {
+    // Re-reads every `.tap` file; `full` also searches the stories whose files are not as they were at their last search.
+    fn analyze(&mut self, full: bool) {
         let files = self.files();
         let mut included = HashSet::new();
         for file in &files {
@@ -261,10 +265,10 @@ impl Server {
 
         let open = &self.open;
         let read = |path: &Path| read_open_or_disk(open, path);
-        let mut analyses = Vec::new();
+        let mut loaded_roots = Vec::new();
         for root in roots {
             let mut map = SourceMap::default();
-            let (index, mut diagnostics, model) = match load::load(&root, &mut map, &read) {
+            let (index, diagnostics, model) = match load::load(&root, &mut map, &read) {
                 Err(diagnostic) => (None, vec![diagnostic], None),
                 Ok(loaded) => {
                     let index = Index::build(&loaded.items, loaded.keywords);
@@ -275,17 +279,32 @@ impl Server {
                 }
             };
 
-            let uses_changed = changed.is_some_and(|c| map.files.iter().any(|f| normalize(&f.path) == normalize(c)));
-            if uses_changed || model.is_none() {
-                self.checked.remove(&root);
-            }
+            let sources: Sources = map.files.iter().map(|f| (f.path.clone(), f.text.clone())).collect();
+            loaded_roots.push((root, map, index, diagnostics, model, sources));
+        }
 
-            if full && let Some(model) = &model {
-                self.checked.insert(root.clone(), check::check(model).0);
-            }
+        if full {
+            // One thread per story: they share nothing.
+            let checked = &self.checked;
+            let searched: Vec<_> = std::thread::scope(|scope| {
+                let searches: Vec<_> = loaded_roots
+                    .iter()
+                    .filter(|(root, .., sources)| checked.get(root).is_none_or(|(searched, _)| searched != sources))
+                    .filter_map(|(root, .., model, sources)| model.as_ref().map(|model| (root, sources, scope.spawn(move || check::check(model).0))))
+                    .collect();
+                searches.into_iter().map(|(root, sources, search)| (root.clone(), (sources.clone(), search.join().expect("a search does not panic")))).collect()
+            });
+            self.checked.extend(searched);
+        }
 
-            if let Some(cached) = self.checked.get(&root) {
-                diagnostics.extend(cached.iter().cloned());
+        let mut analyses = Vec::new();
+        for (root, map, index, mut diagnostics, model, sources) in loaded_roots {
+            // Results of an older version would point at the wrong places.
+            if model.is_some()
+                && let Some((searched, found)) = self.checked.get(&root)
+                && *searched == sources
+            {
+                diagnostics.extend(found.iter().cloned());
             }
 
             analyses.push(Analysis { root, map, index, diagnostics });
@@ -353,7 +372,7 @@ impl Server {
                 };
 
                 self.open.insert(path, p.text_document.text);
-                self.analyze(None, false);
+                self.analyze(false);
                 true
             }
             "textDocument/didChange" => {
@@ -366,11 +385,11 @@ impl Server {
                 };
 
                 self.open.insert(path.clone(), change.text);
-                self.analyze(Some(&path), false);
+                self.analyze(false);
                 true
             }
             "textDocument/didSave" => {
-                self.analyze(None, true);
+                self.analyze(true);
                 true
             }
             "textDocument/didClose" => {
@@ -384,7 +403,7 @@ impl Server {
 
                 // Closing without saving falls back to the text on disk.
                 self.open.remove(&path);
-                self.analyze(Some(&path), false);
+                self.analyze(false);
                 true
             }
             _ => false,
