@@ -2,14 +2,16 @@
 
 [한국어](README.ko-KR.md)
 
-Based on Lane Thomas Holloway, [*Modeling and Formal Verification of Gaming Storylines*](https://hdl.handle.net/2152/41455) (Ph.D. dissertation, The University of Texas at Austin, 2016) and Chris Martens, [*Ceptre: A Language for Modeling Generative Interactive Systems*](https://ojs.aaai.org/index.php/AIIDE/article/view/12784) (AIIDE 2015).
+Checks a game's story flow like a compiler.
 
-Checks a game's story flow like a compiler: it explores every play and reports unreachable endings, dead ends, endless loops, failed asserts and out-of-range values, each with a shortest trace.
+It explores every play and finds unreachable endings, dead ends, endless loops, failed asserts and out-of-range values.
+Each problem comes with a shortest trace that reproduces it.
 
-From Holloway it takes the model and the check: a story is a state machine over a fixed set of variables, and every play is explored the way his tool explored it with the SPIN model checker.
-From Ceptre it takes the structure: stages that end when no rule applies, rules as player choices, and rules with parameters.
-Ceptre's linear logic is not used; a resource is a bounded `int`, so the search stays finite.
-The syntax is C style. Integer ranges such as `int[0, 30]` and folds such as `sum(T x)` come from UPPAAL, and modules work as in Rust.
+- Model and check: Lane Thomas Holloway, [*Modeling and Formal Verification of Gaming Storylines*](https://hdl.handle.net/2152/41455) (Ph.D. dissertation, The University of Texas at Austin, 2016)
+- Stages and rules: Chris Martens, [*Ceptre: A Language for Modeling Generative Interactive Systems*](https://ojs.aaai.org/index.php/AIIDE/article/view/12784) (AIIDE 2015)
+- Syntax: C style. Integer ranges and folds come from UPPAAL, and modules work as in Rust.
+
+## Commands
 
 ```
 tapestry [check] story.tap [--threads N]
@@ -19,15 +21,21 @@ tapestry dot story.tap [--limit STATES] > graph.dot
 tapestry lsp
 ```
 
-- `check`: exhaustive search over every play (default command); for each ending reached, prints how many different end states from `start` land on it, told apart by the variables the endings read, and the range of what the ending prints. It uses every processor; `--threads N` sets how many threads, and the result is the same for any number.
-- `run`: random plays, picking among the choices by rule `weight`; prints how plays end, what the endings print and the final range of each `int`.
-- `play`: step through by hand; type a choice number, `u` to undo, `0` to quit.
-- `dot`: the whole state graph for GraphViz; endings are double circles, dead ends red.
-- `lsp`: language server over standard input and output, used by the editor extension.
+| Command | What it does |
+| --- | --- |
+| `check` | explores every play; the default command |
+| `run` | plays at random by rule `weight` and prints statistics |
+| `play` | steps through by hand: a number to choose, `u` to undo, `0` to quit |
+| `dot` | prints the state graph for GraphViz; endings are double circles, dead ends red |
+| `lsp` | the language server that the editor extension runs |
+
+`check` uses every processor. The result is the same for any number of threads.
+
+The number next to an ending is how many different end states land on it, told apart only by the values the endings read.
 
 ## Example
 
-Holloway's thesis (2016, section 6.1) found that two Fallout 3 quests, Tenpenny Tower and You Gotta Shoot 'em in the Head, share one character. Simplified:
+Holloway's thesis (section 6.1) found that two Fallout 3 quests share one character. Simplified:
 
 ```
 bool tenpenny_dead = false;
@@ -62,18 +70,9 @@ error: dead end: no rule applies and no ending matches
 
 Shooting Tenpenny first closes the peaceful branch of the tower quest.
 
-## Language (`.tap`, UTF-8)
+## Language
 
-Types come first, statements and declarations end with `;`, and blocks use `{ }`.
-Names can be any Unicode identifier, Hangul included. `//` starts a line comment, and `/* */` encloses a block comment.
-
-There are three types: `bool`, `int[min, max]` with both ends included, and each `enum`.
-Types never convert: a condition is a `bool`, arithmetic takes only `int`s, and an enum compares only with the same enum.
-Operators bind in this order, from tightest to loosest: `!` and `-` in front of a value, `*` `/` `%`, `+` `-`, `<` `<=` `>` `>=`, `==` `!=`, `&&`, `||`; `( )` groups any of them.
-An `int` holds what a 32-bit `int` does, written in plain decimal digits; what is worked out on the way has 64 bits.
-There is no `float`; write a ratio as an `int`, such as `int[0, 100] chance = 50;`. There is no `++`, `--`, `?:` or `switch` either.
-
-A tour of every feature, in two files:
+A story is a `.tap` file in UTF-8. A tour of every feature:
 
 ```
 // companions.tap
@@ -145,11 +144,10 @@ ending with_fawkes when tower_done && follower == fawkes && count(companion x) f
 ending other;                               // no condition: always matches
 ```
 
-`check` on this file reports `ending with_fawkes is unreachable`, with a hint: `shoot_tenpenny` always fires before the play can end, so `both_done` always matches first. Endings are tried in order.
+`check` on this file reports `ending with_fawkes is unreachable`.
+`shoot_tenpenny` always fires before the play can end, so `both_done`, which is written first, always matches first.
 
 ### Elements
-
-What the language is made of:
 
 | | Element | Words |
 | --- | --- | --- |
@@ -165,7 +163,7 @@ What the language is made of:
 | | declaration in a block | `const` |
 | | output | `print` |
 | Expressions | values | integers, `true`, `false`, names |
-| | operators | logic, comparison, arithmetic, and the folds `all`, `any`, `count`, `sum`, `min`, `max` |
+| | operators | logic, comparison, arithmetic, the folds `all`, `any`, `count`, `sum`, `min`, `max` |
 | | functions | `math.min`, `math.max`, `math.clamp`, `times`, your own functions |
 | | claims | `always`, `sometimes`, `reachable`, `fires` |
 
@@ -182,8 +180,8 @@ What each block holds:
 
 ### Keywords
 
-Keywords are contextual: a word is a keyword only where the grammar expects one, so it can also be a name.
-The one exception is `stage`. It is built in and available everywhere: it is the stage the play is in, so nothing else can be called `stage`.
+A word is a keyword only where the grammar expects one, so it can also be a name.
+The one exception is `stage`: it is a built-in value, the stage the play is in, so nothing else can have that name.
 
 | Keyword | Where | Meaning |
 | --- | --- | --- |
@@ -279,46 +277,61 @@ reference   = path [ "[" expression { "," expression } "]" | "(" [ expression { 
 path        = name { "." name } ;
 ```
 
-Notes:
-- `companion follower = dogmeat;` declares a variable of an enum: the first name is the enum, the start value one of its constants.
-- Parameters and the variables of folds and `foreach` put the type first: `(companion x)`.
-- A parameter or a `const` in a block hides an outer name and cannot be changed. A `const` in a block cannot take the name of a parameter or `const` around it.
-- A function is worked out at every call, so a variable it reads always has its value of that moment. It cannot change the state, print or call itself, and every way through it has to reach a `return`. Its parameters are enums and `int`s, and it may have none.
-- A `const` outside a block is set before the play, so it cannot read a variable; write a function for a value that follows one.
-- An indexed variable is read and written with `[ ]`; a function is called with `( )`, also without parameters, and a rule instance in `times` is written the same way.
-- `==` and `!=` compare two `int`s or two values of one enum; `<`, `<=`, `>`, `>=` compare only `int`s. A `bool` is never compared.
-- `x = value;` sets any variable, including a `bool` to a condition (`poor = caps < 3;`); `+=`, `-=`, `*=`, `/=` and `%=` change an `int`.
-- `/` drops the fraction, toward zero, and the result of `%` has the sign of its left side: `-7 / 2` is `-3` and `-7 % 2` is `-1`.
-- `&&` and `||` stop as soon as the answer is known, so `people != 0 && caps / people > 2` never divides by zero.
-- Folds bind as tightly as `!`: they take the one name or `( )` that follows. So `count(T x) a[x] >= 2` compares the count, and a comparison inside needs `( )`: `all(T x) (v[x] >= 2)`, `!(caps >= 2)`.
+### Values and types
+
+- There are three types: `bool`, `int[min, max]` with both ends included, and `enum`. They never convert.
+- An `int` has the range of 32 bits; what is worked out on the way has 64.
+- There is no `float`, `++`, `--`, `?:` or `switch`. Write a ratio as `int[0, 100] chance = 50;`.
+- Names can be any Unicode identifier.
+
+Range bounds, `limit`, `weight`, start values and a `const` outside a block are set before the play, so they cannot read a variable.
+
+### Operators
+
+From tightest to loosest; `( )` groups any of them.
+
+1. `!` and `-` in front of a value, and folds
+2. `*` `/` `%`
+3. `+` `-`
+4. `<` `<=` `>` `>=`
+5. `==` `!=`
+6. `&&`
+7. `||`
+
+- A fold takes only the one name or `( )` that follows. `count(T x) a[x] >= 2` compares the count, and `all(T x) (v[x] >= 2)` compares inside.
 - `math.max(a, b)` compares two integers; `max(T x) a[x]` goes through the constants of an enum.
-- A rule parameter is an enum, because there is one choice for each of its constants. Only a function takes an `int` parameter.
-- Range bounds, `limit`, `weight` and start values are worked out before the play, so they cannot read a variable.
-- `always`, `sometimes`, `reachable` and `fires` stand only in an `assert`, joined by `!`, `&&` and `||`; game variables appear there only inside `always(...)` and `sometimes(...)`.
-- `stage.rule` names a rule of one stage inside `times` and `fires`, when the name is used in several stages.
+- `==` and `!=` take two `int`s or two values of one enum; the others compare only `int`s.
+- `/` rounds toward zero, and `%` has the sign of its left side: `-7 / 2` is `-3` and `-7 % 2` is `-1`.
+- `&&` and `||` stop once the answer is known, so `people != 0 && caps / people > 2` never divides by zero.
+
+### Functions and parameters
+
+- A function is worked out at every call. It is called with `( )`, also without parameters.
+- It cannot change the state, print or call itself, and every way through it has to reach a `return`.
+- A function takes enums and `int`s; a rule takes only enums, with one choice for each constant.
+- A parameter or a `const` in a block cannot be changed. It may hide a variable outside, but not a parameter or `const` around it.
 
 ### Modules
 
-One file is one module, and its name is the file name.
+One file is one module. `import common.state;` names `common/state.tap`.
 
-- `import state;` makes the exported names of `state.tap` visible in this file; `import common.state;` does so for `common/state.tap`.
-- Every path starts at the folder of the file that is checked, whichever file it is written in. So `common/state.tap` also writes `import common.money;` for `common/money.tap`.
-- A name belongs to its file alone unless `export` stands in front of its declaration. The constants of an exported `enum` and the rules of an exported `stage` are exported too.
-- A file sees only its own names and the exported names of the files it imports; what those files use is not passed on.
-- An own name comes first. If two of these files export the same name, write which one: `state.caps`.
-- Files can use each other, and each is read once.
-- `start` stands only in the file that is checked. The asserts and checkpoints of used files are checked too.
-- The endings of used files are tried first, in the order of the `import` lines, and those of the file itself last.
-- `math` is built in. It also needs `import math;` in each file that calls it, its functions are always written with `math.` in front, and no other file can have its name.
-- `check` on a file without `start` checks only its names and types.
+- Every path starts at the folder of the file that is checked, whichever file it is written in.
+- Other files see only names with `export`. The constants of an `enum` and the rules of a `stage` go with it.
+- Imported names are not passed on. Files can import each other.
+- An own name comes first. If two files export the same name, write `state.caps`.
+
+`start` stands only in the file that is checked. A file without `start` has only its names and types checked.
+
+The asserts and checkpoints of imported files are checked too, and their endings are tried first, in order.
+
+`math` is built in. Each file that uses it needs `import math;`.
 
 ### Print
 
-`print` shows values without changing the story.
-It is a special case: it is written like a function call, but it is a statement and gives no value, and it is the only place for a string.
+`print` shows values without changing the story. It is the only place for a string.
 
-- In a rule or checkpoint, `play` shows the line when the rule is taken, and `check` shows it in a trace, next to the rule.
-- In an ending, `play` shows the line at the end, `check` shows the range of each value over every play that reaches the ending, and `run` shows its least, average and greatest value.
+- In a rule or checkpoint, the line shows up in `play` and in the traces of `check`.
+- In an ending, `play` shows the values, `check` their range over every play, and `run` the least, average and greatest.
 
 ```
 314 states, endings reached: both_done (2), other (2)
@@ -326,53 +339,53 @@ ending `both_done` prints:
   [11, 25] caps, with {dogmeat, fawkes}
 ```
 
-What a rule prints adds no states. What an ending prints is told apart until the end, so it can add some.
+What an ending prints is told apart until the end, so it can add states. What a rule prints adds none.
 
-## Semantics
+## How a play goes
 
-The syntax looks like C, but a rule is not a function that something calls: it is a choice the player may take.
+A rule is not a function that something calls: it is a choice the player may take.
 
-- A state is the current stage plus every variable and rule counter.
-- From each state, every rule of the current stage whose condition holds is a possible player choice; if none holds, the `default` rules are the choices.
-- An `offer rule` adds a second choice that declines it; either one decides the offer for good.
-- Statements run in order, and each one sees the state left by the ones before it.
-- When nothing applies, the play is over and the first ending whose condition holds is reached.
-- A statement that would push an `int` outside its range is an error, unless the `int` is `clamp`.
-- Stages also serve as Holloway's atomic sections: only the current stage's rules can fire.
-- Side-quest gates ("opens after A, closes after B") are conditions on bools or `times`.
-- Every claim about the story looks only at plays from `start`: `always`, `sometimes`, `reachable`, `fires`, and the "unreachable" and "never fires" diagnostics. So `always(x)` is the same as `!sometimes(!x)`.
-- Declining an `offer rule` does not count as firing it, in `fires` or in `times`.
-- A rule or ending named in an `assert` is left to the assert: it gets no "never fires" or "unreachable" diagnostic of its own.
+1. Every rule of the current stage whose condition holds is a choice.
+2. If there is none, the `default` rules are the choices.
+3. If there is none either, the play is over, and the first ending whose condition holds is reached.
+
+- A state is the current stage, every variable and the rule counters.
+- Statements run in order, also those after `stage = ...;`.
+- An `offer rule` is accepted or declined, once. Declining does not count as firing in `fires` and `times`.
+- An `int` outside its range is an error, unless it is `clamp`: then it stops at the bound.
+
+The claims of an assert, and the "unreachable" and "never fires" diagnostics, look only at plays from `start`.
 
 ## Checks
 
-Diagnostics use the four levels of the Language Server Protocol.
+| Level | What |
+| --- | --- |
+| error | an ending is unreachable |
+| error | dead end: no rule applies and no ending matches |
+| error | endless loop: no ending or dead end can be reached |
+| error | an assert fails |
+| error | an `int` out of range, a division by zero, an integer past 64 bits, `math.clamp` with its low bound above its high one |
+| error | mistakes in the text, such as names, types and argument counts |
+| warning | a rule never fires |
+| warning | a variable is never read; read it in an `assert` if it is only a marker |
+| information | why an ending is unreachable |
+| hint | an earlier ending always matches first |
+| hint | rule counters multiply the states (1,000,000 states or more, at least 4 times) |
 
-- error: ending is unreachable from `start`
-- error: dead end (nothing applies and no ending matches)
-- error: endless loop (rules keep applying but no ending or dead end can be reached)
-- error: assert fails, with the result of each part and a trace where there is one
-- error: an `int` goes out of range
-- error: a division by zero, an integer past 64 bits, or `math.clamp` with its low bound above its high one, with a trace
-- error: names, types, argument counts, missing start values, recursive consts, names that are not exported
-- warning: rule never fires
-- warning: variable is never read (read it in an `assert` if it is only a marker)
-- information: why an ending is unreachable (a part that never holds when a play ends, or parts that never hold together)
-- hint: an earlier ending always matches first
-- hint: rule counters multiply the states (at least 4 times, in a search of 1,000,000 states or more), with the rules that cost the most
+A rule or ending named in an `assert` is left to the assert and gets no diagnostic of its own.
 
-A `limit` that nothing else reads often changes nothing but the number of states.
-So the search first leaves those counters out, and brings back the ones that turn out to matter (counterexample-guided abstraction refinement).
-The results are the same as with every counter kept; only the printed number of states is smaller.
-It also forgets a variable once nothing later can read it, so plays that differ only in the past are searched as one.
+Plays from a checkpoint are searched for dead ends, loops and range errors. Their traces begin with `trace: checkpoint <name>`.
 
-Checkpoints are explored too, for what breaks a play: their dead ends, loops and range errors are reported with `trace: checkpoint <name>`.
+### Fewer states
+
+`check` leaves out what does not change the result. Only the number of states is smaller.
+
+- It starts without the counters of `limit`, and brings back the ones that matter (counterexample-guided abstraction refinement).
+- It forgets a variable once nothing later can read it.
 
 ## Performance
 
-Measured with `tapestry check` on Windows 11, on a Ryzen 7 5800H (8 cores, 16 threads) with 32 GB of memory.
-Each story has 5, 6 or 7 independent `int[0, 9]` variables, each raised by a rule of its own, so it has 10^5, 10^6 or 10^7 states.
-Times are the median of at least five runs, start of the program included.
+Times of `tapestry check` for stories of 10^5, 10^6 and 10^7 states.
 
 | Threads \ states | 100,000 | 1,000,000 | 10,000,000 |
 | ---: | ---: | ---: | ---: |
@@ -383,21 +396,31 @@ Times are the median of at least five runs, start of the program included.
 | 16 | 0.08 s | 0.35 s | 3.31 s |
 | Peak memory, any number of threads | 16 MB | 83 MB | 520 MB |
 
-`check` stops with an error when free memory runs short, or above 2^31 - 1 (2,147,483,647) states.
-It can count up to 2^61 - 1 steps between states, so memory always runs short first.
-The language server stops at 10,000,000 states, so that saving stays quick.
-Every independent flag doubles the states, so each one also doubles the time and the memory.
+- PC: Windows 11, Ryzen 7 5800H (8 cores, 16 threads), 32 GB of memory
+- Stories: 5, 6 or 7 independent `int[0, 9]` variables, each raised by a rule of its own
+- Times: the median of at least five runs, start of the program included
 
-A story whose parameters would fill more than half of the free memory is reported before the search starts.
+Every independent flag doubles the states, the time and the memory.
+
+### Limits
+
+| | Limit |
+| --- | --- |
+| States | 2^31 - 1 (2,147,483,647) |
+| Steps between states | 2^61 - 1 |
+| Memory | the search stops when free memory runs short |
+
+On most PCs memory runs short before either of the two numbers.
+
+A story whose parameters would fill more than half of the free memory is reported before the search.
 
 ## Editor support
 
-`editors/vscode` holds a VS Code extension that runs `tapestry lsp`:
+`editors/vscode` holds a VS Code extension.
 
-- name and type errors while typing; on save, the full search of the stories that changed, in the background
-- go to definition, find references and rename across files, also when several stories use the same one
-- outline, completion, hover
-- highlighting that follows the contextual keywords
+- Name and type errors show up while typing.
+- Saving searches the stories that changed, in the background. Saving another change calls the old search off.
+- It has go to definition, find references, rename, outline, completion, hover and highlighting.
 
 ```
 cargo build --release
@@ -407,8 +430,11 @@ npm run package
 code --install-extension tapestry-0.4.0.vsix
 ```
 
-Put `target/release/tapestry` on `PATH`, or set `tapestry.serverPath`. In a folder, every `.tap` file with a `start` is checked as its own story, and the names and types of files that no story uses are checked on their own.
+Put `target/release/tapestry` on `PATH`, or set `tapestry.serverPath`.
+
+In a folder, every `.tap` file with a `start` is checked as its own story.
 
 ## License
 
-[PolyForm Shield 1.0.0](LICENSE.md): free to use, change and share, including for commercial games; you may not offer a product that competes with Tapestry itself.
+[PolyForm Shield 1.0.0](LICENSE.md): free to use, change and share, including for commercial games.
+You may not offer a product that competes with Tapestry itself.
