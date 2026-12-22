@@ -1574,3 +1574,13 @@ fn every_mistake_in_a_sum_is_reported() {
     let source = "start 메가톤; stage 메가톤 { } ending 끝 requires 가 + 나 > 다 - 라;";
     assert_eq!(messages(source), ["unknown name `가`", "unknown name `나`", "unknown name `다`", "unknown name `라`"]);
 }
+
+#[test]
+fn a_value_of_no_bits_fits_after_a_full_word() {
+    let mut states = store::States::with_ranges((0..32).map(|_| (0, 1)).chain([(7, 7)]));
+    let state: Vec<i64> = (0..32).map(|i| i % 2).chain([7]).collect();
+    let mut packed = Vec::new();
+    states.pack(&state, &mut packed);
+    states.add(&packed);
+    assert_eq!(states.get(0), state);
+}

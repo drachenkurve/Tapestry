@@ -244,15 +244,15 @@ impl States {
     // `state` as it is stored, for `find` and `add`.
     pub fn pack(&self, state: &State, packed: &mut Vec<u32>) {
         packed.clear();
-        // A spare word lets the last value be written like any other.
-        packed.resize(self.stored.size + 1, 0);
+        // Two spare words let the last value be written like any other, even one of no bits after a full word.
+        packed.resize(self.stored.size + 2, 0);
         for (&value, f) in state.iter().zip(&self.stored.fields) {
             let bits = ((value - f.min) as u64) << f.shift;
             packed[f.word] |= bits as u32;
             packed[f.word + 1] |= (bits >> 32) as u32;
         }
 
-        packed.pop();
+        packed.truncate(self.stored.size);
     }
 
     // Words in a packed state.
