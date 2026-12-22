@@ -392,12 +392,12 @@ Times of `tapestry check` for stories of 10^5, 10^6 and 10^7 states.
 
 | Threads \ states | 100,000 | 1,000,000 | 10,000,000 |
 | ---: | ---: | ---: | ---: |
-| 1 | 0.06 s | 0.72 s | 10.35 s |
-| 2 | 0.06 s | 0.51 s | 6.63 s |
-| 4 | 0.06 s | 0.38 s | 4.63 s |
-| 8 | 0.07 s | 0.33 s | 3.35 s |
-| 16 | 0.08 s | 0.35 s | 3.31 s |
-| Peak memory, any number of threads | 16 MB | 83 MB | 520 MB |
+| 1 | 0.05 s | 0.75 s | 10.78 s |
+| 2 | 0.06 s | 0.51 s | 6.71 s |
+| 4 | 0.06 s | 0.40 s | 4.60 s |
+| 8 | 0.07 s | 0.31 s | 3.22 s |
+| 16 | 0.07 s | 0.33 s | 2.83 s |
+| Peak memory, any number of threads | 15 MB | 91 MB | 569 MB |
 
 - PC: Windows 11, Ryzen 7 5800H (8 cores, 16 threads), 32 GB of memory
 - Stories: 5, 6 or 7 independent `int[0, 9]` variables, each raised by a rule of its own
