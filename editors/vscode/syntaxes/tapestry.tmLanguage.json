@@ -18,13 +18,42 @@
       ]
     },
     "string": {
-      "name": "string.quoted.double.tapestry",
-      "match": "\"[^\"\\n]*\""
+      "patterns": [
+        {
+          "name": "string.interpolated.tapestry",
+          "begin": "\\$\"",
+          "end": "\"|$",
+          "patterns": [
+            { "name": "constant.character.escape.tapestry", "match": "\\\\.|\\{\\{|\\}\\}" },
+            {
+              "name": "meta.interpolation.tapestry",
+              "begin": "\\{",
+              "end": "\\}|$",
+              "beginCaptures": { "0": { "name": "punctuation.definition.interpolation.begin.tapestry" } },
+              "endCaptures": { "0": { "name": "punctuation.definition.interpolation.end.tapestry" } },
+              "contentName": "source.tapestry",
+              "patterns": [
+                { "include": "#number" },
+                { "include": "#operator" }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.tapestry",
+          "begin": "\"",
+          "end": "\"|$",
+          "patterns": [
+            { "name": "constant.character.escape.tapestry", "match": "\\\\." }
+          ]
+        }
+      ]
     },
     "declaration": {
-      "match": "^\\s*(import|enum|bool|int|clamp|const|start|stage|ending|assert|checkpoint)(?=\\s|\\()",
+      "match": "^\\s*(?:(export)\\s+)?(import|enum|bool|int|clamp|const|start|stage|ending|assert|checkpoint)(?=\\s|\\[)",
       "captures": {
-        "1": { "name": "keyword.control.tapestry" }
+        "1": { "name": "keyword.control.tapestry" },
+        "2": { "name": "keyword.control.tapestry" }
       }
     },
     "number": {
@@ -33,7 +62,7 @@
     },
     "operator": {
       "name": "keyword.operator.tapestry",
-      "match": "\\.\\.|::|==|!=|>=|<=|\\+=|-=|&&|\\|\\||[!+\\-=<>]"
+      "match": "\\.|==|!=|>=|<=|\\+=|-=|\\*=|/=|%=|&&|\\|\\||[!+\\-*/%=<>]"
     }
   }
 }
