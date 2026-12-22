@@ -1667,11 +1667,10 @@ fn every_mistake_in_a_sum_is_reported() {
 }
 
 #[test]
-fn a_long_trace_is_shortened_in_the_middle() {
+fn a_long_trace_is_shown_whole() {
     let source = "int[0, 500] 걸음 = 0; start 황무지; stage 황무지 { rule 걷기 when 걸음 < 500 { 걸음 += 1; } }";
     let trace = dead_end_trace(source);
-    assert!(trace.contains("-> ... 400 more steps ... ->"), "{trace}");
-    assert_eq!(trace.matches("걷기").count(), 100);
+    assert_eq!(trace.matches("걷기").count(), 500);
 }
 
 // Each stage needs its own counter back.

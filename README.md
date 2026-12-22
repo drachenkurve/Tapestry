@@ -367,7 +367,6 @@ The results are the same as with every counter kept; only the printed number of 
 It also forgets a variable once nothing later can read it, so plays that differ only in the past are searched as one.
 
 Checkpoints are explored too, for what breaks a play: their dead ends, loops and range errors are reported with `trace: checkpoint <name>`.
-A trace of more than 100 steps shows only its first and last 50.
 
 ## Performance
 

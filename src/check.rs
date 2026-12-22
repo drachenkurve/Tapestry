@@ -299,9 +299,6 @@ impl Visit for Findings<'_> {
     }
 }
 
-// A longer trace shows only this many steps at each end.
-const TRACE_END: usize = 50;
-
 // The search path to a state, with what the rules on it print.
 pub fn trace(model: &Model, graph: &Graph, at: usize) -> String {
     trace_and(model, graph, at, None)
@@ -322,15 +319,9 @@ fn trace_and(model: &Model, graph: &Graph, at: usize, last: Option<usize>) -> St
     out += &quote(checkpoint.printed.clone());
     let prints = steps.iter().any(|&rule| model.rules[rule].changes.iter().any(|change| matches!(change, Change::Print(_))));
     let mut state = prints.then(|| checkpoint.state.clone());
-    let hidden = if steps.len() > 2 * TRACE_END { TRACE_END..steps.len() - TRACE_END } else { 0..0 };
-    for (i, &rule) in steps.iter().enumerate() {
-        if !hidden.contains(&i) {
-            out += &format!(" -> {}", model.rule_label(rule));
-            out += &state.as_ref().map_or_else(String::new, |state| quote(model.printed(&model.rules[rule].changes, state)));
-        } else if i == hidden.start {
-            out += &format!(" -> ... {} more steps ...", hidden.len());
-        }
-
+    for rule in steps {
+        out += &format!(" -> {}", model.rule_label(rule));
+        out += &state.as_ref().map_or_else(String::new, |state| quote(model.printed(&model.rules[rule].changes, state)));
         state = state.and_then(|state| model.step(&state, rule)?.ok());
     }
 
