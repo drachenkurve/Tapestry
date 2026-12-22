@@ -65,7 +65,7 @@ pub trait Visit: Send {
     fn edges(&self) -> usize;
 }
 
-// States taken at a time.
+// States taken at a time for each four threads, where more is hardly faster but calls a search off later.
 const BATCH: usize = if cfg!(test) { 64 } else { 1 << 15 };
 // Rules tried at a time, which bounds the memory of a batch when a stage has very many.
 const BATCH_RULES: usize = 1 << 22;
@@ -160,7 +160,7 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
     let forget = |state: &mut State| search.forgotten[state[0] as usize].iter().for_each(|v| state[v + 1] = model.variables[v].initial);
     let most_rules = model.stages.iter().map(|s| s.rules.len() + s.fallback.len()).max().unwrap_or(0).max(1);
     let size = graph.states.size();
-    let batch = (BATCH_RULES.min(BATCH_WORDS / size) / most_rules).clamp(1, BATCH);
+    let batch = (BATCH_RULES.min(BATCH_WORDS / size) / most_rules).clamp(1, BATCH * (search.threads / 4).max(1));
     let mut all_shares: Vec<Share> = Vec::new();
     let mut head = 0;
     for (checkpoint_index, checkpoint) in model.checkpoints.iter().enumerate() {
