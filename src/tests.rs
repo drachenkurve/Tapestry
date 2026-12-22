@@ -1207,6 +1207,50 @@ fn a_const_nothing_uses_is_checked() {
     assert_eq!(messages("enum 동료 { 도그미트 } const bool 틀림(동료 x) = x >= 1 && 없음; start 메가톤; stage 메가톤 { } ending 끝;"), ["cannot compare a `동료` with an int", "unknown name `없음`"]);
 }
 
+// Run with `cargo test -- --ignored` after changing the lexer, the parser or the grounder: broken sources must give errors, never a crash.
+#[test]
+#[ignore]
+fn broken_sources_never_crash() {
+    let mut seed: u64 = std::env::var("TAPESTRY_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0x9E37_79B9_7F4A_7C15);
+    let mut random = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+
+    let extra = ["-", "!", "(", ")", "{", "}", "[", "]", ";", "=", "==", "<", "+", "--", "::", "..", ",", "all", "any(상점 x)", "for (상점 x)", "count(상점 x)", "sum(상점 x)", "times", "stage", "limit", "clamp", "const", "true", "2147483647", "p", "x", "a", "/*", "\""];
+    let (mut valid, mut broken) = (0, 0);
+    for _ in 0..4000 {
+        let source = random_story(&mut random);
+        let mut words: Vec<&str> = source.split_inclusive([' ', '\n']).collect();
+        for _ in 0..=random(3) {
+            let at = random(words.len() as u64) as usize;
+            match random(4) {
+                0 => drop(words.remove(at)),
+                1 => words.insert(at, extra[random(extra.len() as u64) as usize]),
+                2 => words[at] = extra[random(extra.len() as u64) as usize],
+                _ => {
+                    let other = random(words.len() as u64) as usize;
+                    words.swap(at, other);
+                }
+            }
+        }
+
+        let text = words.join(" ");
+        match std::panic::catch_unwind(|| model(&text).1.map(|_| ())) {
+            Ok(Ok(())) => valid += 1,
+            Ok(Err(errors)) => {
+                assert!(!errors.is_empty(), "no reason given:\n{text}");
+                broken += 1;
+            }
+            Err(_) => panic!("crashed on:\n{text}"),
+        }
+    }
+
+    println!("{valid} still valid, {broken} rejected");
+}
+
 #[test]
 fn clamp_goes_before_int_only() {
     assert_eq!(messages("clamp bool 떠남 = false;"), ["expected `int` after `clamp`, found `bool`"]);
