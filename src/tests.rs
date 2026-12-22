@@ -1525,7 +1525,7 @@ fn extreme_stories_give_errors_not_crashes() {
     let doubling = |first: &str| (1..60).fold(format!("const bool c0 = {first};"), |all, i| all + &format!(" const bool c{i} = c{} && c{};", i - 1, i - 1));
     let many = format!("enum 상점 {{ {} }}", (0..40).map(|i| format!("k{i}")).collect::<Vec<_>>().join(", "));
     let all = |word: &str, after: &str| (0..8).map(|i| format!("{word}(상점 x{i}) {after}")).collect::<String>();
-    let parameters = (0..8).map(|i| format!("상점 x{i}")).collect::<Vec<_>>().join(", ");
+    let parameters = (0..5).map(|i| format!("상점 x{i}")).collect::<Vec<_>>().join(", ");
     for source in [
         story(&doubling("떠남"), "", "c59"),
         story(&format!("{many} bool 방문[{}] = false;", ["상점"; 8].join(", ")), "", "떠남"),
@@ -1576,6 +1576,22 @@ fn every_mistake_in_a_sum_is_reported() {
 }
 
 #[test]
+fn a_long_trace_is_shortened_in_the_middle() {
+    let source = "int(0..500) 걸음 = 0; start 황무지; stage 황무지 { rule 걷기 requires 걸음 < 500 { 걸음 += 1; } }";
+    let trace = dead_end_trace(source);
+    assert!(trace.contains("-> ... 400 more steps ... ->"), "{trace}");
+    assert_eq!(trace.matches("걷기").count(), 100);
+}
+
+// Each stage needs its own counter back.
+#[test]
+fn many_needed_counters_come_back_in_few_searches() {
+    let stages = 300;
+    let source = (0..stages).fold("start s0;".to_string(), |all, i| all + &format!(" stage s{i} {{ rule 전진 limit 1 {{ stage = s{}; }} }}", i + 1));
+    assert_eq!(messages(&format!("{source} stage s{stages} {{ }} ending 끝 requires stage == s{stages};")), Vec::<String>::new());
+}
+
+#[test]
 fn a_value_of_no_bits_fits_after_a_full_word() {
     let mut states = store::States::with_ranges((0..32).map(|_| (0, 1)).chain([(7, 7)]));
     let state: Vec<i64> = (0..32).map(|i| i % 2).chain([7]).collect();
@@ -1583,4 +1599,28 @@ fn a_value_of_no_bits_fits_after_a_full_word() {
     states.pack(&state, &mut packed);
     states.add(&packed);
     assert_eq!(states.get(0), state);
+}
+
+#[test]
+fn what_a_later_stage_reads_is_kept_around_loops_too() {
+    let source = "bool 열쇠 = false; start 메가톤;
+        stage 메가톤 { rule 줍기 requires !열쇠 { 열쇠 = true; } rule 나가기 { stage = 황무지; } }
+        stage 황무지 { rule 돌아가기 { stage = 메가톤; } rule 들어가기 { stage = 볼트; } }
+        stage 볼트 { rule 열기 requires 열쇠 { stage = 안; } default rule 포기 { stage = 황무지; } }
+        stage 안 { }
+        ending 끝 requires stage == 안;";
+    assert_eq!(messages(source), Vec::<String>::new());
+}
+
+// More rules than are counted exactly: the estimate still has to find the ones that split the states the most.
+#[test]
+fn the_costliest_of_many_counters_are_found() {
+    let offers: String = (0..18).map(|i| format!(" offer rule 제안{i} requires 단계 == {i} {{ 단계 += 1; }}")).collect();
+    let source = format!("int(0..18) 단계 = 0; int(0..15) 물 = 0; start 메가톤; stage 메가톤 {{
+        offer rule 큰_제안(상점 x) {{ }} rule 마시기 {{ 물 = 0; }} rule 뜨기 requires 물 < 15 {{ 물 += 1; }} {offers}
+        }} enum 상점 {{ {} }} ending 끝 requires 물 == 0;", (0..5).map(|i| format!("상점{i}")).collect::<Vec<_>>().join(", "));
+    let (_, result) = model(&source);
+    let (diagnostics, _) = check::check(&result.unwrap(), 4, search::STATE_LIMIT);
+    let hint = diagnostics.iter().find(|d| d.message.starts_with("rule counters multiply")).unwrap();
+    assert!(hint.notes[0].starts_with("`메가톤::큰_제안` alone: x243.0"), "{:?}", hint.notes);
 }

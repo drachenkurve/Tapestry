@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
+use std::sync::atomic::AtomicBool;
 
 use crate::model::{Model, State, ValueKind};
 use crate::search::{Choices, Search, Visit, explore};
+use crate::store::Bits;
 
 // A play that is still going after this many steps counts as endless.
 const STEP_LIMIT: usize = 100_000;
@@ -187,7 +189,7 @@ impl Visit for Drawn {
 // The full state graph in GraphViz format; endings are double circles, dead ends red.
 pub fn dot(model: &Model, limit: usize) -> Result<String, String> {
     // Every state as it is: the graph is for reading.
-    let search = Search { mask: &vec![false; model.variables.len()], forgotten: &vec![Vec::new(); model.stages.len()], limit, threads: 1 };
+    let search = Search { mask: &vec![false; model.variables.len()], forgotten: &vec![Bits::default(); model.stages.len()], limit, threads: 1, stop: &AtomicBool::new(false) };
     let (graph, Drawn { terminal, edges }) = explore(model, &search, Drawn::default);
     if let Some(stopped) = graph.truncated {
         return Err(format!("{stopped}; narrow the model or raise --limit"));

@@ -1,11 +1,12 @@
 use std::collections::HashSet;
 use std::hash::Hasher;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::diagnostic::Diagnostic;
 use crate::model::{Change, Check, Code, Model, RangeError, Rule, State, StepBuffers, ValueKind};
 use crate::parse::Span;
 use crate::search::{Choices, Graph, Search, Visit, explore, on_threads, real_state};
-use crate::store::{FxHasher, SHARDS, States};
+use crate::store::{Bits, FxHasher, SHARDS, States};
 
 pub struct Summary {
     pub states: usize,
@@ -24,18 +25,25 @@ struct Edges {
 }
 
 const SURE: u32 = 1 << 31;
+// From here on, sorting the edges of a state is faster than comparing each with the others.
+const MANY_CHOICES: usize = 32;
 
 impl Edges {
-    // The edges of the next state, in search order.
+    // The edges of the next state.
     fn add(&mut self, choices: &Choices) {
         let first = self.to.len();
-        for (_, sure, next) in choices {
-            let Ok(next) = next else {
-                continue;
-            };
+        let edges = choices.iter().filter_map(|(_, sure, next)| next.as_ref().ok().map(|&next| (next as u32, if *sure { SURE } else { 0 })));
+        // Many rules can lead to the same next state; the loop check needs each pair once, sure if any of them is.
+        if choices.len() > MANY_CHOICES {
+            let mut different: Vec<u32> = edges.map(|(next, sure)| next | sure).collect();
+            different.sort_unstable_by_key(|to| (to & !SURE, to & SURE == 0));
+            different.dedup_by_key(|to| *to & !SURE);
+            self.to.extend(different);
+            self.end.push(self.to.len() as u32);
+            return;
+        }
 
-            // Many rules can lead to the same next state; the loop check needs each pair once, sure if any of them is.
-            let (next, sure) = (*next as u32, if *sure { SURE } else { 0 });
+        for (next, sure) in edges {
             match self.to[first..].iter_mut().find(|to| **to & !SURE == next) {
                 Some(to) => *to |= sure,
                 None => self.to.push(next | sure),
@@ -109,7 +117,7 @@ struct Findings<'a> {
     dead_end: Option<usize>,
     ending_at: Vec<Option<usize>>,
     // Different end states from `start` per ending, told apart only by what the endings read.
-    end_states: Vec<States>,
+    end_states: Vec<Option<States>>,
     // First state from `start` that breaks each `always`, and that satisfies each `sometimes`.
     always_broken: Vec<Option<usize>>,
     sometimes_at: Vec<Option<usize>>,
@@ -119,8 +127,8 @@ struct Findings<'a> {
     // First state from `start` where a rule schema applies, the rule instance, and whether it stays in range.
     applied: Vec<Option<(usize, usize, bool)>>,
     terminal: Vec<bool>,
-    // First abstract state where some real state behind it might stop while it cannot tell; the mask is too coarse there.
-    maybe_stop: Option<usize>,
+    // The rules left open where some real state behind an abstract one might stop while it cannot tell; the mask is too coarse there.
+    unsure: HashSet<usize>,
     // States from `start` where the play is over, whatever ending they reach.
     ends_from_start: Vec<usize>,
 }
@@ -133,14 +141,14 @@ impl<'a> Findings<'a> {
             edges: Edges::default(),
             dead_end: None,
             ending_at: vec![None; model.endings.len()],
-            end_states: model.endings.iter().map(|_| States::of(model, told_apart.iter().copied())).collect(),
+            end_states: model.endings.iter().map(|_| None).collect(),
             always_broken: vec![None; model.always.len()],
             sometimes_at: vec![None; model.sometimes.len()],
             fired: vec![None; model.schemas.len()],
             range_hits: vec![None; model.rules.len()],
             applied: vec![None; model.schemas.len()],
             terminal: Vec::new(),
-            maybe_stop: None,
+            unsure: HashSet::new(),
             ends_from_start: Vec::new(),
         }
     }
@@ -153,7 +161,7 @@ impl Visit for Findings<'_> {
         let stuck = choices.iter().all(|(_, _, next)| next.is_err());
         self.terminal.push(stuck);
         if maybe_stop {
-            self.maybe_stop.get_or_insert(at);
+            self.unsure.extend(choices.iter().filter(|(_, sure, _)| !sure).map(|(rule, ..)| *rule));
         }
 
         for (i, condition) in model.always.iter().enumerate() {
@@ -197,8 +205,9 @@ impl Visit for Findings<'_> {
                 self.ending_at[ending].get_or_insert(at);
                 let shown = std::iter::once(state[0]).chain(self.told_apart.iter().map(|&v| state[v + 1])).collect();
                 let mut packed = Vec::new();
-                self.end_states[ending].pack(&shown, &mut packed);
-                self.end_states[ending].add(&packed);
+                let states = self.end_states[ending].get_or_insert_with(|| States::of(model, self.told_apart.iter().copied()));
+                states.pack(&shown, &mut packed);
+                states.add(&packed);
             }
             Some(_) => {}
             None => {
@@ -226,22 +235,32 @@ impl Visit for Findings<'_> {
         self.edges.join(&later.edges);
         first(&mut self.dead_end, later.dead_end);
         firsts(&mut self.ending_at, later.ending_at);
-        self.end_states.iter_mut().zip(&later.end_states).for_each(|(states, later)| states.join(later));
+        for (states, later) in self.end_states.iter_mut().zip(later.end_states) {
+            match (states, later) {
+                (Some(states), Some(later)) => states.join(&later),
+                (states, Some(later)) => *states = Some(later),
+                (_, None) => {}
+            }
+        }
+
         firsts(&mut self.always_broken, later.always_broken);
         firsts(&mut self.sometimes_at, later.sometimes_at);
         firsts(&mut self.fired, later.fired);
         firsts(&mut self.range_hits, later.range_hits);
         firsts(&mut self.applied, later.applied);
         self.terminal.extend(later.terminal);
-        first(&mut self.maybe_stop, later.maybe_stop);
+        self.unsure.extend(later.unsure);
         self.ends_from_start.extend(later.ends_from_start);
     }
 }
 
+// A longer trace shows only this many steps at each end.
+const TRACE_END: usize = 50;
+
 pub fn trace(model: &Model, graph: &Graph, mut at: usize) -> String {
     let mut steps = Vec::new();
     while let Some((previous, rule)) = graph.parent(at) {
-        steps.push(model.rule_label(rule));
+        steps.push(rule);
         at = previous;
     }
 
@@ -254,8 +273,13 @@ pub fn trace(model: &Model, graph: &Graph, mut at: usize) -> String {
         format!("trace: checkpoint `{}`", checkpoint.name)
     };
 
-    for step in steps {
-        out += &format!(" -> {step}");
+    let hidden = if steps.len() > 2 * TRACE_END { TRACE_END..steps.len() - TRACE_END } else { 0..0 };
+    for (i, &rule) in steps.iter().enumerate() {
+        if !hidden.contains(&i) {
+            out += &format!(" -> {}", model.rule_label(rule));
+        } else if i == hidden.start {
+            out += &format!(" -> ... {} more steps ...", hidden.len());
+        }
     }
 
     out
@@ -265,13 +289,27 @@ pub fn trace(model: &Model, graph: &Graph, mut at: usize) -> String {
 // Every finding the abstract search makes is replayed with real counters; a replay that fails brings the counters it needed back.
 // Once nothing is masked, the search is the plain one, so the answer is always the same as without abstraction.
 pub fn check(model: &Model, threads: usize, limit: usize) -> (Vec<Diagnostic>, Summary) {
+    check_until(model, threads, limit, &AtomicBool::new(false)).unwrap_or_else(|| unreachable!("nobody calls it off"))
+}
+
+// After this many searches, each one brings back twice as many counters more, so there are never many.
+const PATIENCE: u32 = 8;
+
+// The same, or None if `stop` is set before it is done.
+pub fn check_until(model: &Model, threads: usize, limit: usize, stop: &AtomicBool) -> Option<(Vec<Diagnostic>, Summary)> {
     let owners = counter_owners(model);
     let forgotten = forgotten_from(model);
     let mut mask: Vec<bool> = owners.iter().map(Option::is_some).collect();
+    let mut searches = 0u32;
     loop {
-        let search = Search { mask: &mask, forgotten: &forgotten, limit, threads };
-        match check_masked(model, &search, &owners) {
-            Ok(result) => return result,
+        let search = Search { mask: &mask, forgotten: &forgotten, limit, threads, stop };
+        let result = check_masked(model, &search, &owners);
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+
+        match result {
+            Ok(result) => return Some(result),
             Err(_) if !mask.contains(&true) => unreachable!("with nothing masked every choice is sure and every state is real"),
             Err(needed) => {
                 let before = mask.iter().filter(|&&m| m).count();
@@ -279,6 +317,10 @@ pub fn check(model: &Model, threads: usize, limit: usize) -> (Vec<Diagnostic>, S
                 if mask.iter().filter(|&&m| m).count() == before {
                     mask.fill(false);
                 }
+
+                searches += 1;
+                let more = (1usize << searches.saturating_sub(PATIENCE).min(31)) - 1;
+                mask.iter_mut().filter(|m| **m).take(more).for_each(|m| *m = false);
             }
         }
     }
@@ -288,55 +330,81 @@ pub fn check(model: &Model, threads: usize, limit: usize) -> (Vec<Diagnostic>, S
 #[cfg(test)]
 pub fn check_unmasked(model: &Model) -> (Vec<Diagnostic>, Summary) {
     let nothing = vec![false; model.variables.len()];
-    let search = Search { mask: &nothing, forgotten: &vec![Vec::new(); model.stages.len()], limit: crate::search::STATE_LIMIT, threads: 1 };
+    let search = Search { mask: &nothing, forgotten: &vec![Bits::default(); model.stages.len()], limit: crate::search::STATE_LIMIT, threads: 1, stop: &AtomicBool::new(false) };
     check_masked(model, &search, &vec![None; model.variables.len()]).unwrap_or_else(|_| unreachable!("nothing is masked"))
 }
 
 // For each stage, the variables that nothing reads from there on.
 // Endings and asserts can look at any state, so what they read is never forgotten.
-fn forgotten_from(model: &Model) -> Vec<Vec<usize>> {
-    let mut everywhere = vec![false; model.variables.len()];
+fn forgotten_from(model: &Model) -> Vec<Bits> {
+    let mut everywhere = Bits::new(model.variables.len());
     mark(judging(model), &mut everywhere);
     let mut read = vec![everywhere; model.stages.len()];
-    let mut next = vec![HashSet::new(); model.stages.len()];
+    let mut next = vec![Vec::new(); model.stages.len()];
     for (at, stage) in model.stages.iter().enumerate() {
         for &rule in stage.rules.iter().chain(&stage.fallback) {
             let rule = &model.rules[rule];
             mark(rule_codes(rule), &mut read[at]);
             if let Some((counter, _)) = rule.limit {
-                read[at][counter] = true;
+                read[at].insert(counter);
             }
 
             for change in &rule.changes {
                 match change {
                     // Whether the result stays in range depends on the old value.
-                    Change::Add { variable, .. } if !model.variables[*variable].clamp => read[at][*variable] = true,
-                    Change::Move(stage) => {
-                        next[at].insert(*stage);
-                    }
+                    Change::Add { variable, .. } if !model.variables[*variable].clamp => read[at].insert(*variable),
+                    Change::Move(stage) if *stage != at => next[at].push(*stage),
                     _ => {}
                 }
             }
         }
     }
 
-    // What a later stage reads is still needed here.
+    next.iter_mut().for_each(|next| {
+        next.sort_unstable();
+        next.dedup();
+    });
+
+    // What a later stage reads is still needed here. Only stages that lead back to earlier ones need more than one round.
+    let order = later_first(&next);
     let mut settled = false;
     while !settled {
         settled = true;
-        for at in 0..next.len() {
+        for &at in &order {
+            let mut here = std::mem::take(&mut read[at]);
             for &later in &next[at] {
-                for v in 0..model.variables.len() {
-                    if read[later][v] && !read[at][v] {
-                        read[at][v] = true;
-                        settled = false;
-                    }
-                }
+                settled &= !here.join(&read[later]);
+            }
+
+            read[at] = here;
+        }
+    }
+
+    read.into_iter().map(|read| read.others(model.variables.len())).collect()
+}
+
+// Every stage, after the ones it leads to wherever they do not lead back to it.
+fn later_first(next: &[Vec<usize>]) -> Vec<usize> {
+    let mut order = Vec::new();
+    let mut seen = vec![false; next.len()];
+    for first in 0..next.len() {
+        // Stages on the way, and how many of the ones each leads to are done.
+        let mut open = if std::mem::replace(&mut seen[first], true) { Vec::new() } else { vec![(first, 0)] };
+        while let Some((at, done)) = open.last_mut() {
+            let Some(&later) = next[*at].get(*done) else {
+                order.push(*at);
+                open.pop();
+                continue;
+            };
+
+            *done += 1;
+            if !std::mem::replace(&mut seen[later], true) {
+                open.push((later, 0));
             }
         }
     }
 
-    read.iter().map(|read| (0..read.len()).filter(|&v| !read[v]).collect()).collect()
+    order
 }
 
 // For each variable, the rule whose `limit` is the only thing that reads it, if any.
@@ -345,13 +413,18 @@ fn counter_owners(model: &Model) -> Vec<Option<usize>> {
     let mut owners = vec![None; model.variables.len()];
     for (index, rule) in model.rules.iter().enumerate() {
         if let Some((counter, _)) = rule.limit
-            && !read[counter]
+            && !read.contains(counter)
         {
             owners[counter] = Some(index);
         }
     }
 
     owners
+}
+
+// The masked counters that the `limit` of any of these rules reads.
+fn counters_of(mask: &[bool], owners: &[Option<usize>], rules: &HashSet<usize>) -> Vec<usize> {
+    (0..owners.len()).filter(|&v| mask[v] && owners[v].is_some_and(|rule| rules.contains(&rule))).collect()
 }
 
 // Counters behind the choices of an abstract state that it could not decide.
@@ -363,15 +436,14 @@ fn undecided(model: &Model, mask: &[bool], owners: &[Option<usize>], state: &Sta
             unsure.insert(rule);
         }
     });
-    let of = |rules: &HashSet<usize>| -> Vec<usize> { (0..owners.len()).filter(|&v| mask[v] && owners[v].is_some_and(|r| rules.contains(&r))).collect() };
-    let counters = of(&unsure);
+    let counters = counters_of(mask, owners, &unsure);
     if !counters.is_empty() {
         return counters;
     }
 
     // A rule that failed although the abstract state was sure about it: keep every counter of this stage.
     let stage = &model.stages[state[0] as usize];
-    of(&stage.rules.iter().chain(&stage.fallback).copied().collect())
+    counters_of(mask, owners, &stage.rules.iter().chain(&stage.fallback).copied().collect())
 }
 
 // The state at the end of the search path to `at`, with the values the search forgot, for showing it.
@@ -400,9 +472,9 @@ fn witness(model: &Model, graph: &Graph, mask: &[bool], owners: &[Option<usize>]
 
 fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Result<(Vec<Diagnostic>, Summary), Vec<usize>> {
     let mask = search.mask;
-    let mut ending_reads = vec![false; model.variables.len()];
+    let mut ending_reads = Bits::new(model.variables.len());
     mark(model.endings.iter().map(|e| &e.condition), &mut ending_reads);
-    let told_apart: Vec<usize> = (0..ending_reads.len()).filter(|&v| ending_reads[v]).collect();
+    let told_apart: Vec<usize> = ending_reads.iter().collect();
     let (graph, findings) = explore(model, search, || Findings::new(model, &told_apart));
     let complete = graph.truncated.is_none() && graph.undecided.is_none();
     let endless_at = if complete { endless(&findings.edges, &findings.terminal) } else { Ok(None) };
@@ -410,8 +482,11 @@ fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Res
     // The abstract search over-approximates: what it rules out is ruled out.
     // What it finds is real: every abstract state has a real one behind it, and a rule that fires is checked there.
     // With nothing masked none of this can fail.
-    if let Some(at) = graph.undecided.or(findings.maybe_stop) {
-        return Err(undecided(model, mask, owners, &graph.states.get(at)));
+    // Everything one search finds missing comes back at once, so that few searches are needed.
+    if graph.undecided.is_some() || !findings.unsure.is_empty() {
+        let mut needed = counters_of(mask, owners, &findings.unsure);
+        needed.extend(graph.undecided.iter().flat_map(|&at| undecided(model, mask, owners, &graph.states.get(at))));
+        return Err(needed);
     }
 
     if endless_at.is_err() {
@@ -421,8 +496,13 @@ fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Res
     let applied = findings.applied.iter().flatten().map(|&(at, rule, in_range)| (at, rule, in_range));
     let fired = findings.fired.iter().flatten().map(|&(at, rule)| (at, rule, true));
     let range_hits = findings.range_hits.iter().enumerate().filter_map(|(rule, hit)| hit.as_ref().map(|(at, _)| (*at, rule, false)));
-    for (at, rule, in_range) in applied.chain(fired).chain(range_hits) {
-        witness(model, &graph, mask, owners, at, rule, in_range)?;
+    let failed: Vec<Vec<usize>> = applied
+        .chain(fired)
+        .chain(range_hits)
+        .filter_map(|(at, rule, in_range)| witness(model, &graph, mask, owners, at, rule, in_range).err())
+        .collect();
+    if !failed.is_empty() {
+        return Err(failed.concat());
     }
 
     let endless_at = endless_at.unwrap_or(None);
@@ -544,7 +624,7 @@ fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Res
     let summary = Summary {
         states: graph.states.len(),
         reached: reached.iter().map(|&e| model.endings[e].name.clone()).collect(),
-        end_states: reached.iter().map(|&e| findings.end_states[e].len()).collect(),
+        end_states: reached.iter().map(|&e| findings.end_states[e].as_ref().map_or(0, States::len)).collect(),
     };
 
     Ok((diagnostics, summary))
@@ -555,34 +635,76 @@ const COSTLY_STATES: usize = if cfg!(test) { 100_000 } else { 1_000_000 };
 // Hidden counters that multiply the states by at least this much are worth a hint.
 const COSTLY_FACTOR: f64 = 4.0;
 
+// How many rules have the states they split counted exactly.
+const COUNTED_RULES: usize = 16;
+
+// SplitMix64's last step: sums of what it returns are as good as different for different states.
+fn mix(value: u64) -> u64 {
+    let value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+// HyperLogLog: about how many different hashes were added, within some 3%, in 1 KB.
+#[derive(Clone)]
+struct Sketch([u8; SKETCH]);
+
+const SKETCH: usize = 1 << 10;
+
+impl Sketch {
+    fn add(&mut self, hash: u64) {
+        let most = &mut self.0[(hash >> 54) as usize];
+        *most = (*most).max((hash << 10).leading_zeros() as u8 + 1);
+    }
+
+    fn count(&self) -> f64 {
+        let size = SKETCH as f64;
+        0.7213 / (1.0 + 1.079 / size) * size * size / self.0.iter().map(|&most| 0.5f64.powi(i32::from(most))).sum::<f64>()
+    }
+}
+
 // Rule counters (`limit`, `offer`) that split one declared state into many.
 // Worth knowing, because a model that does not need how often a rule fired can drop the `limit` and check far faster.
 fn counter_cost(model: &Model, graph: &Graph, threads: usize) -> Option<Diagnostic> {
+    let states = graph.states.len();
+    if states < COSTLY_STATES || !model.variables.iter().any(|v| v.hidden) {
+        return None;
+    }
+
     // More threads than the search itself can use would only cost memory.
     let threads = threads.min(SHARDS);
+    let each = states.div_ceil(threads);
+    let share = |i: usize| (i * each).min(states)..((i + 1) * each).min(states);
+
+    // A variable with one value in every state tells none of them apart.
+    let first = graph.states.get(0);
+    let mut same = vec![(0..model.variables.len()).collect::<Vec<usize>>(); threads];
+    on_threads(&mut same, |i, same| {
+        for at in share(i) {
+            same.retain(|&v| graph.states.value(at, v + 1) == first[v + 1]);
+        }
+    });
+    let mut varying = Bits::new(model.variables.len());
+    for same in same {
+        let mut fixed = Bits::new(model.variables.len());
+        same.into_iter().for_each(|v| fixed.insert(v));
+        varying.join(&fixed.others(model.variables.len()));
+    }
+
+    let varying: Vec<usize> = varying.iter().collect();
+
     let distinct_without = |skip: &(dyn Fn(usize) -> bool + Sync)| {
-        let hash = |state: &State| {
-            let mut hasher = FxHasher::default();
-            for (variable, value) in state[1..].iter().enumerate() {
-                if !skip(variable) {
-                    hasher.write_i64(*value);
-                }
-            }
-
-            hasher.write_i64(state[0]);
-            hasher.finish()
-        };
-
+        let kept: Vec<usize> = varying.iter().copied().filter(|&v| !skip(v)).collect();
         // Each thread hashes some of the states and deals the hashes out; then each counts the different ones it was dealt.
         // Sorted instead of put in a set, which would take several times the memory.
-        let states = graph.states.len();
-        let each = states.div_ceil(threads);
         let mut dealt = vec![vec![Vec::new(); threads]; threads];
         on_threads(&mut dealt, |i, dealt| {
-            let mut state = State::new();
-            for at in (i * each).min(states)..((i + 1) * each).min(states) {
-                graph.states.read(at, &mut state);
-                let hash = hash(&state);
+            for at in share(i) {
+                let mut hasher = FxHasher::default();
+                kept.iter().for_each(|&v| hasher.write_i64(graph.states.value(at, v + 1)));
+                hasher.write_i64(graph.states.value(at, 0));
+                let hash = hasher.finish();
                 dealt[(hash % threads as u64) as usize].push(hash);
             }
         });
@@ -598,23 +720,41 @@ fn counter_cost(model: &Model, graph: &Graph, threads: usize) -> Option<Diagnost
         different.iter().sum::<usize>()
     };
 
-    let states = graph.states.len();
-    if states < COSTLY_STATES || !model.variables.iter().any(|v| v.hidden) {
-        return None;
-    }
-
     let visible = distinct_without(&|v| model.variables[v].hidden);
     let factor = states as f64 / visible as f64;
     if factor < COSTLY_FACTOR {
         return None;
     }
 
-    // How much each rule's counters alone split the states, worst first; a hidden counter's declaration is its rule.
-    let mut rules: Vec<&Span> = model.variables.iter().filter(|v| v.hidden).map(|v| &v.declaration).collect();
-    rules.dedup();
+    // The counters of each rule; a hidden counter's declaration is its rule, and those of one rule follow each other.
+    let counters: Vec<usize> = varying.iter().copied().filter(|&v| model.variables[v].hidden).collect();
+    let mut rules: Vec<&[usize]> = counters.chunk_by(|&a, &b| model.variables[a].declaration == model.variables[b].declaration).collect();
+
+    // Counting exactly takes a round over all states for each rule, so of many rules an estimate in one round picks the ones to count.
+    if rules.len() > COUNTED_RULES {
+        // A sum, so that the part of one rule can be taken out again.
+        let part = |at: usize, place: usize| mix((place as u64) << 32 ^ graph.states.value(at, place) as u64);
+        let mut sketches = vec![vec![Sketch([0; SKETCH]); rules.len()]; threads];
+        on_threads(&mut sketches, |i, sketches| {
+            for at in share(i) {
+                let all = varying.iter().fold(part(at, 0), |sum, &v| sum.wrapping_add(part(at, v + 1)));
+                for (rule, sketch) in rules.iter().zip(sketches.iter_mut()) {
+                    sketch.add(rule.iter().fold(all, |sum, &v| sum.wrapping_sub(part(at, v + 1))));
+                }
+            }
+        });
+        let estimate = |rule: usize| Sketch(std::array::from_fn(|i| sketches.iter().map(|s| s[rule].0[i]).max().unwrap_or(0))).count();
+        let mut ranked: Vec<(f64, usize)> = (0..rules.len()).map(|rule| (estimate(rule), rule)).collect();
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+        ranked.truncate(COUNTED_RULES);
+        ranked.sort_by_key(|(_, rule)| *rule);
+        rules = ranked.into_iter().map(|(_, rule)| rules[rule]).collect();
+    }
+
+    // How much each rule's counters alone split the states, worst first.
     let mut costs: Vec<(f64, &Span)> = rules
         .into_iter()
-        .map(|rule| (states as f64 / distinct_without(&|v| model.variables[v].declaration == *rule) as f64, rule))
+        .map(|rule| (states as f64 / distinct_without(&|v| rule.contains(&v)) as f64, &model.variables[rule[0]].declaration))
         .filter(|(cost, _)| *cost > 1.0)
         .collect();
     costs.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -634,8 +774,8 @@ fn counter_cost(model: &Model, graph: &Graph, threads: usize) -> Option<Diagnost
 }
 
 // Marks every variable the codes look at.
-fn mark<'a>(codes: impl Iterator<Item = &'a Code>, read: &mut [bool]) {
-    codes.flat_map(Code::reads).for_each(|variable| read[variable] = true);
+fn mark<'a>(codes: impl Iterator<Item = &'a Code>, read: &mut Bits) {
+    codes.flat_map(Code::reads).for_each(|variable| read.insert(variable));
 }
 
 // The condition of a rule, and every number and condition in its effects.
@@ -652,8 +792,8 @@ fn judging(model: &Model) -> impl Iterator<Item = &Code> {
 }
 
 // Which variables rules, endings and asserts read; a counter's own `limit` does not count.
-fn reads(model: &Model) -> Vec<bool> {
-    let mut read = vec![false; model.variables.len()];
+fn reads(model: &Model) -> Bits {
+    let mut read = Bits::new(model.variables.len());
     mark(model.rules.iter().flat_map(rule_codes).chain(judging(model)), &mut read);
     read
 }
@@ -664,11 +804,9 @@ fn unread(model: &Model) -> Vec<Diagnostic> {
 
     // An indexed declaration counts as read if any of its instances is.
     let mut read_declarations = HashSet::new();
-    for (variable, read) in model.variables.iter().zip(&read) {
-        if *read {
-            read_declarations.insert(variable.declaration.start);
-        }
-    }
+    read.iter().for_each(|variable| {
+        read_declarations.insert(model.variables[variable].declaration.start);
+    });
 
     let mut reported = HashSet::new();
     let mut out = Vec::new();

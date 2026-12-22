@@ -143,6 +143,7 @@ pub struct Variable {
 pub struct Stage {
     pub name: String,
     pub span: Span,
+    // Both in ascending order.
     pub rules: Vec<usize>,
     pub fallback: Vec<usize>,
 }
@@ -288,7 +289,7 @@ impl Model {
     pub fn step(&self, state: &State, rule: usize) -> Option<Result<State, RangeError>> {
         let stage = &self.stages[state[0] as usize];
         let holds = |r: &usize| self.applies(*r, state);
-        let applies = holds(&rule) && (stage.rules.contains(&rule) || (stage.fallback.contains(&rule) && !stage.rules.iter().any(holds)));
+        let applies = holds(&rule) && (stage.rules.binary_search(&rule).is_ok() || (stage.fallback.binary_search(&rule).is_ok() && !stage.rules.iter().any(holds)));
         applies.then(|| self.apply(&self.rules[rule].changes, state))
     }
 

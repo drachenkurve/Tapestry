@@ -1,6 +1,6 @@
 use std::hash::Hasher;
 
-use crate::model::{Model, State};
+use crate::model::{Model, State, Variable};
 
 // FxHash: states come from our own model, so a fast non-keyed hash is enough.
 #[derive(Default, Clone, Copy)]
@@ -28,6 +28,58 @@ impl Hasher for FxHasher {
     }
 }
 
+// A set of numbers below some bound, one bit each.
+#[derive(Clone, Default)]
+pub struct Bits(Vec<u64>);
+
+impl Bits {
+    pub fn new(bound: usize) -> Self {
+        Bits(vec![0; bound.div_ceil(64)])
+    }
+
+    pub fn insert(&mut self, number: usize) {
+        self.0[number / 64] |= 1 << (number % 64);
+    }
+
+    pub fn contains(&self, number: usize) -> bool {
+        self.0[number / 64] >> (number % 64) & 1 == 1
+    }
+
+    // Adds every number of `other`; true if any of them is new.
+    pub fn join(&mut self, other: &Bits) -> bool {
+        let mut grown = 0;
+        for (word, more) in self.0.iter_mut().zip(&other.0) {
+            grown |= more & !*word;
+            *word |= more;
+        }
+
+        grown != 0
+    }
+
+    // The numbers below `bound` that are not in the set.
+    pub fn others(mut self, bound: usize) -> Bits {
+        self.0.iter_mut().for_each(|word| *word = !*word);
+        if !bound.is_multiple_of(64)
+            && let Some(last) = self.0.last_mut()
+        {
+            *last &= (1 << (bound % 64)) - 1;
+        }
+
+        self
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = usize> {
+        self.0.iter().enumerate().flat_map(|(i, &word)| {
+            let mut left = word;
+            std::iter::from_fn(move || {
+                let bit = (left != 0).then(|| left.trailing_zeros() as usize)?;
+                left &= left - 1;
+                Some(i * 64 + bit)
+            })
+        })
+    }
+}
+
 // Where one value sits in a packed state: from bit `shift` of a word, and on into the next one if it does not fit.
 // An `int` has at most 32 bits, so two words always hold it.
 struct Field {
@@ -37,10 +89,17 @@ struct Field {
     mask: u64,
 }
 
-// Where states are kept, by number, each taking only the bits its variables need, with no gaps between them.
-struct Stored {
+impl Field {
+    fn value(&self, packed: &[u32]) -> i64 {
+        let word = |at: usize| u64::from(packed.get(at).copied().unwrap_or(0));
+        self.min + ((word(self.word) | word(self.word + 1) << 32) >> self.shift & self.mask) as i64
+    }
+}
+
+// Rows of values, by number, each taking only the bits its values need, with no gaps between them.
+pub struct Stored {
     fields: Vec<Field>,
-    // Words per state.
+    // Words per row.
     size: usize,
     count: usize,
     // Fixed blocks instead of one growing array, which would be copied, and held twice, each time it grows.
@@ -50,20 +109,52 @@ struct Stored {
 const BLOCK_STATES: usize = 1 << 14;
 
 impl Stored {
-    fn read(&self, at: usize, state: &mut State) {
-        let packed = self.packed_at(at);
-        let two = |word: usize| u64::from(packed.get(word).copied().unwrap_or(0)) | u64::from(packed.get(word + 1).copied().unwrap_or(0)) << 32;
-        state.clear();
-        state.extend(self.fields.iter().map(|f| f.min + (two(f.word) >> f.shift & f.mask) as i64));
+    // For rows of values that each stay in a range.
+    pub fn new(ranges: impl Iterator<Item = (i64, i64)>) -> Self {
+        let mut used = 0;
+        let fields: Vec<Field> = ranges
+            .map(|(min, max)| {
+                let bits = 64 - ((max - min) as u64).leading_zeros();
+                let field = Field { min, word: (used / 32) as usize, shift: used % 32, mask: (1 << bits) - 1 };
+                used += bits;
+                field
+            })
+            .collect();
+        Stored { fields, size: (used as usize).div_ceil(32).max(1), count: 0, blocks: Vec::new() }
     }
 
-    fn packed_at(&self, at: usize) -> &[u32] {
+    // Words per row.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    pub fn read(&self, at: usize, values: &mut Vec<i64>) {
+        let packed = self.packed_at(at);
+        values.clear();
+        values.extend(self.fields.iter().map(|f| f.value(packed)));
+    }
+
+    // A row as it is stored.
+    pub fn pack(&self, values: &[i64], packed: &mut Vec<u32>) {
+        packed.clear();
+        // Two spare words let any value be written the same way, even one of no bits after the last word.
+        packed.resize(self.size + 2, 0);
+        for (&value, f) in values.iter().zip(&self.fields) {
+            let bits = ((value - f.min) as u64) << f.shift;
+            packed[f.word] |= bits as u32;
+            packed[f.word + 1] |= (bits >> 32) as u32;
+        }
+
+        packed.truncate(self.size);
+    }
+
+    pub fn packed_at(&self, at: usize) -> &[u32] {
         let place = at % BLOCK_STATES * self.size;
         &self.blocks[at / BLOCK_STATES][place..place + self.size]
     }
 
-    // Adds packed states one after another.
-    fn append(&mut self, mut packed: &[u32]) {
+    // Adds packed rows one after another.
+    pub fn append(&mut self, mut packed: &[u32]) {
         while !packed.is_empty() {
             let used = self.count % BLOCK_STATES;
             if used == 0 {
@@ -188,6 +279,10 @@ impl Reader<'_> {
     }
 }
 
+fn stages(model: &Model) -> (i64, i64) {
+    (0, model.stages.len() as i64 - 1)
+}
+
 // Distinct states, numbered in the order they are added.
 // Threads add many at once in three steps: `Shard::claim` settles, in each shard on its own, which finds are new;
 // `append` stores those in the order of their numbers; `Shard::number` puts the numbers in the tables.
@@ -197,29 +292,19 @@ pub struct States {
 }
 
 impl States {
-    pub fn new(model: &Model) -> Self {
-        Self::of(model, 0..model.variables.len())
+    // A masked variable always has its start value, so it takes no bits.
+    pub fn new(model: &Model, mask: &[bool]) -> Self {
+        let range = |(v, &masked): (&Variable, &bool)| if masked { (v.initial, v.initial) } else { (v.min, v.max) };
+        Self::with_ranges(std::iter::once(stages(model)).chain(model.variables.iter().zip(mask).map(range)))
     }
 
     // For states that hold only the stage and some of the variables.
     pub fn of(model: &Model, variables: impl Iterator<Item = usize>) -> Self {
-        let stages = (0, model.stages.len() as i64 - 1);
-        Self::with_ranges(std::iter::once(stages).chain(variables.map(|v| (model.variables[v].min, model.variables[v].max))))
+        Self::with_ranges(std::iter::once(stages(model)).chain(variables.map(|v| (model.variables[v].min, model.variables[v].max))))
     }
 
     pub fn with_ranges(ranges: impl Iterator<Item = (i64, i64)>) -> Self {
-        let mut used = 0;
-        let fields: Vec<Field> = ranges
-            .map(|(min, max)| {
-                let bits = 64 - ((max - min) as u64).leading_zeros();
-                let field = Field { min, word: (used / 32) as usize, shift: used % 32, mask: (1 << bits) - 1 };
-                used += bits;
-                field
-            })
-            .collect();
-        let size = (used as usize).div_ceil(32).max(1);
-        let stored = Stored { fields, size, count: 0, blocks: Vec::new() };
-        States { stored, shards: (0..SHARDS).map(|_| Shard::default()).collect() }
+        States { stored: Stored::new(ranges), shards: (0..SHARDS).map(|_| Shard::default()).collect() }
     }
 
     pub fn len(&self) -> usize {
@@ -243,16 +328,12 @@ impl States {
 
     // `state` as it is stored, for `find` and `add`.
     pub fn pack(&self, state: &State, packed: &mut Vec<u32>) {
-        packed.clear();
-        // Two spare words let the last value be written like any other, even one of no bits after a full word.
-        packed.resize(self.stored.size + 2, 0);
-        for (&value, f) in state.iter().zip(&self.stored.fields) {
-            let bits = ((value - f.min) as u64) << f.shift;
-            packed[f.word] |= bits as u32;
-            packed[f.word + 1] |= (bits >> 32) as u32;
-        }
+        self.stored.pack(state, packed);
+    }
 
-        packed.truncate(self.stored.size);
+    // One value of a state: the stage is the first, the variables follow.
+    pub fn value(&self, at: usize, place: usize) -> i64 {
+        self.stored.fields[place].value(self.stored.packed_at(at))
     }
 
     // Words in a packed state.

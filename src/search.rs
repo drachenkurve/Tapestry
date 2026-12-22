@@ -1,10 +1,10 @@
 use std::ops::Range;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::memory;
 use crate::model::{Model, RangeError, State, StepBuffers};
-use crate::store::{Find, Reader, SHARDS, Shard, States, hash, shard_of};
+use crate::store::{Bits, Find, Reader, SHARDS, Shard, States, Stored, hash, shard_of};
 
 // What one visited state offers: the rule, whether it surely applies, and either the next state's index or the range error it hits.
 // Without masked counters every choice is sure.
@@ -20,8 +20,8 @@ pub struct Graph {
     // Why the search stopped before it was done, if it did.
     pub truncated: Option<String>,
     // The masked counters of a real state behind each abstract one, reached by playing its search path with real counters.
-    // One array for all states, each with as many counters as are masked; with nothing masked the abstract state is the real one.
-    pub real: Vec<i64>,
+    // With nothing masked the abstract state is the real one, and this stays empty.
+    real: Stored,
     // The abstract state where a step that found a new state could not be played for real; the search stops there.
     pub undecided: Option<usize>,
 }
@@ -47,9 +47,11 @@ pub struct Search<'a> {
     pub mask: &'a [bool],
     // For each stage, the variables nothing reads from there on.
     // They go back to their start value, so states that differ only in them are one.
-    pub forgotten: &'a [Vec<usize>],
+    pub forgotten: &'a [Bits],
     pub limit: usize,
     pub threads: usize,
+    // Set from outside once nobody wants the result any more.
+    pub stop: &'a AtomicBool,
 }
 
 // What a search is for. Each thread visits states in a row with a visitor of its own, and `join` puts them together in order.
@@ -128,10 +130,10 @@ struct Share {
     first: Vec<AtomicU64>,
     // For each find that was the first of its state, how many such finds this thread has before it.
     order: Vec<u32>,
-    // Those finds, ready to be added: the packed states, the steps that led to them and their masked counters.
+    // Those finds, ready to be added: the packed states, the steps that led to them and their packed masked counters.
     new: Vec<u32>,
     steps: Vec<(u32, u32)>,
-    real: Vec<i64>,
+    real: Vec<u32>,
     undecided: Option<usize>,
     state: State,
     packed: Vec<u32>,
@@ -150,10 +152,11 @@ impl Share {
 // States are taken in batches, and every step of a batch is shared between threads.
 // New states get their numbers in the order one thread would find them in, so the result does not depend on the threads.
 pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V) -> (Graph, V) {
-    let mut graph = Graph { states: States::new(model), steps: Vec::new(), truncated: None, real: Vec::new(), undecided: None };
-    let mut visited = visitor();
     let masked: Vec<usize> = (0..search.mask.len()).filter(|&v| search.mask[v]).collect();
-    let forget = |state: &mut State| search.forgotten[state[0] as usize].iter().for_each(|&v| state[v + 1] = model.variables[v].initial);
+    let real = Stored::new(masked.iter().map(|&v| (model.variables[v].min, model.variables[v].max)));
+    let mut graph = Graph { states: States::new(model, search.mask), steps: Vec::new(), truncated: None, real, undecided: None };
+    let mut visited = visitor();
+    let forget = |state: &mut State| search.forgotten[state[0] as usize].iter().for_each(|v| state[v + 1] = model.variables[v].initial);
     let most_rules = model.stages.iter().map(|s| s.rules.len() + s.fallback.len()).max().unwrap_or(0).max(1);
     let size = graph.states.size();
     let batch = (BATCH_RULES.min(BATCH_WORDS / size) / most_rules).clamp(1, BATCH);
@@ -167,11 +170,14 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
         if graph.states.find(hash(&packed), &packed).is_none() {
             graph.states.add(&packed);
             graph.steps.push((ROOT, checkpoint_index as u32));
-            graph.real.extend(masked.iter().map(|&v| checkpoint.state[v + 1]));
+            if !masked.is_empty() {
+                graph.real.pack(&masked.iter().map(|&v| checkpoint.state[v + 1]).collect::<State>(), &mut packed);
+                graph.real.append(&packed);
+            }
         }
 
         while head < graph.states.len() {
-            graph.truncated = stop(&graph, search.limit, masked.len(), visited.edges());
+            graph.truncated = stop(&graph, search, masked.is_empty(), visited.edges());
             if graph.truncated.is_some() {
                 return (graph, visited);
             }
@@ -213,14 +219,17 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
                 start.push(graph.states.len());
                 graph.states.append(&share.new);
                 graph.steps.extend_from_slice(&share.steps);
-                graph.real.extend_from_slice(&share.real);
+                graph.real.append(&share.real);
             }
 
             let shares = &*shares;
             let number = |(share, place): Find| start[share as usize] + shares[share as usize].order[place as usize] as usize;
             let (shards, reader) = graph.states.split();
             let mut groups = shards.chunks_mut(per_group);
-            let mut visits: Vec<(&mut [Shard], V)> = shares.iter().map(|_| (groups.next().unwrap_or_default(), visitor())).collect();
+            // The first share follows on what was visited before; a visitor for each batch would cost much when the batches are small.
+            let mut later: Vec<V> = (1..used).map(|_| visitor()).collect();
+            let visitors = std::iter::once(&mut visited).chain(&mut later);
+            let mut visits: Vec<(&mut [Shard], &mut V)> = visitors.map(|visitor| (groups.next().unwrap_or_default(), visitor)).collect();
             on_threads(&mut visits, |i, (shards, visited)| {
                 shards.iter_mut().for_each(|shard| shard.number(number));
                 let share = &shares[i];
@@ -242,7 +251,7 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
                 }
             });
 
-            visits.into_iter().for_each(|(_, later)| visited.join(later));
+            later.into_iter().for_each(|later| visited.join(later));
         }
     }
 
@@ -250,8 +259,12 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
 }
 
 // Why a search cannot go on, if it cannot.
-fn stop(graph: &Graph, limit: usize, masked: usize, edges: usize) -> Option<String> {
-    let states = graph.states.len();
+fn stop(graph: &Graph, search: &Search, all_real: bool, edges: usize) -> Option<String> {
+    if search.stop.load(Ordering::Relaxed) {
+        return Some("the search was called off".to_string());
+    }
+
+    let (states, limit) = (graph.states.len(), search.limit);
     if states > limit {
         return Some(format!("state space is larger than {limit} states"));
     }
@@ -262,7 +275,8 @@ fn stop(graph: &Graph, limit: usize, masked: usize, edges: usize) -> Option<Stri
 
     // The packed state, its place in a table, the step to it, its masked counters and its edges.
     // Arrays double as they grow, so half as much again has to stay free.
-    let used = states * (graph.states.size() * 4 + 24 + masked * 8) + edges * 4;
+    let real = if all_real { 0 } else { graph.real.size() };
+    let used = states * ((graph.states.size() + real) * 4 + 24) + edges * 4;
     (used > SMALL && memory::available() < used / 2).then(|| format!("memory ran short after {states} states"))
 }
 
@@ -344,7 +358,10 @@ fn gather(model: &Model, graph: &Graph, masked: &[usize], forget: &impl Fn(&mut 
             share.steps.push((at as u32, *rule as u32));
             // A sure rule never reads or changes a masked counter, so its real step keeps the counters as they were.
             if *sure {
-                share.real.extend_from_slice(&graph.real[at * masked.len()..(at + 1) * masked.len()]);
+                if !masked.is_empty() {
+                    share.real.extend_from_slice(graph.real.packed_at(at));
+                }
+
                 continue;
             }
 
@@ -354,7 +371,10 @@ fn gather(model: &Model, graph: &Graph, masked: &[usize], forget: &impl Fn(&mut 
                 return;
             };
 
-            share.real.extend(masked.iter().map(|&v| real[v + 1]));
+            share.state.clear();
+            share.state.extend(masked.iter().map(|&v| real[v + 1]));
+            graph.real.pack(&share.state, &mut share.packed);
+            share.real.extend_from_slice(&share.packed);
             graph.states.read(at, &mut share.state);
             masked.iter().for_each(|&v| real[v + 1] = share.state[v + 1]);
             forget(&mut real);
@@ -372,6 +392,11 @@ fn gather(model: &Model, graph: &Graph, masked: &[usize], forget: &impl Fn(&mut 
 // The real state behind abstract state `at`: the abstract one with its masked counters filled in.
 pub fn real_state(graph: &Graph, masked: &[usize], at: usize) -> State {
     let mut real = graph.states.get(at);
-    masked.iter().zip(&graph.real[at * masked.len()..]).for_each(|(&v, &value)| real[v + 1] = value);
+    if !masked.is_empty() {
+        let mut counters = State::new();
+        graph.real.read(at, &mut counters);
+        masked.iter().zip(counters).for_each(|(&v, value)| real[v + 1] = value);
+    }
+
     real
 }
