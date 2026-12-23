@@ -100,8 +100,10 @@ struct Analysis {
     number: u64,
     root: PathBuf,
     map: SourceMap,
-    // None when a file could not be read or parsed.
+    // None when the root file could not be read.
     index: Option<Arc<Index>>,
+    // Whether every file could be read and parsed.
+    whole: bool,
     diagnostics: Vec<Diagnostic>,
     // What is left to ground, until a thread takes it.
     loaded: Option<Loaded>,
@@ -120,10 +122,14 @@ impl Analysis {
         let mut map = SourceMap::default();
         let (index, diagnostics, loaded) = match load::load(&root, &mut map, files) {
             Err(diagnostic) => (None, vec![diagnostic], None),
-            Ok(loaded) => (Some(Arc::new(Index::new(&loaded))), Vec::new(), Some(loaded)),
+            Ok(mut loaded) => {
+                let (index, errors) = (Some(Arc::new(Index::new(&loaded))), std::mem::take(&mut loaded.errors));
+                let whole = errors.is_empty();
+                (index, errors, whole.then_some(loaded))
+            }
         };
 
-        Analysis { number, root, map, index, diagnostics, loaded, grounding: None, model: None, alone: false }
+        Analysis { number, root, map, index, whole: loaded.is_some(), diagnostics, loaded, grounding: None, model: None, alone: false }
     }
 
     // Whether all its mistakes are known.
@@ -141,7 +147,7 @@ impl Analysis {
 
     // Whether another analysis would find the same; a file that was missing could be there by now.
     fn is_current(&self, files: &Files) -> bool {
-        self.index.is_some() && self.map.files.iter().all(|f| files.with(&f.path, |text| load::without_mark(text) == f.text).unwrap_or(false))
+        self.whole && self.map.files.iter().all(|f| files.with(&f.path, |text| load::without_mark(text) == f.text).unwrap_or(false))
     }
 }
 
@@ -878,7 +884,7 @@ impl Server {
     // `lsp_types::Uri` hashes only its text, so clippy's mutable-key warning is a false positive; WorkspaceEdit needs this map.
     #[allow(clippy::mutable_key_type)]
     fn rename(&self, request: &lsp::RenameParams) -> Result<lsp::WorkspaceEdit, String> {
-        let single_word = matches!(lexer::tokenize(&request.new_name, 0).as_deref(), Ok([word, end]) if word.kind == TokenKind::Word(request.new_name.clone()) && end.kind == TokenKind::End);
+        let single_word = matches!(lexer::tokenize(&request.new_name, 0).0.as_slice(), [word, end] if word.kind == TokenKind::Word(request.new_name.clone()) && end.kind == TokenKind::End);
         if !single_word || request.new_name == STAGE {
             return Err(format!("`{}` is not a valid name", request.new_name));
         }
@@ -893,7 +899,7 @@ impl Server {
         }
 
         // A story that does not parse can use the name in places nobody knows.
-        if declared.exported && let Some(broken) = self.analyses.iter().find(|other| other.index.is_none()) {
+        if declared.exported && let Some(broken) = self.analyses.iter().find(|other| !other.whole) {
             return Err(format!("`{}` has errors; fix them first, or its uses of the name would be missed", broken.root.display()));
         }
 

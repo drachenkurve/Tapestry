@@ -1,15 +1,29 @@
 use crate::diagnostic::Diagnostic;
-use crate::lexer::{CLOSE_TEXT, OPEN_TEXT, Token, TokenKind, describe};
+use crate::lexer::{CLOSE_TEXT, OPEN_TEXT, Token, TokenKind, describe, tokenize};
 use crate::syntax::{
     Arithmetic, Brackets, ConstDeclaration, Entry, Expression, ExpressionKind, Fold, FunctionDeclaration, Item, ItemKind, MATH, Name, Operator, Parameter, Path, Piece,
     Reference, Rule, RuleKind, STAGE, Span, Statement, Tree, TypeName, VariableDeclaration, VariableKind,
 };
 
-// Items, whose parts go in `tree`, plus the spans of every word that was read as a keyword, for highlighting.
-pub fn parse(tokens: Vec<Token>, tree: &mut Tree) -> Result<(Vec<Item>, Vec<Span>), Diagnostic> {
-    let mut parser = Parser { tokens, position: 0, keywords: Vec::new(), claims: false, math: None, tree };
-    let items = parser.file()?;
-    Ok((items, parser.keywords))
+// What one file holds, as far as it can be read.
+pub struct Parsed {
+    // Their parts go in the tree.
+    pub items: Vec<Item>,
+    // Every word that was read as a keyword, for highlighting.
+    pub keywords: Vec<Span>,
+    pub errors: Vec<Diagnostic>,
+}
+
+pub fn parse(source: &str, base: usize, tree: &mut Tree) -> Parsed {
+    let (tokens, mut errors) = tokenize(source, base);
+    let mut parser = Parser { tokens, position: 0, keywords: Vec::new(), claims: false, math: None, errors: Vec::new(), stopped: None, tree };
+    let items = parser.file();
+    // What follows an unreadable character in its line may only be wrong because of it.
+    let starts: Vec<usize> = errors.iter().map(|error| error.span.start).collect();
+    let caused = |at: usize| starts.iter().any(|&start| start <= at && !source[start - base..at - base].contains('\n'));
+    errors.extend(parser.errors.into_iter().filter(|error| !caused(error.span.start)));
+    errors.sort_by_key(|error| error.span.start);
+    Parsed { items, keywords: parser.keywords, errors }
 }
 
 // The words that are part of a type, so no enum can have their name.
@@ -42,6 +56,9 @@ struct Parser<'t> {
     claims: bool,
     // Where a function of `math` is called first.
     math: Option<Span>,
+    errors: Vec<Diagnostic>,
+    // The token that reading stopped at because of a mistake; it is not reported again.
+    stopped: Option<usize>,
     tree: &'t mut Tree,
 }
 
@@ -104,6 +121,8 @@ type Operand = (usize, bool);
 // A block that was started, for the statement it belongs to.
 enum Block {
     Whole,
+    // The whole block after its `}`.
+    Done,
     Foreach(Parameter),
     Then(usize),
     Else(usize, Vec<usize>),
@@ -206,6 +225,68 @@ impl Parser<'_> {
     fn keyword(&mut self) {
         let span = self.advance().span;
         self.keywords.push(span);
+    }
+
+    fn report(&mut self, error: Diagnostic) {
+        if self.stopped != Some(self.position) {
+            self.errors.push(error);
+            self.stopped = Some(self.position);
+        }
+    }
+
+    // 1 for `{`, -1 for `}`, and 0 for anything else, also for the braces in a string.
+    fn brace(&self, at: usize) -> i32 {
+        match self.tokens[at].kind {
+            TokenKind::Symbol("{") if at == 0 || !matches!(self.tokens[at - 1].kind, TokenKind::Text(_)) => 1,
+            TokenKind::Symbol("}") if !matches!(self.tokens.get(at + 1), Some(Token { kind: TokenKind::Text(_), .. })) => -1,
+            _ => 0,
+        }
+    }
+
+    // Whether a declaration starts here, or a rule: nothing in a block looks like either.
+    fn starts_another(&self) -> bool {
+        let declares = ["import", "export", "enum", "start", "stage", "ending", "assert", "checkpoint"].iter().any(|word| self.is_word_at(0, word));
+        self.is_name_at(1) && (declares || self.is_word_at(0, "rule") || (self.is_word_at(1, "rule") && ["default", "offer"].iter().any(|word| self.is_word_at(0, word))))
+    }
+
+    fn is_over(&self) -> bool {
+        matches!(self.peek(), TokenKind::End) || self.starts_another()
+    }
+
+    // Goes on after a mistake in what started at this token: behind its `;` or its block, or in front of what comes next.
+    fn skip(&mut self, start: usize, declaration: bool) {
+        let mut depth: i32 = (start..self.position).map(|at| self.brace(at)).sum();
+        // A `;` is missing in front of this.
+        let types = ["bool", "int", "clamp", "const"].iter().any(|word| self.is_word_at(0, word)) && (self.is_name_at(1) || self.is_symbol_at(1, "["));
+        if declaration && types && depth == 0 && self.position > start && !matches!(self.tokens[self.position - 1].kind, TokenKind::Symbol("(" | ",")) {
+            return;
+        }
+
+        loop {
+            if matches!(self.peek(), TokenKind::End) || (self.position > start && self.starts_another()) {
+                break;
+            }
+
+            let brace = self.brace(self.position);
+            // This closes what is around the mistake.
+            if brace < 0 && depth <= 0 && !declaration {
+                break;
+            }
+
+            depth += brace;
+            let ends = depth <= 0 && (brace < 0 || self.is_symbol(";"));
+            self.advance();
+            if ends && !self.is_word_at(0, "else") {
+                // `... = { ... };`
+                if brace < 0 {
+                    self.eat_symbol(";");
+                }
+
+                return;
+            }
+        }
+
+        self.stopped = Some(self.position);
     }
 
     fn unexpected(&self, wanted: &str) -> Diagnostic {
@@ -321,35 +402,48 @@ impl Parser<'_> {
         Err(Diagnostic::error(format!("start value of `{}` is required", name.text), self.span(), "expected `=` here").note(format!("for example `{example}`")))
     }
 
-    fn file(&mut self) -> Result<Vec<Item>, Diagnostic> {
+    fn file(&mut self) -> Vec<Item> {
         let mut items = Vec::new();
         while !matches!(self.peek(), TokenKind::End) {
-            // `export` in front of a word is the specifier; an enum called `export` would need one in between.
-            let specifier = (self.is_word_at(0, "export") && self.is_name_at(1)).then(|| self.span());
-            if specifier.is_some() {
-                self.keyword();
+            let start = self.position;
+            match self.item() {
+                Ok(item) => items.push(item),
+                Err(error) => {
+                    self.report(error);
+                    self.claims = false;
+                    self.skip(start, true);
+                }
             }
-
-            let word = if let TokenKind::Word(word) = self.peek() { word.clone() } else { String::new() };
-            // `start 방향 = 북쪽;`: an enum with the name of a declaration, in front of a variable.
-            let typed = !TYPE_WORDS.contains(&word.as_str()) && self.is_name_at(1) && (self.is_symbol_at(2, "=") || self.is_symbol_at(2, "["));
-            let word = if typed { String::new() } else { word };
-            if let Some(span) = &specifier
-                && ["import", "start", "assert", "checkpoint"].contains(&word.as_str())
-            {
-                return Err(Diagnostic::error(format!("`{word}` cannot be exported"), span.clone(), "here").note("no other file can name it"));
-            }
-
-            let kind = self.declaration(&word)?;
-            items.push(Item { exported: specifier.is_some(), kind });
         }
 
         let imports_math = items.iter().any(|item| matches!(&item.kind, ItemKind::Import(path) if path.alone() == Some(MATH)));
-        if let Some(span) = self.math.take_if(|_| !imports_math) {
-            return Err(Diagnostic::error("`math` is not imported in this file", span, "here").note("add `import math;`"));
+        // With a mistake in the file, the `import` may be there.
+        if let Some(span) = self.math.take_if(|_| !imports_math && self.errors.is_empty()) {
+            self.errors.push(Diagnostic::error("`math` is not imported in this file", span, "here").note("add `import math;`"));
         }
 
-        Ok(items)
+        items
+    }
+
+    fn item(&mut self) -> Result<Item, Diagnostic> {
+        // `export` in front of a word is the specifier; an enum called `export` would need one in between.
+        let specifier = (self.is_word_at(0, "export") && self.is_name_at(1)).then(|| self.span());
+        if specifier.is_some() {
+            self.keyword();
+        }
+
+        let word = if let TokenKind::Word(word) = self.peek() { word.clone() } else { String::new() };
+        // `start 방향 = 북쪽;`: an enum with the name of a declaration, in front of a variable.
+        let typed = !TYPE_WORDS.contains(&word.as_str()) && self.is_name_at(1) && (self.is_symbol_at(2, "=") || self.is_symbol_at(2, "["));
+        let word = if typed { String::new() } else { word };
+        if let Some(span) = &specifier
+            && ["import", "start", "assert", "checkpoint"].contains(&word.as_str())
+        {
+            // The declaration itself is fine.
+            self.errors.push(Diagnostic::error(format!("`{word}` cannot be exported"), span.clone(), "here").note("no other file can name it"));
+        }
+
+        Ok(Item { exported: specifier.is_some(), kind: self.declaration(&word)? })
     }
 
     // One declaration, which starts with this word.
@@ -418,18 +512,22 @@ impl Parser<'_> {
                 self.expect_symbol("{")?;
                 let mut rules = Vec::new();
                 while !self.eat_symbol("}") {
-                    let mut kind = RuleKind::Normal;
-                    for (word, k) in [("default", RuleKind::Default), ("offer", RuleKind::Offer)] {
-                        if self.eat_keyword(word) {
-                            kind = k;
+                    let start = self.position;
+                    match self.rule() {
+                        Ok(rule) => rules.push(rule),
+                        Err(error) => {
+                            self.report(error);
+                            self.skip(start, false);
                         }
                     }
 
-                    if !self.eat_keyword("rule") {
-                        return Err(self.unexpected("`rule`, `default rule`, `offer rule` or `}`"));
+                    // Without its `}`, the stage ends where the next declaration starts.
+                    let is_rule = self.is_word_at(0, "rule") || self.is_word_at(1, "rule");
+                    if self.is_over() && !is_rule {
+                        let error = self.unexpected("`rule`, `default rule`, `offer rule` or `}`");
+                        self.report(error);
+                        break;
                     }
-
-                    rules.push(self.rule(kind)?);
                 }
 
                 ItemKind::Stage(name, rules)
@@ -485,7 +583,7 @@ impl Parser<'_> {
         let name = self.value_name()?;
         self.expect_symbol("(")?;
         let parameters = if self.eat_symbol(")") { Vec::new() } else { self.list(")", Self::parameter)? };
-        let (start, first) = (self.span().start, self.tree.statements.len());
+        let (start, first, mistakes) = (self.span().start, self.tree.statements.len(), self.errors.len());
         let statements = self.block()?;
 
         // Whether each statement always ends in a `return`; what is inside a statement stands before it.
@@ -499,8 +597,9 @@ impl Parser<'_> {
             });
         }
 
-        if !any(&statements, &returns) {
-            return Err(Diagnostic::error(format!("function `{}` can end without a `return`", name.text), name.span, "here").note("every way through its block has to reach a `return`"));
+        // A statement with a mistake may have been the `return`.
+        if !any(&statements, &returns) && self.errors.len() == mistakes {
+            self.errors.push(Diagnostic::error(format!("function `{}` can end without a `return`", name.text), name.span.clone(), "here").note("every way through its block has to reach a `return`"));
         }
 
         Ok(FunctionDeclaration { name, parameters, type_name, statements, block: start..self.previous_end() })
@@ -561,42 +660,98 @@ impl Parser<'_> {
         Ok(entries)
     }
 
-    // `rule name(T x) limit N weight N when condition { statements }`.
-    fn rule(&mut self, kind: RuleKind) -> Result<Rule, Diagnostic> {
+    // `rule name(T x) limit N weight N when condition { statements }`, with `default` or `offer` in front.
+    fn rule(&mut self) -> Result<Rule, Diagnostic> {
+        let mut kind = RuleKind::Normal;
+        for (word, k) in [("default", RuleKind::Default), ("offer", RuleKind::Offer)] {
+            if self.eat_keyword(word) {
+                kind = k;
+            }
+        }
+
+        if !self.eat_keyword("rule") {
+            return Err(self.unexpected("`rule`, `default rule`, `offer rule` or `}`"));
+        }
+
         let name = self.name()?;
         let parameters = self.optional_parameters()?;
-        let (mut limit, mut weight) = (None, None);
+        let mut rule = Rule { name, parameters, limit: None, weight: None, kind, condition: None, statements: Vec::new() };
+        if let Err(error) = self.clauses(&mut rule) {
+            self.report(error);
+            // The block is read all the same.
+            while self.brace(self.position) == 0 && !self.is_over() {
+                self.advance();
+            }
+
+            if !self.is_symbol("{") {
+                self.stopped = Some(self.position);
+                return Ok(rule);
+            }
+        }
+
+        rule.statements = self.block()?;
+        Ok(rule)
+    }
+
+    // What stands between the name of a rule and its block.
+    fn clauses(&mut self, rule: &mut Rule) -> Result<(), Diagnostic> {
         loop {
-            if limit.is_none() && self.eat_keyword("limit") {
-                limit = Some(self.expression()?);
-            } else if weight.is_none() && self.eat_keyword("weight") {
-                weight = Some(self.expression()?);
+            if rule.limit.is_none() && self.eat_keyword("limit") {
+                rule.limit = Some(self.expression()?);
+            } else if rule.weight.is_none() && self.eat_keyword("weight") {
+                rule.weight = Some(self.expression()?);
             } else {
                 break;
             }
         }
 
-        let condition = if self.eat_keyword("when") { Some(self.expression()?) } else { None };
-        for (word, given) in [("limit", limit.is_some()), ("weight", weight.is_some())] {
+        if self.eat_keyword("when") {
+            rule.condition = Some(self.expression()?);
+        }
+
+        for (word, given) in [("limit", rule.limit.is_some()), ("weight", rule.weight.is_some())] {
             if self.is_word_at(0, word) {
                 let message = if given { format!("`{word}` is given twice") } else { format!("`{word}` stands before `when`") };
                 return Err(Diagnostic::error(message, self.span(), "here").note("write `rule name limit N weight N when condition { ... }`"));
             }
         }
 
-        let statements = self.block()?;
-        Ok(Rule { name, parameters, limit, weight, kind, condition, statements })
+        if self.is_symbol("{") { Ok(()) } else { Err(self.unexpected("`{`")) }
     }
 
-    // `{ statement; ... }`, possibly empty.
+    // `{ statement; ... }`, possibly empty; a statement with a mistake is left out.
     fn block(&mut self) -> Result<Vec<usize>, Diagnostic> {
         self.expect_symbol("{")?;
         let mut open = vec![(Block::Whole, Vec::new())];
-        while let Some((block, statements)) = open.last_mut() {
-            if matches!(self.peek(), TokenKind::End) {
-                return Err(self.unexpected("`}`"));
+        while !open.is_empty() {
+            if self.is_over() {
+                let error = self.unexpected("`}`");
+                self.report(error);
+                return Ok(open.swap_remove(0).1);
             }
 
+            let start = self.position;
+            if let Err(error) = self.statement(&mut open) {
+                self.report(error);
+                // The `if` inside an `else if` closed, and its `else` is what went wrong.
+                while matches!(open.last(), Some((Block::ElseIf(..), _))) {
+                    open.pop();
+                }
+
+                self.skip(start, false);
+            }
+
+            if let [(Block::Done, _)] = open.as_slice() {
+                return Ok(open.swap_remove(0).1);
+            }
+        }
+
+        unreachable!("the whole block is returned when it closes")
+    }
+
+    // Reads up to the end of the next statement, or into or out of a block.
+    fn statement(&mut self, open: &mut Vec<(Block, Vec<usize>)>) -> Result<(), Diagnostic> {
+        if let Some((block, statements)) = open.last_mut() {
             if !self.eat_symbol("}") {
                 if self.is_keyword("if") {
                     let condition = self.if_condition()?;
@@ -610,29 +765,33 @@ impl Parser<'_> {
                     statements.push(self.add_statement(statement));
                 }
 
-                continue;
+                return Ok(());
             }
 
-            let (block, inside) = (std::mem::replace(block, Block::Whole), std::mem::take(statements));
+            if matches!(block, Block::Whole) {
+                *block = Block::Done;
+                return Ok(());
+            }
+
+            let (block, inside) = (std::mem::replace(block, Block::Done), std::mem::take(statements));
             open.pop();
             let statement = match block {
-                Block::Whole => return Ok(inside),
                 Block::Foreach(parameter) => Statement::Foreach(parameter, inside),
                 Block::Then(condition) if self.eat_keyword("else") => {
                     if self.is_keyword("if") {
+                        let next = self.if_condition()?;
                         open.push((Block::ElseIf(condition, inside), Vec::new()));
-                        let condition = self.if_condition()?;
-                        open.push((Block::Then(condition), Vec::new()));
+                        open.push((Block::Then(next), Vec::new()));
                     } else {
                         self.expect_symbol("{")?;
                         open.push((Block::Else(condition, inside), Vec::new()));
                     }
 
-                    continue;
+                    return Ok(());
                 }
                 Block::Then(condition) => Statement::If(condition, inside, Vec::new()),
                 Block::Else(condition, then) => Statement::If(condition, then, inside),
-                Block::ElseIf(..) => unreachable!("an `else if` ends with the statement after it"),
+                Block::ElseIf(..) | Block::Whole | Block::Done => unreachable!("an `else if` ends with the statement after it"),
             };
 
             let mut statement = self.add_statement(statement);
@@ -647,7 +806,7 @@ impl Parser<'_> {
             }
         }
 
-        unreachable!("the whole block is returned when it closes")
+        Ok(())
     }
 
     // `if (condition) {`.

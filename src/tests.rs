@@ -393,6 +393,55 @@ fn an_enum_named_like_a_declaration_types_a_variable() {
 }
 
 #[test]
+fn a_broken_else_leaves_no_open_block() {
+    let story = |last: &str| format!("bool 떠남 = false; stage 메가톤 {{ rule 가기 {{ if (떠남) {{ }} else if (!떠남) {{ }} {last} }} }} start 메가톤; ending 끝;");
+    for last in ["else 떠남 = true;", "else }", "else if 떠남 { }", "else if (떠남) }", "else"] {
+        assert!(!messages(&story(last)).is_empty(), "{last}");
+    }
+}
+
+#[test]
+fn every_syntax_error_is_reported_at_once() {
+    let source = "int[0, 3 캡 = 0;
+        bool 떠남 = false
+        bool 들름 = false;
+        enum 동료 { 도그미트, 폭스 }
+        start 메가톤;
+        stage 메가톤 {
+            rule 약탈 limit { 캡 += 1; }
+            rule 줍기 when 캡 < 3 { 캡 + 1; 떠남 = ; if (떠남 { 캡 = 1; } else { 캡 = 2; } print($\"{캡 +}\"); 들름 = true; }
+            rule 떠나기 { 캡 += 09; 캡 += 1 @ 2; }
+            규칙 쉬기 { }
+        }
+
+        ending 끝 when ;
+        assert 부자 always(캡 > );";
+    assert_eq!(messages(source), [
+        "expected `]`, found `캡`",
+        "expected `;`, found `bool`",
+        "expected a value, found `{`",
+        "expected `=`, `+=` or `-=`, found `+`",
+        "expected a value, found `;`",
+        "expected `)`, found `{`",
+        "expected a value, found `}`",
+        "invalid number `09`",
+        "unexpected character `@`",
+        "expected `rule`, `default rule`, `offer rule` or `}`, found `규칙`",
+        "expected a value, found `;`",
+        "expected a value, found `)`",
+    ]);
+
+    // One missing brace is one mistake.
+    let open = "start 메가톤; stage 메가톤 { rule 줍기 { 캡 += 1; } stage 볼트 { rule 쉬기 { 캡 = 1; } } ending 끝;";
+    assert_eq!(messages(open), ["expected `rule`, `default rule`, `offer rule` or `}`, found `stage`"]);
+    assert_eq!(messages("start 메가톤; stage 메가톤 { rule 줍기 { 캡 = 1; rule 쉬기 { } } ending 끝;"), ["expected `}`, found `rule`"]);
+    assert_eq!(messages("start 메가톤; stage 메가톤 { rule 줍기 { 캡 = 1;"), ["expected `}`, found end of file"]);
+    assert_eq!(messages("start 메가톤; } stage 메가톤 { } ending 끝"), ["expected a declaration, found `}`", "expected `;`, found end of file"]);
+    // The files of an `import` are read too.
+    assert_eq!(file_messages(&[("main.tap", "import 볼트; import 없음; bool 떠남 = ;"), ("볼트.tap", "bool 열림 = ;")]).len(), 3);
+}
+
+#[test]
 fn a_repeated_or_late_limit_is_named() {
     let story = |head: &str| messages(&format!("bool 떠남 = false; start 메가톤; stage 메가톤 {{ rule 이별 {head} {{ 떠남 = true; }} }} ending 끝 when 떠남;"));
     assert_eq!(story("limit 1 limit 2"), ["`limit` is given twice"]);

@@ -220,7 +220,12 @@ fn report(diagnostics: &[Diagnostic], map: &SourceMap) {
 
 // The search needs the other half of the memory.
 fn load(path: &Path, map: &mut SourceMap) -> Result<Option<Model>, Vec<Diagnostic>> {
-    let loaded = load::load(path, map, &load::Disk).map_err(|d| vec![d])?;
+    let mut loaded = load::load(path, map, &load::Disk).map_err(|d| vec![d])?;
+    // Names are only looked up in a story that was read whole.
+    if !loaded.errors.is_empty() {
+        return Err(std::mem::take(&mut loaded.errors));
+    }
+
     let room = if cfg!(test) { 64 << 20 } else { memory::available() / 2 };
     ground::ground(&loaded, &index::Index::new(&loaded), room, &AtomicBool::new(false))
 }

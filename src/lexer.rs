@@ -73,8 +73,9 @@ fn text(source: &str, at: usize, interpolated: bool) -> Result<(String, usize), 
 }
 
 // `base` shifts every span so all files share one offset space.
-pub fn tokenize(source: &str, base: usize) -> Result<Vec<Token>, Diagnostic> {
-    let mut out = Vec::new();
+// What cannot be read is reported and left out.
+pub fn tokenize(source: &str, base: usize) -> (Vec<Token>, Vec<Diagnostic>) {
+    let (mut out, mut errors) = (Vec::new(), Vec::new());
     let mut i = 0;
     // Whether this is inside the `{ }` of an interpolated string.
     let mut inside = false;
@@ -94,7 +95,8 @@ pub fn tokenize(source: &str, base: usize) -> Result<Vec<Token>, Diagnostic> {
 
         if let Some(body) = rest.strip_prefix("/*") {
             let Some(end) = body.find("*/") else {
-                return Err(Diagnostic::error("unterminated comment", at..at + 2, "comment starts here"));
+                errors.push(Diagnostic::error("unterminated comment", at..at + 2, "comment starts here"));
+                break;
             };
 
             i += end + 4;
@@ -106,7 +108,19 @@ pub fn tokenize(source: &str, base: usize) -> Result<Vec<Token>, Diagnostic> {
             let symbol = if opens { OPEN_TEXT } else { "}" };
             out.push(Token { kind: TokenKind::Symbol(symbol), span: at..at + symbol.len() });
             i += symbol.len();
-            let (piece, length) = text(&source[i..], base + i, true)?;
+            let (piece, length) = match text(&source[i..], base + i, true) {
+                Ok(read) => read,
+                // The string is taken to end with its line.
+                Err(error) => {
+                    errors.push(error);
+                    let length = line(&source[i..]);
+                    out.push(Token { kind: TokenKind::Text(String::new()), span: base + i..base + i + length });
+                    out.push(Token { kind: TokenKind::Symbol(CLOSE_TEXT), span: base + i + length..base + i + length });
+                    inside = false;
+                    i += length;
+                    continue;
+                }
+            };
             out.push(Token { kind: TokenKind::Text(piece), span: base + i..base + i + length });
             i += length;
             inside = source[i..].starts_with('{');
@@ -116,25 +130,31 @@ pub fn tokenize(source: &str, base: usize) -> Result<Vec<Token>, Diagnostic> {
         }
 
         let (kind, length) = if c == '"' {
-            let (text, length) = text(&rest[1..], at + 1, false)?;
-            (TokenKind::Quoted(text), length + 2)
+            match text(&rest[1..], at + 1, false) {
+                Ok((text, length)) => (TokenKind::Quoted(text), length + 2),
+                Err(error) => {
+                    errors.push(error);
+                    (TokenKind::Quoted(String::new()), line(rest))
+                }
+            }
         } else if c.is_ascii_digit() {
             // Takes in letters too, so `0x10` and `1_000` are one wrong number and not a number and a name.
             let length = rest.find(|ch: char| !unicode_ident::is_xid_continue(ch)).unwrap_or(rest.len());
             let text = &rest[..length];
             // Many languages read a leading 0 as octal.
-            if !text.bytes().all(|b| b.is_ascii_digit()) || (text.len() > 1 && text.starts_with('0')) {
-                return Err(Diagnostic::error(format!("invalid number `{text}`"), at..at + length, "here").note("write a number in plain decimal digits, such as `1000`"));
-            }
+            let plain = text.bytes().all(|b| b.is_ascii_digit()) && (text.len() == 1 || !text.starts_with('0'));
 
             // The lowest `int` is a `-` and a number that is one too large on its own.
             let negative = matches!(out.last(), Some(Token { kind: TokenKind::Symbol("-"), .. }));
             let fits = |n: &i64| INT.contains(n) || (negative && -n == *INT.start());
-            let Some(n) = text.parse::<i64>().ok().filter(fits) else {
-                return Err(Diagnostic::error("number is too large", at..at + length, "here").note(INT_NOTE));
-            };
+            let number = text.parse::<i64>().ok().filter(fits);
+            if !plain {
+                errors.push(Diagnostic::error(format!("invalid number `{text}`"), at..at + length, "here").note("write a number in plain decimal digits, such as `1000`"));
+            } else if number.is_none() {
+                errors.push(Diagnostic::error("number is too large", at..at + length, "here").note(INT_NOTE));
+            }
 
-            (TokenKind::Integer(n), length)
+            (TokenKind::Integer(number.unwrap_or(0)), length)
         } else if c == '_' || unicode_ident::is_xid_start(c) {
             // Names follow the same Unicode rule as Rust and Python identifiers, so Hangul works.
             let length = rest.find(|ch: char| !unicode_ident::is_xid_continue(ch)).unwrap_or(rest.len());
@@ -142,13 +162,20 @@ pub fn tokenize(source: &str, base: usize) -> Result<Vec<Token>, Diagnostic> {
         } else if let Some(symbol) = SYMBOLS.iter().find(|s| rest.starts_with(**s)) {
             (TokenKind::Symbol(symbol), symbol.len())
         } else {
-            return Err(Diagnostic::error(format!("unexpected character `{c}`"), at..at + c.len_utf8(), "here"));
+            errors.push(Diagnostic::error(format!("unexpected character `{c}`"), at..at + c.len_utf8(), "here"));
+            i += c.len_utf8();
+            continue;
         };
 
         out.push(Token { kind, span: at..at + length });
         i += length;
     }
 
-    out.push(Token { kind: TokenKind::End, span: base + source.len()..base + source.len() });
-    Ok(out)
+    out.push(Token { kind: TokenKind::End, span: base + i..base + i });
+    (out, errors)
+}
+
+// How long the rest of this line is.
+fn line(rest: &str) -> usize {
+    rest.find('\n').unwrap_or(rest.len())
 }

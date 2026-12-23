@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::diagnostic::{Diagnostic, SourceMap};
 use crate::syntax::{self, Item, ItemKind, MATH, Span, Tree};
-use crate::{lexer, parse};
+use crate::parse;
 
 // One file: its name is the name of the module.
 pub struct Module {
@@ -24,6 +24,8 @@ pub struct Loaded {
     pub order: Vec<usize>,
     pub tree: Tree,
     pub keywords: Vec<Span>,
+    // What cannot be read; everything else is there.
+    pub errors: Vec<Diagnostic>,
 }
 
 impl Loaded {
@@ -59,8 +61,9 @@ pub fn without_mark(text: &str) -> &str {
 }
 
 // Reads a root file and every file it uses, directly or through another; files may use each other.
+// Only a root file that is not there is an error at once.
 pub fn load(root: &Path, map: &mut SourceMap, files: &dyn Files) -> Result<Loaded, Diagnostic> {
-    let mut loaded = Loaded { modules: Vec::new(), order: Vec::new(), tree: Tree::default(), keywords: Vec::new() };
+    let mut loaded = Loaded { modules: Vec::new(), order: Vec::new(), tree: Tree::default(), keywords: Vec::new(), errors: Vec::new() };
     let mut known: HashMap<PathBuf, usize> = HashMap::new();
     // The files on the way from the root, each with the `import` declarations that are left.
     let mut open: Vec<(usize, std::vec::IntoIter<(syntax::Path, PathBuf)>)> = Vec::new();
@@ -71,40 +74,54 @@ pub fn load(root: &Path, map: &mut SourceMap, files: &dyn Files) -> Result<Loade
             let canonical = files.canonical(&path);
             let found = known.get(&canonical).copied();
             let module = found.unwrap_or(loaded.modules.len());
-            let mut span = 0..0;
+            let (mut span, mut uses) = (0..0, None);
             if let Some((user, import)) = by {
                 span = import.span();
                 if user == module {
-                    return Err(Diagnostic::error(format!("`{}` uses itself", import.name.text), span, "here"));
+                    loaded.errors.push(Diagnostic::error(format!("`{}` uses itself", import.name.text), span, "here"));
+                    continue;
                 }
 
+                uses = Some((user, import));
+            }
+
+            // The file of an `import` is read first, because it may not be there.
+            let raw = if found.is_none() {
+                match files.read(&path) {
+                    Ok(raw) => Some(raw),
+                    Err(error) => {
+                        let unread = Diagnostic::error(format!("cannot read `{}`: {error}", path.display()), span, "here");
+                        // Only an `import` has a place in a file.
+                        if uses.is_none() {
+                            return Err(unread);
+                        }
+
+                        let start = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+                        loaded.errors.push(unread.note(format!("an `import` starts at the folder of the file that is checked, `{}`", start.display())));
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
+            if let Some((user, import)) = uses {
                 let uses = &mut loaded.modules[user].uses;
                 if !uses.iter().any(|(_, known)| *known == module) {
                     uses.push((import, module));
                 }
             }
 
-            if found.is_none() {
-                let raw = files.read(&path).map_err(|error| {
-                    let unread = Diagnostic::error(format!("cannot read `{}`: {error}", path.display()), span.clone(), "here");
-                    // Only an `import` has a place in a file.
-                    if span.is_empty() {
-                        return unread;
-                    }
-
-                    let start = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
-                    unread.note(format!("an `import` starts at the folder of the file that is checked, `{}`", start.display()))
-                })?;
+            if let Some(raw) = raw {
                 known.insert(canonical, module);
                 let text = without_mark(&raw).to_string();
                 let base = map.add(&path, text.clone());
-                let (items, keywords) = parse::parse(lexer::tokenize(&text, base)?, &mut loaded.tree)?;
+                let parse::Parsed { items, keywords, errors } = parse::parse(&text, base, &mut loaded.tree);
                 loaded.keywords.extend(keywords);
-                if let Some(import) = imports(&items).find(|import| import.name.text == MATH) {
-                    return Err(Diagnostic::error("`math` is the built-in module, so no file can have its name", import.span(), "rename the file"));
-                }
-
-                let used: Vec<(syntax::Path, PathBuf)> = imports(&items).map(|import| (import.clone(), folder.join(file_of(import)))).collect();
+                loaded.errors.extend(errors);
+                let (built_in, own): (Vec<&syntax::Path>, Vec<&syntax::Path>) = imports(&items).partition(|import| import.name.text == MATH);
+                loaded.errors.extend(built_in.iter().map(|import| Diagnostic::error("`math` is the built-in module, so no file can have its name", import.span(), "rename the file")));
+                let used: Vec<(syntax::Path, PathBuf)> = own.into_iter().map(|import| (import.clone(), folder.join(file_of(import)))).collect();
                 let name = path.file_stem().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
                 loaded.modules.push(Module { name, base, items, uses: Vec::new() });
                 open.push((module, used.into_iter()));
@@ -151,15 +168,7 @@ pub struct Outline {
     pub starts: bool,
 }
 
-// Empty if the file does not parse.
 pub fn outline(text: &str) -> Outline {
-    let Ok(tokens) = lexer::tokenize(without_mark(text), 0) else {
-        return Outline::default();
-    };
-
-    let Ok((items, _)) = parse::parse(tokens, &mut Tree::default()) else {
-        return Outline::default();
-    };
-
+    let items = parse::parse(without_mark(text), 0, &mut Tree::default()).items;
     Outline { uses: imports(&items).map(file_of).collect(), starts: items.iter().any(|item| matches!(item.kind, ItemKind::Start(_))) }
 }
