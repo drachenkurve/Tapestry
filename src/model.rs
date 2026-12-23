@@ -219,6 +219,8 @@ impl Code {
 pub enum Part {
     Text(String),
     Value(Code, ValueKind),
+    // The name of the stage the play is in.
+    Stage,
 }
 
 // One step of a grounded effect.
@@ -243,6 +245,8 @@ pub enum ValueKind {
     Int,
     // Index into `Model::enums`.
     Enum(usize),
+    // The number of a stage, only where `print` shows it.
+    Stage,
 }
 
 #[derive(Debug, Clone)]
@@ -574,6 +578,7 @@ impl Model {
                 match part {
                     Part::Text(text) => line += text,
                     Part::Value(code, kind) => line += &self.format(*kind, code.value(state)?),
+                    Part::Stage => line += &self.format(ValueKind::Stage, state[0]),
                 }
             }
 
@@ -588,6 +593,7 @@ impl Model {
             ValueKind::Bool => (value == 1).to_string(),
             ValueKind::Int => value.to_string(),
             ValueKind::Enum(enumeration) => self.enums[enumeration][value as usize].clone(),
+            ValueKind::Stage => self.stages[value as usize].name.clone(),
         }
     }
 

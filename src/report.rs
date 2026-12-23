@@ -29,12 +29,14 @@ impl Report {
         model.apply_into(changes, &mut state.clone(), &mut |at, parts, state| {
             let print = self.prints.entry((ending, at)).or_insert_with(|| vec![BTreeMap::new(); parts.len()]);
             for (part, all) in parts.iter().zip(print) {
-                if let Part::Value(code, kind) = part {
-                    let value = code.value(state)?;
-                    let shown = all.entry(if *kind == ValueKind::Int { 0 } else { value }).or_default();
-                    let (least, most) = shown.range.unwrap_or((value, value));
-                    *shown = Shown { count: shown.count + 1, sum: shown.sum + i128::from(value), range: Some((least.min(value), most.max(value))) };
-                }
+                let (value, kind) = match part {
+                    Part::Text(_) => continue,
+                    Part::Value(code, kind) => (code.value(state)?, *kind),
+                    Part::Stage => (state[0], ValueKind::Stage),
+                };
+                let shown = all.entry(if kind == ValueKind::Int { 0 } else { value }).or_default();
+                let (least, most) = shown.range.unwrap_or((value, value));
+                *shown = Shown { count: shown.count + 1, sum: shown.sum + i128::from(value), range: Some((least.min(value), most.max(value))) };
             }
 
             Ok(())
@@ -92,6 +94,7 @@ impl Report {
             let shown = parts.iter().zip(print).map(|(part, all)| match part {
                 Part::Text(text) => text.clone(),
                 Part::Value(_, kind) => show(*kind, all),
+                Part::Stage => show(ValueKind::Stage, all),
             });
             shown.collect()
         };

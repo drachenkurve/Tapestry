@@ -675,6 +675,20 @@ fn a_claim_names_one_instance_of_a_rule() {
 }
 
 #[test]
+fn print_shows_the_stage() {
+    let source = "bool 떠남 = false; start 메가톤;
+        stage 메가톤 { rule 이별 limit 1 { print($\"{stage}에서\"); 떠남 = true; stage = 황무지; } rule 남기 limit 1 { 떠남 = false; } }
+        stage 황무지 { }
+        ending 끝 when 떠남 == 떠남 { print($\"{stage}\"); }";
+    let (diagnostics, summary) = run(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(summary.unwrap().prints, [["황무지"]]);
+    let (diagnostics, _) = run(&format!("{source} assert 남음 always(!떠남);"));
+    assert!(diagnostics[0].notes.iter().any(|note| note.ends_with("메가톤.이별 (\"메가톤에서\")")), "{:?}", diagnostics[0].notes);
+    assert_eq!(messages(&source.replace("{stage}에서", "{stage == 메가톤}")), Vec::<String>::new());
+}
+
+#[test]
 fn stuck_on_range_is_not_an_endless_loop() {
     let source = "
         int[0, 3] 방사능 = 2;

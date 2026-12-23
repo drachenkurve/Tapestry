@@ -730,6 +730,7 @@ impl<'a> Grounder<'a> {
             ValueKind::Bool => "a bool".to_string(),
             ValueKind::Int => "an int".to_string(),
             ValueKind::Enum(enumeration) => format!("a `{}`", self.enumerations[enumeration].name),
+            ValueKind::Stage => "a stage".to_string(),
         }
     }
 
@@ -1851,6 +1852,7 @@ impl<'a> Grounder<'a> {
                 Statement::Print(pieces) => {
                     let parts = pieces.iter().filter_map(|piece| match piece {
                         Piece::Text(text) => Some(Part::Text(text.clone())),
+                        Piece::Value(value) if self.name_of(*value).is_some_and(Reference::is_stage) => Some(Part::Stage),
                         Piece::Value(value) => {
                             let kind = self.kind(*value, &bindings)?;
                             Some(Part::Value(self.value(*value, kind, &bindings), kind))
@@ -1993,7 +1995,7 @@ fn written(expression: usize, kind: ValueKind, bindings: Bindings<'_>) -> Task<'
     match kind {
         ValueKind::Bool => Task::Condition(expression, bindings, false),
         ValueKind::Int => Task::Number(expression, bindings, 1),
-        ValueKind::Enum(_) => Task::Value(expression, bindings, 1),
+        ValueKind::Enum(_) | ValueKind::Stage => Task::Value(expression, bindings, 1),
     }
 }
 
