@@ -430,12 +430,12 @@ fn a_panic_on_a_search_thread_ends_the_search() {
     let model = model(source).1.unwrap();
     let (mask, forgotten) = (vec![false; model.variables.len()], vec![store::Bits::default(); model.stages.len()]);
     for at in [0, 1, 500, 999] {
-        let search = search::Search { mask: &mask, forgotten: &forgotten, limit: search::STATE_LIMIT, threads: 4, profile: false, stop: &|| false };
+        let search = search::Search { mask: &mask, forgotten: &forgotten, limit: search::STATE_LIMIT, threads: 4, profile: false, stop: &|_| false };
         let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| search::explore(&model, &search, || Fails(at)).0.states.len()));
         assert!(found.is_err(), "state {at}: {found:?}");
     }
 
-    let search = search::Search { mask: &mask, forgotten: &forgotten, limit: search::STATE_LIMIT, threads: 4, profile: false, stop: &|| false };
+    let search = search::Search { mask: &mask, forgotten: &forgotten, limit: search::STATE_LIMIT, threads: 4, profile: false, stop: &|_| false };
     assert_eq!(search::explore(&model, &search, || Fails(usize::MAX)).0.states.len(), 1000);
 }
 

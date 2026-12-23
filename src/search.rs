@@ -47,7 +47,7 @@ impl Graph {
     }
 }
 
-pub type Stop<'a> = dyn Fn() -> bool + Sync + 'a;
+pub type Stop<'a> = dyn Fn(usize) -> bool + Sync + 'a;
 
 // How to search: what to leave out, and when to give up.
 pub struct Search<'a> {
@@ -478,7 +478,7 @@ fn too_many(graph: &Graph, new: usize, limit: usize) -> Option<String> {
 
 // Why a search cannot go on, if it cannot.
 fn stop(graph: &Graph, search: &Search, all_real: bool, edges: usize) -> Option<String> {
-    if (search.stop)() {
+    if (search.stop)(graph.states.len()) {
         return Some("the search was called off".to_string());
     }
 

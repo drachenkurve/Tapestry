@@ -19,10 +19,10 @@ mod syntax;
 #[cfg(test)]
 mod tests;
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use diagnostic::{Diagnostic, SourceMap};
@@ -120,7 +120,22 @@ fn main() -> ExitCode {
 
     if arguments.command == "check" {
         let loaded = started.elapsed();
-        let (diagnostics, summary) = check::check(&model, arguments.threads, search::STATE_LIMIT, arguments.profile);
+        // The second in which whoever watches was last told how far a long search is.
+        let (watched, told) = (std::io::stderr().is_terminal(), AtomicU64::new(0));
+        let tell = |states: usize| {
+            let seconds = started.elapsed().as_secs();
+            if watched && states > 0 && told.fetch_max(seconds, Ordering::Relaxed) < seconds {
+                complain(&format!("\r{:<60}", format!("searching: {states} states, {seconds} s")));
+            }
+
+            false
+        };
+        let checked = check::check_until(&model, arguments.threads, search::STATE_LIMIT, arguments.profile, &tell);
+        let (diagnostics, summary) = checked.unwrap_or_else(|| unreachable!("nobody calls it off"));
+        if told.load(Ordering::Relaxed) > 0 {
+            complain(&format!("\r{:<60}\r", ""));
+        }
+
         report(&diagnostics, &map);
         if let Some(profile) = &summary.profile {
             complain(&format!("profile:\n{:8.2} s  reading the story\n{profile}", loaded.as_secs_f64()));

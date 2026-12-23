@@ -29,7 +29,7 @@ tapestry lsp
 | `dot` | prints the state graph for GraphViz; endings are double circles, dead ends red |
 | `lsp` | the language server that the editor extension runs |
 
-`check` uses every processor. The result is the same for any number of threads.
+`check` uses every processor, and in a terminal it shows every second how many states a long search has found. The result is the same for any number of threads.
 `--profile` also shows on stderr where the time went: each phase of the search, and the most costly rules and asserts.
 The phases are measured; what is inside them is estimated from a sample of the states after the search.
 
@@ -426,7 +426,7 @@ Every independent flag doubles the states, the time and the memory.
 
 | | Limit |
 | --- | --- |
-| States | 2^31 - 1 (2,147,483,647) |
+| States | 2^31 - 1 |
 | Steps between states | 2^61 - 1 |
 | Memory | the search stops when free memory runs short |
 

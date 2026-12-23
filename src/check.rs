@@ -365,8 +365,9 @@ fn path(graph: &Graph, mut at: usize) -> (usize, Vec<usize>) {
 // CEGAR: search first without the rule counters that only their own `limit` reads.
 // Every finding the abstract search makes is replayed with real counters; a replay that fails brings the counters it needed back.
 // Once nothing is masked, the search is the plain one, so the answer is always the same as without abstraction.
+#[cfg(test)]
 pub fn check(model: &Model, threads: usize, limit: usize, profile: bool) -> (Vec<Diagnostic>, Summary) {
-    check_until(model, threads, limit, profile, &|| false).unwrap_or_else(|| unreachable!("nobody calls it off"))
+    check_until(model, threads, limit, profile, &|_| false).unwrap_or_else(|| unreachable!("nobody calls it off"))
 }
 
 // After this many searches, each one brings back twice as many counters more, so there are never many.
@@ -384,7 +385,7 @@ pub fn check_until(model: &Model, threads: usize, limit: usize, profile: bool, s
         let search = Search { mask: &mask, forgotten: &forgotten, limit, threads, profile, stop };
         let started = Instant::now();
         let result = check_masked(model, &slimmed, &search, &owners);
-        if stop() {
+        if stop(0) {
             return None;
         }
 
@@ -417,7 +418,7 @@ pub fn check_until(model: &Model, threads: usize, limit: usize, profile: bool, s
 #[cfg(test)]
 pub fn check_unmasked(model: &Model) -> (Vec<Diagnostic>, Summary) {
     let nothing = vec![false; model.variables.len()];
-    let search = Search { mask: &nothing, forgotten: &vec![Bits::default(); model.stages.len()], limit: crate::search::STATE_LIMIT, threads: 1, profile: false, stop: &|| false };
+    let search = Search { mask: &nothing, forgotten: &vec![Bits::default(); model.stages.len()], limit: crate::search::STATE_LIMIT, threads: 1, profile: false, stop: &|_| false };
     check_masked(model, model, &search, &vec![None; model.variables.len()]).unwrap_or_else(|_| unreachable!("nothing is masked"))
 }
 

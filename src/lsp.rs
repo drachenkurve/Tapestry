@@ -618,7 +618,7 @@ impl Server {
             let work = Work(stop.clone());
             let (events, turns) = (self.events.clone(), self.turns.clone());
             let search = move || {
-                let pass = || {
+                let pass = |_| {
                     turns.give();
                     turns.take();
                     stop.load(Ordering::Relaxed)
