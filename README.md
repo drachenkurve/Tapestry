@@ -442,7 +442,7 @@ Every independent flag doubles the states, the time and the memory.
 
 On most PCs memory runs short before either of the two numbers.
 
-A story whose parameters would fill more than half of the free memory is reported before the search.
+A story with too many parameters to fit in memory is reported before the search.
 
 ## Editor support
 
