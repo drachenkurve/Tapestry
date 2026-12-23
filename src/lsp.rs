@@ -25,7 +25,7 @@ use crate::search;
 use crate::syntax::{STAGE, Span};
 
 pub const KEYWORDS: [&str; 36] = [
-    "import", "export", "enum", "bool", "int", "const", "start", "stage", "rule", "default", "offer", "limit", "weight", "when", "clamp", "ending", "assert",
+    "import", "export", "enum", "bool", "int", "const", "start", "stage", "rule", "fallback", "optional", "limit", "weight", "when", "clamp", "ending", "assert",
     "checkpoint", "all", "any", "count", "sum", "min", "max", "math", "if", "else", "foreach", "print", "return", "true", "false", "always", "sometimes",
     "reaches", "fires",
 ];

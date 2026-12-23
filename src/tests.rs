@@ -124,7 +124,7 @@ fn what_is_settled_is_left_out_of_the_search_only() {
             rule 끊기 when 1 == 2 { 다리_끊김 = true; }
             rule 닫기(상점 x) when 다리_끊김 { 폐업[x] = true; }
             rule 거래(상점 x) when 캡 < 5 && !폐업[x] { 캡 += 1; if (단골임(x) && 다리_끊김) { 캡 = 0; } else { 소문 = true; } }
-            default rule 떠나기 { stage = 끝; }
+            fallback rule 떠나기 { stage = 끝; }
         }
         stage 끝 { }
         ending 부자 when 캡 == 5;
@@ -146,7 +146,7 @@ fn what_is_settled_is_left_out_of_the_search_only() {
 
 #[test]
 fn a_profile_names_rules_and_asserts_and_changes_nothing() {
-    let source = "int[0, 3] caps = 0;\nstart town;\nstage town {\n    rule work limit 3 { caps += 1; }\n    default rule rest { stage = end; }\n}\nstage end { }\nending done when stage == end;\nassert poor always(caps <= 3);";
+    let source = "int[0, 3] caps = 0;\nstart town;\nstage town {\n    rule work limit 3 { caps += 1; }\n    fallback rule rest { stage = end; }\n}\nstage end { }\nending done when stage == end;\nassert poor always(caps <= 3);";
     let model = model(source).1.unwrap();
     let (plain, plain_summary) = check::check(&model, 4, search::STATE_LIMIT, false);
     let (profiled, summary) = check::check(&model, 4, search::STATE_LIMIT, true);
@@ -327,7 +327,7 @@ fn keywords_are_contextual() {
                 not = false;
             }
 
-            default rule fallback when times[rule] == 0 { stage = end; }
+            fallback rule fallback when times[rule] == 0 { stage = end; }
         }
 
         stage end {
@@ -426,14 +426,14 @@ fn every_syntax_error_is_reported_at_once() {
         "expected a value, found `}`",
         "invalid number `09`",
         "unexpected character `@`",
-        "expected `rule`, `default rule`, `offer rule` or `}`, found `규칙`",
+        "expected `rule`, `fallback rule`, `optional rule` or `}`, found `규칙`",
         "expected a value, found `;`",
         "expected a value, found `)`",
     ]);
 
     // One missing brace is one mistake.
     let open = "start 메가톤; stage 메가톤 { rule 줍기 { 캡 += 1; } stage 볼트 { rule 쉬기 { 캡 = 1; } } ending 끝;";
-    assert_eq!(messages(open), ["expected `rule`, `default rule`, `offer rule` or `}`, found `stage`"]);
+    assert_eq!(messages(open), ["expected `rule`, `fallback rule`, `optional rule` or `}`, found `stage`"]);
     assert_eq!(messages("start 메가톤; stage 메가톤 { rule 줍기 { 캡 = 1; rule 쉬기 { } } ending 끝;"), ["expected `}`, found `rule`"]);
     assert_eq!(messages("start 메가톤; stage 메가톤 { rule 줍기 { 캡 = 1;"), ["expected `}`, found end of file"]);
     assert_eq!(messages("start 메가톤; } stage 메가톤 { } ending 끝"), ["expected a declaration, found `}`", "expected `;`, found end of file"]);
@@ -950,7 +950,7 @@ fn asserts_combine_search_results() {
         start 텐페니_타워;
         stage 텐페니_타워 {
             rule 텐페니_처형 when !텐페니_사망 { 텐페니_사망 = true; }
-            default rule 체납 limit 1 when 캡 > 5 { 캡 = 0; }
+            fallback rule 체납 limit 1 when 캡 > 5 { 캡 = 0; }
         }
 
         ending 처형 when 텐페니_사망;
@@ -1007,7 +1007,7 @@ fn fallback_rule_moves_on_when_the_stage_is_done() {
         start 볼트101;
         stage 볼트101 {
             rule 문_열기 when 남은_문 > 0 { 남은_문 -= 1; }
-            default rule 탈출 { stage = 황무지; }
+            fallback rule 탈출 { stage = 황무지; }
         }
 
         stage 황무지 {
@@ -1255,7 +1255,7 @@ fn random_runs_are_reproducible() {
 #[test]
 fn a_failure_shows_only_what_changed() {
     let source = "enum 동료 { 도그미트, 포크스, 카론 } bool 떠남[동료] = false; int[0, 9] 캡 = 0; int[0, 9] 물 = 3; start 메가톤;
-        stage 메가톤 { rule 줍기 when 캡 < 3 { 캡 += 1; } default rule 이별 when !떠남[카론] { 떠남[도그미트] = true; 떠남[카론] = true; } }
+        stage 메가톤 { rule 줍기 when 캡 < 3 { 캡 += 1; } fallback rule 이별 when !떠남[카론] { 떠남[도그미트] = true; 떠남[카론] = true; } }
         ending 끝 when 물 > 3;";
     let (diagnostics, _) = run(source);
     assert_eq!(diagnostics[0].notes, ["trace: start `메가톤` -> 메가톤.줍기 x3 -> 메가톤.이별", "state: stage `메가톤`, 떠남[{도그미트, 카론}] = true, 캡 = 3 (the rest as at the start)"]);
@@ -1382,7 +1382,7 @@ fn stage_conditions_test_the_current_stage() {
         int[0, 9] 캡 = 0;
         start 볼트101;
         stage 볼트101 {
-            default rule 탈출 { stage = 황무지; }
+            fallback rule 탈출 { stage = 황무지; }
         }
 
         stage 황무지 {
@@ -1406,8 +1406,8 @@ fn conditional_effects_pick_a_branch() {
         bool 정산 = false;
         start 메가톤;
         stage 메가톤 {
-            offer rule 약탈 { 캡 += 5; }
-            default rule 집세 when !정산 {
+            optional rule 약탈 { 캡 += 5; }
+            fallback rule 집세 when !정산 {
                 정산 = true;
                 if (캡 >= 3) { 캡 -= 3; } else { 빚짐 = true; }
             }
@@ -1427,7 +1427,7 @@ fn offers_can_be_accepted_or_declined_once() {
         int[0, 9] 캡 = 0;
         start 파라다이스_폴스;
         stage 파라다이스_폴스 {
-            offer rule 노예상과_거래 { 캡 += 5; }
+            optional rule 노예상과_거래 { 캡 += 5; }
         }
 
         ending 거래함 when 캡 == 5;
@@ -1629,7 +1629,7 @@ fn statements_branch_and_assign_conditions() {
         bool 가난 = false;
         start 메가톤;
         stage 메가톤 {
-            default rule 정산 {
+            fallback rule 정산 {
                 if (캡 >= 8) { 부자 = true; } else if (캡 >= 4) { 캡 += 1; } else { 가난 = true; }
                 가난 = 캡 < 5 && !부자;
                 stage = 끝;
@@ -1792,7 +1792,7 @@ fn abstraction_drops_counters_that_change_nothing() {
         stage 낮 {
             rule 고물 when 시간 < 3 { 시간 += 1; }
             rule 거래(상점 x) limit 1 when 시간 < 3 { 시간 += 1; }
-            default rule 저녁 { stage = 밤; }
+            fallback rule 저녁 { stage = 밤; }
         }
 
         stage 밤 { }
@@ -1944,7 +1944,7 @@ fn declining_an_offer_is_not_firing_it() {
     let source = "
         int[0, 1] 캡 = 1;
         start 메가톤;
-        stage 메가톤 { offer rule 거래 { 캡 += 1; } }
+        stage 메가톤 { optional rule 거래 { 캡 += 1; } }
         ending 끝 when 캡 == 1;
         assert 거래는_없다 !fires(거래) && always(캡 == 1);
     ";
@@ -2127,7 +2127,7 @@ fn stored_states_come_back_unchanged() {
     }
 }
 
-// A small random story: limits, defaults, offers, a parameterized rule, `if`, a checkpoint and asserts.
+// A small random story: limits, fallback and optional rules, a parameterized rule, `if`, a checkpoint and asserts.
 fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
     let mut pick = |n: u64| random(n) as usize;
     let numbers = ["a", "b"];
@@ -2156,13 +2156,13 @@ fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
         for rule in 0..pick(4) + 2 {
             let name = format!("r{stage}_{rule}");
             let kind = match pick(8) {
-                0 => "default ",
-                1 => "offer ",
+                0 => "fallback ",
+                1 => "optional ",
                 _ => "",
             };
 
             let parameter = kind.is_empty() && pick(5) == 0;
-            let limit = kind != "offer " && pick(2) == 0;
+            let limit = kind != "optional " && pick(2) == 0;
             let mut head = format!("    {kind}rule {name}{}", if parameter { "(상점 x)" } else { "" });
             if limit {
                 head += &format!(" limit {}", pick(3) + 1);
@@ -2386,7 +2386,7 @@ fn what_a_later_stage_reads_is_kept_around_loops_too() {
     let source = "bool 열쇠 = false; start 메가톤;
         stage 메가톤 { rule 줍기 when !열쇠 { 열쇠 = true; } rule 나가기 { stage = 황무지; } }
         stage 황무지 { rule 돌아가기 { stage = 메가톤; } rule 들어가기 { stage = 볼트; } }
-        stage 볼트 { rule 열기 when 열쇠 { stage = 안; } default rule 포기 { stage = 황무지; } }
+        stage 볼트 { rule 열기 when 열쇠 { stage = 안; } fallback rule 포기 { stage = 황무지; } }
         stage 안 { }
         ending 끝 when stage == 안;";
     assert_eq!(messages(source), Vec::<String>::new());
@@ -2395,9 +2395,9 @@ fn what_a_later_stage_reads_is_kept_around_loops_too() {
 // More rules than a hint names: the estimate still has to find the ones that split the states the most.
 #[test]
 fn the_costliest_of_many_counters_are_found() {
-    let offers: String = (0..18).map(|i| format!(" offer rule 제안{i} when 단계 == {i} {{ 단계 += 1; }}")).collect();
+    let offers: String = (0..18).map(|i| format!(" optional rule 제안{i} when 단계 == {i} {{ 단계 += 1; }}")).collect();
     let source = format!("int[0, 18] 단계 = 0; int[0, 15] 물 = 0; start 메가톤; stage 메가톤 {{
-        offer rule 큰_제안(상점 x) {{ }} rule 마시기 {{ 물 = 0; }} rule 뜨기 when 물 < 15 {{ 물 += 1; }} {offers}
+        optional rule 큰_제안(상점 x) {{ }} rule 마시기 {{ 물 = 0; }} rule 뜨기 when 물 < 15 {{ 물 += 1; }} {offers}
         }} enum 상점 {{ {} }} ending 끝 when 물 == 0;", (0..5).map(|i| format!("상점{i}")).collect::<Vec<_>>().join(", "));
     let (_, result) = model(&source);
     let (diagnostics, _) = check::check(&result.unwrap(), 4, search::STATE_LIMIT, false);

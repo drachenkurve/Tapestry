@@ -249,7 +249,7 @@ struct SchemaEntry<'a> {
     types: Vec<usize>,
     // How often each grounded instance fired, for its `limit`.
     counters: HashMap<Vec<usize>, usize>,
-    // Whether an offer instance was accepted or declined.
+    // Whether an optional rule instance was accepted or declined.
     decided: HashMap<Vec<usize>, usize>,
     // The grounded rule of each instance.
     instances: HashMap<Vec<usize>, usize>,
@@ -1712,8 +1712,8 @@ impl<'a> Grounder<'a> {
                     continue;
                 };
 
-                if written.kind == RuleKind::Offer && written.limit.is_some() {
-                    self.errors.push(Diagnostic::error("an `offer rule` is decided once and takes no `limit`", written.name.span.clone(), "offer"));
+                if written.kind == RuleKind::Optional && written.limit.is_some() {
+                    self.errors.push(Diagnostic::error("an `optional rule` is decided once and takes no `limit`", written.name.span.clone(), "optional"));
                 }
 
                 let weight = self.rule_number(written.weight, "weight", 1).unwrap_or(1);
@@ -1726,7 +1726,7 @@ impl<'a> Grounder<'a> {
                         counters.insert(arguments.clone(), self.hidden(format!("limit({instance})"), i64::from(limit), &written.name.span));
                     }
 
-                    if written.kind == RuleKind::Offer {
+                    if written.kind == RuleKind::Optional {
                         decided.insert(arguments.clone(), self.hidden(format!("decided({instance})"), 1, &written.name.span));
                     }
                 }
@@ -1764,7 +1764,7 @@ impl<'a> Grounder<'a> {
                 let name = self.instance_name(&written.name.text, &arguments, "()");
                 if let Some(&decided) = self.schemas[schema].decided.get(&arguments) {
                     let decide = Change::Set { variable: decided, value: Code::new(vec![Op::AddConstant(1)]), span: written.name.span.clone() };
-                    // The test comes first, so that a decided offer never fails in its condition.
+                    // The test comes first, so that a decided one never fails in its condition.
                     let before = 2;
                     for op in &mut condition.steps {
                         if let Op::SkipIf(_, to) = op {
@@ -1780,14 +1780,14 @@ impl<'a> Grounder<'a> {
                     condition.steps.splice(0..0, [Op::TestVariable(decided as u32, Operator::Equal, 0), Op::SkipIf(false, end)]);
                     changes.push(decide.clone());
 
-                    // Declining has the same condition and only marks the offer as decided.
+                    // Declining has the same condition and only marks the rule as decided.
                     let declined = Rule { name: format!("{name}, declined"), schema, stage, condition: condition.clone(), limit: None, changes: vec![decide], weight, declines: true, watched: None };
                     self.stages[stage].rules.push(rules.len());
                     rules.push(declined);
                 }
 
                 let index = rules.len();
-                if written.kind == RuleKind::Default {
+                if written.kind == RuleKind::Fallback {
                     self.stages[stage].fallback.push(index);
                 } else {
                     self.stages[stage].rules.push(index);

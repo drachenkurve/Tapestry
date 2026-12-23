@@ -202,9 +202,9 @@ pub enum Statement {
 pub enum RuleKind {
     Normal,
     // Fires only when no ordinary rule of the stage applies.
-    Default,
+    Fallback,
     // A choice the player can also decline; either way it is decided once.
-    Offer,
+    Optional,
 }
 
 #[derive(Debug, Clone)]

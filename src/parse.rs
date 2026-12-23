@@ -212,7 +212,7 @@ impl Parser<'_> {
         match word {
             "all" | "any" | "count" | "sum" | "min" | "max" | "foreach" => self.is_binder_at(1),
             "if" | "print" | "always" | "sometimes" | "reaches" | "fires" => self.is_symbol_at(1, "("),
-            "default" | "offer" => self.is_word_at(1, "rule"),
+            "fallback" | "optional" => self.is_word_at(1, "rule"),
             "return" => !self.is_symbol_at(1, "[") && !self.is_symbol_at(1, ".") && !ASSIGNMENTS.iter().any(|(symbol, _)| self.is_symbol_at(1, symbol)),
             "const" => self.is_name_at(1),
             // The rest only appear where no name could: `rule`, `limit`, `weight`, `when` and `else`.
@@ -254,7 +254,7 @@ impl Parser<'_> {
     // Whether a declaration starts here, or a rule: nothing in a block looks like either.
     fn starts_another(&self) -> bool {
         let declares = ["import", "export", "enum", "start", "stage", "ending", "assert", "checkpoint"].iter().any(|word| self.is_word_at(0, word));
-        self.is_name_at(1) && (declares || self.is_word_at(0, "rule") || (self.is_word_at(1, "rule") && ["default", "offer"].iter().any(|word| self.is_word_at(0, word))))
+        self.is_name_at(1) && (declares || self.is_word_at(0, "rule") || (self.is_word_at(1, "rule") && ["fallback", "optional"].iter().any(|word| self.is_word_at(0, word))))
     }
 
     fn is_over(&self) -> bool {
@@ -532,7 +532,7 @@ impl Parser<'_> {
                     // Without its `}`, the stage ends where the next declaration starts.
                     let is_rule = self.is_word_at(0, "rule") || self.is_word_at(1, "rule");
                     if self.is_over() && !is_rule {
-                        let error = self.unexpected("`rule`, `default rule`, `offer rule` or `}`");
+                        let error = self.unexpected("`rule`, `fallback rule`, `optional rule` or `}`");
                         self.report(error);
                         break;
                     }
@@ -668,17 +668,17 @@ impl Parser<'_> {
         Ok(entries)
     }
 
-    // `rule name(T x) limit N weight N when condition { statements }`, with `default` or `offer` in front.
+    // `rule name(T x) limit N weight N when condition { statements }`, with `fallback` or `optional` in front.
     fn rule(&mut self) -> Result<Rule, Diagnostic> {
         let mut kind = RuleKind::Normal;
-        for (word, k) in [("default", RuleKind::Default), ("offer", RuleKind::Offer)] {
+        for (word, k) in [("fallback", RuleKind::Fallback), ("optional", RuleKind::Optional)] {
             if self.eat_keyword(word) {
                 kind = k;
             }
         }
 
         if !self.eat_keyword("rule") {
-            return Err(self.unexpected("`rule`, `default rule`, `offer rule` or `}`"));
+            return Err(self.unexpected("`rule`, `fallback rule`, `optional rule` or `}`"));
         }
 
         let name = self.name()?;

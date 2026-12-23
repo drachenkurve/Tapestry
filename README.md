@@ -118,13 +118,13 @@ stage megaton {
         foreach (companion z) { affinity[z] = 0; }
     }
 
-    offer rule slaver_deal { caps *= 2; }   // accept or decline, once
+    optional rule slaver_deal { caps *= 2; }   // accept or decline, once
     rule hire limit 1 when caps >= price[follower] {       // a value of an enum as an index and an argument
         caps -= price[follower];
         follower = other(follower);
     }
 
-    default rule pay_rent {                 // only when no other rule of the stage applies
+    fallback rule pay_rent {                // only when no other rule of the stage applies
         const int paid = math.min(caps, rent);     // fixed here, for the rest of the block
         caps -= paid;
         debt = with_interest(rent - paid);
@@ -168,7 +168,7 @@ ending other;                               // no condition: always matches
 | | flow | `stage`, `ending`, `checkpoint` |
 | | in a stage | `rule` |
 | | check | `assert` |
-| Specifiers | in front of a declaration | `export`, `const`, `clamp`, `default`, `offer` |
+| Specifiers | in front of a declaration | `export`, `const`, `clamp`, `fallback`, `optional` |
 | Clauses | after a rule or ending name | `when`, `limit`, `weight` |
 | Statements | change | `x = ...;`, `x += ...;` and the like, `stage = ...;` |
 | | flow | `if`, `else`, `foreach`, `return` |
@@ -212,8 +212,8 @@ An enum cannot be called `bool`, `int`, `clamp` or `const`, which stand where a 
 | `assert` | declaration | a claim about the search results, checked after the search |
 | `checkpoint` | declaration | an extra starting state, made by statements on the `start` state |
 | `rule` | stage body | a choice: an optional condition and a block of statements |
-| `default` | before `rule` | fires only when no ordinary rule of the stage applies |
-| `offer` | before `rule` | a choice the player can accept or decline, decided once |
+| `fallback` | before `rule` | fires only when no ordinary rule of the stage applies |
+| `optional` | before `rule` | a choice the player can accept or decline, decided once |
 | `limit` | rule head | fires at most N times |
 | `weight` | rule head | how likely `run` picks the rule (default 1) |
 | `when` | rule head, ending | the condition under which the rule fires or the ending matches |
@@ -257,7 +257,7 @@ initial     = expression | "{" entry { "," entry } [ "," ] "}" ;    (* the secon
 entry       = "[" path { "," path } "]" "=" expression ;
 parameters  = "(" parameter { "," parameter } ")" ;
 parameter   = type name ;    (* only a function takes "bool" or "int" *)
-rule        = [ "default" | "offer" ] "rule" name [ parameters ]
+rule        = [ "fallback" | "optional" ] "rule" name [ parameters ]
               { "limit" expression | "weight" expression } [ "when" expression ] block ;    (* each at most once *)
 
 block       = "{" { statement } "}" ;
@@ -366,12 +366,12 @@ What an ending prints is told apart until the end, so it can add states. What a 
 A rule is not a function that something calls: it is a choice the player may take.
 
 1. Every rule of the current stage whose condition holds is a choice.
-2. If there is none, the `default` rules are the choices.
+2. If there is none, the `fallback` rules are the choices.
 3. If there is none either, the play is over, and the first ending whose condition holds is reached.
 
 - A state is the current stage, every variable and the rule counters.
 - Statements run in order, also those after `stage = ...;`.
-- An `offer rule` is accepted or declined, once. Declining does not count as firing in `fires`.
+- An `optional rule` is accepted or declined, once. Declining does not count as firing in `fires`.
 - `limit` only holds a rule back, and its count cannot be read. To count, change a variable in the rule: `int[0, 4] boxes = 0;` and `boxes += 1;`. A fifth time is then an error with its trace, not a rule that silently stops.
 - An `int` outside its range is an error, unless it is `clamp`: then it stops at the bound.
 

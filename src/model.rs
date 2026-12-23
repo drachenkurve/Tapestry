@@ -253,7 +253,7 @@ pub enum ValueKind {
 pub struct Variable {
     pub name: String,
     pub kind: ValueKind,
-    // Rule counters and offer decisions the grounder adds; never shown.
+    // Rule counters and the decisions of optional rules the grounder adds; never shown.
     pub hidden: bool,
     pub min: i64,
     pub max: i64,
@@ -291,7 +291,7 @@ pub struct Rule {
     pub limit: Option<(usize, i64)>,
     pub changes: Vec<Change>,
     pub weight: u32,
-    // The choice that turns an offer down, which does not count as the offer firing.
+    // The choice that turns an optional rule down, which does not count as firing.
     pub declines: bool,
     // Its place in `Model::watched`, if an assert asks whether this instance fires.
     pub watched: Option<usize>,

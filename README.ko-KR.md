@@ -118,13 +118,13 @@ stage 메가톤 {
         foreach (동료 z) { 호감[z] = 0; }
     }
 
-    offer rule 노예상과_거래 { 캡 *= 2; }        // 받거나 거절하거나, 한 번만
+    optional rule 노예상과_거래 { 캡 *= 2; }     // 받거나 거절하거나, 한 번만
     rule 고용 limit 1 when 캡 >= 몸값[동행] {      // enum 값을 인덱스와 인자로 씁니다
         캡 -= 몸값[동행];
         동행 = 다른_동료(동행);
     }
 
-    default rule 월세_내기 {                    // 같은 스테이지의 다른 규칙이 하나도 맞지 않을 때만
+    fallback rule 월세_내기 {                   // 같은 스테이지의 다른 규칙이 하나도 맞지 않을 때만
         const int 낸_돈 = math.min(캡, 월세);    // 이 줄에서 정해져서 블록이 끝날 때까지 그대로입니다
         캡 -= 낸_돈;
         빚 = 이자_포함(월세 - 낸_돈);
@@ -168,7 +168,7 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 | | 흐름 | `stage`, `ending`, `checkpoint` |
 | | 스테이지 안 | `rule` |
 | | 검사 | `assert` |
-| 한정자 | 선언 앞 | `export`, `const`, `clamp`, `default`, `offer` |
+| 한정자 | 선언 앞 | `export`, `const`, `clamp`, `fallback`, `optional` |
 | 절 | 규칙이나 엔딩의 이름 뒤 | `when`, `limit`, `weight` |
 | 문장 | 변경 | `x = ...;`, `x += ...;` 등, `stage = ...;` |
 | | 흐름 | `if`, `else`, `foreach`, `return` |
@@ -212,8 +212,8 @@ enum 이름으로는 타입 자리에 오는 `bool`, `int`, `clamp`, `const`를 
 | `assert` | 선언 | 탐색 결과에 대한 주장. 탐색이 끝난 뒤 확인합니다 |
 | `checkpoint` | 선언 | `start` 상태에 문장을 적용해 만든 추가 시작 상태 |
 | `rule` | 스테이지 본문 | 선택지: 생략할 수 있는 조건과 문장 블록 |
-| `default` | `rule` 앞 | 같은 스테이지의 일반 규칙이 하나도 적용되지 않을 때만 발동합니다 |
-| `offer` | `rule` 앞 | 받거나 거절할 수 있는 선택지. 한 번만 결정합니다 |
+| `fallback` | `rule` 앞 | 같은 스테이지의 일반 규칙이 하나도 적용되지 않을 때만 발동합니다 |
+| `optional` | `rule` 앞 | 받거나 거절할 수 있는 선택지. 한 번만 결정합니다 |
 | `limit` | 규칙 머리 | 최대 N번까지만 발동합니다 |
 | `weight` | 규칙 머리 | `run`이 이 규칙을 고를 가능성 (기본 1) |
 | `when` | 규칙 머리, 엔딩 | 규칙이 발동하거나 엔딩이 맞는 조건 |
@@ -257,7 +257,7 @@ initial     = expression | "{" entry { "," entry } [ "," ] "}" ;    (* 두 번�
 entry       = "[" path { "," path } "]" "=" expression ;
 parameters  = "(" parameter { "," parameter } ")" ;
 parameter   = type name ;    (* "bool"과 "int"는 함수에만 *)
-rule        = [ "default" | "offer" ] "rule" name [ parameters ]
+rule        = [ "fallback" | "optional" ] "rule" name [ parameters ]
               { "limit" expression | "weight" expression } [ "when" expression ] block ;    (* 각각 한 번까지 *)
 
 block       = "{" { statement } "}" ;
@@ -366,12 +366,12 @@ ending `둘_다_완료` prints:
 규칙은 누군가 호출하는 함수가 아니라 플레이어가 고를 수 있는 선택지입니다.
 
 1. 현재 스테이지에서 조건이 맞는 규칙이 모두 선택지가 됩니다.
-2. 맞는 규칙이 없으면 `default` 규칙이 선택지가 됩니다.
+2. 맞는 규칙이 없으면 `fallback` 규칙이 선택지가 됩니다.
 3. 그것도 없으면 플레이가 끝나고, 조건이 맞는 첫 번째 엔딩에 도달합니다.
 
 - 상태는 현재 스테이지, 모든 변수, 규칙 카운터로 이루어집니다.
 - 문장은 적힌 순서대로 실행됩니다. `stage = ...;` 뒤의 문장도 실행됩니다.
-- `offer rule`은 받거나 거절하고, 한 번만 결정합니다. 거절은 `fires`에서 발동으로 치지 않습니다.
+- `optional rule`은 받거나 거절하고, 한 번만 결정합니다. 거절은 `fires`에서 발동으로 치지 않습니다.
 - `limit`은 규칙을 막기만 하고 횟수를 읽을 수는 없습니다. 횟수를 세려면 규칙에서 변수를 바꿉니다: `int[0, 4] 상자_수 = 0;`과 `상자_수 += 1;`. 다섯 번째 발동이 가능하면 규칙이 조용히 멈추지 않고 재현 경로와 함께 오류가 납니다.
 - `int`가 범위를 벗어나면 오류입니다. `clamp`인 `int`는 경계에서 멈춥니다.
 

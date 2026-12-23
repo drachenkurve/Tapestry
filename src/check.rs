@@ -866,7 +866,7 @@ impl Sketch {
     }
 }
 
-// Rule counters (`limit`, `offer`) that split one declared state into many.
+// Rule counters (`limit`, `optional`) that split one declared state into many.
 // Worth knowing, because a model that does not need how often a rule fired can drop the `limit` and check far faster.
 fn counter_cost(model: &Model, graph: &Graph, threads: usize) -> Option<Diagnostic> {
     let states = graph.states.len();
