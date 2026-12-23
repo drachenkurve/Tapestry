@@ -713,6 +713,25 @@ fn a_value_and_a_constant_share_no_name() {
 }
 
 #[test]
+fn a_misspelled_name_gets_a_suggestion() {
+    let story = |rule: &str, ending: &str| {
+        let source = format!(
+            "enum 동료 {{ 도그미트, 포크스 }} int[0, 9] 병뚜껑 = 0; int[0, 9] 호감[동료] = 0; start 메가톤;
+            stage 메가톤 {{ rule 줍기 limit 1 {{ 병뚜껑 += 1; }} {rule} }}
+            ending 부자 when 병뚜껑 > 0 && {ending};"
+        );
+        let (diagnostics, _) = run(&source);
+        (diagnostics[0].message.clone(), diagnostics[0].notes.clone())
+    };
+    assert_eq!(story("rule 팔기 limit 1 { 병뚜겅 -= 1; }", "true"), ("unknown name `병뚜겅`".to_string(), vec!["did you mean `병뚜껑`?".to_string()]));
+    assert_eq!(story("rule 돕기(동료 누구) limit 1 { 호감[누가] += 1; }", "true"), ("unknown name `누가`".to_string(), vec!["did you mean `누구`?".to_string()]));
+    assert_eq!(story("rule 돕기 limit 1 { 호감[도그미토] += 1; }", "true"), ("unknown name `도그미토`".to_string(), vec!["did you mean `도그미트`?".to_string()]));
+    assert_eq!(story("rule 떠나기 limit 1 { stage = 메가토; }", "true"), ("unknown stage `메가토`".to_string(), vec!["did you mean `메가톤`?".to_string()]));
+    assert_eq!(story("", "true; assert 주움 fires(줍긔)"), ("unknown rule `줍긔`".to_string(), vec!["did you mean `줍기`?".to_string()]));
+    assert_eq!(story("rule 팔기 limit 1 { 은화 -= 1; }", "true"), ("unknown name `은화`".to_string(), Vec::new()));
+}
+
+#[test]
 fn a_missing_import_says_where_paths_start() {
     let (_, loaded) = load_files(&[("이야기/main.tap", "import 상태;\nstart 메가톤;\nstage 메가톤 { }\nending 끝;")]);
     let errors = loaded.unwrap_err();

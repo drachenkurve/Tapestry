@@ -860,7 +860,8 @@ impl<'a> Grounder<'a> {
                 return Some(Found::Bool(n == "true"));
             }
 
-            let error = self.names.unknown(path, &spaces, "name");
+            let beside: Vec<&str> = bindings.iter().map(|binding| binding.name).collect();
+            let error = self.names.unknown_beside(path, &spaces, "name", &beside);
             self.errors.push(match n {
                 "always" | "sometimes" | "reachable" | "fires" => error.note(format!("`{n}(...)` is a claim about the whole story; it stands only in an `assert`, not inside another claim")),
                 "min" | "max" | "clamp" => error.note(format!("the function is `math.{n}(...)`")),

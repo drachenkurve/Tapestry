@@ -58,6 +58,54 @@ pub enum Space {
     Checkpoint,
 }
 
+impl SymbolKind {
+    // Where a name of this kind is looked up, if it is by its name alone.
+    fn space(self) -> Option<Space> {
+        match self {
+            SymbolKind::Enum => Some(Space::Type),
+            SymbolKind::Constant => Some(Space::Constant),
+            SymbolKind::Bool | SymbolKind::Variable | SymbolKind::Const | SymbolKind::Function => Some(Space::Value),
+            SymbolKind::Stage => Some(Space::Stage),
+            SymbolKind::Ending => Some(Space::Ending),
+            SymbolKind::Assertion => Some(Space::Assertion),
+            SymbolKind::Checkpoint => Some(Space::Checkpoint),
+            SymbolKind::Module | SymbolKind::Rule | SymbolKind::Parameter | SymbolKind::Local => None,
+        }
+    }
+}
+
+// The known name that a misspelled one most likely stands for: one wrong character in three is still the same word.
+fn closest<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let written: Vec<char> = name.chars().collect();
+    let most = (written.len() / 3).max(1);
+    let near = known.filter(|other| *other != name).map(|other| (distance(&written, other), other));
+    near.filter(|(distance, _)| *distance <= most && *distance < written.len()).min_by_key(|(distance, _)| *distance).map(|(_, other)| other)
+}
+
+// How many characters have to be added, dropped or changed to make one name of the other.
+fn distance(written: &[char], other: &str) -> usize {
+    let other: Vec<char> = other.chars().collect();
+    let mut row: Vec<usize> = (0..=other.len()).collect();
+    for (i, a) in written.iter().enumerate() {
+        let mut before = std::mem::replace(&mut row[0], i + 1);
+        for (j, b) in other.iter().enumerate() {
+            let changed = before + usize::from(a != b);
+            before = row[j + 1];
+            row[j + 1] = changed.min(row[j] + 1).min(before + 1);
+        }
+    }
+
+    row[other.len()]
+}
+
+fn suggestion(error: Diagnostic, name: &str, known: impl Iterator<Item = impl AsRef<str>>) -> Diagnostic {
+    let known: Vec<_> = known.collect();
+    match closest(name, known.iter().map(AsRef::as_ref)) {
+        Some(other) => error.note(format!("did you mean `{other}`?")),
+        None => error,
+    }
+}
+
 impl Space {
     fn word(self) -> &'static str {
         match self {
@@ -290,12 +338,23 @@ impl Names {
 
     // Why a name means nothing here, with a hint if another module has it.
     pub fn unknown(&self, path: &Path, spaces: &[Space], what: &str) -> Diagnostic {
+        self.unknown_beside(path, spaces, what, &[])
+    }
+
+    // The same where more names are in scope than the declared ones: parameters and the consts of a block.
+    pub fn unknown_beside(&self, path: &Path, spaces: &[Space], what: &str, beside: &[&str]) -> Diagnostic {
         let name = &path.name;
         let from = self.module_at(name.span.start);
         let error = Diagnostic::error(format!("unknown {what} `{}`", name.text), name.span.clone(), "not declared");
         let elsewhere = (0..self.modules.len()).filter(|&module| module != from && path.around.is_empty()).find_map(|module| self.own(module, &name.text, spaces));
         let Some(symbol) = elsewhere else {
-            return error;
+            // A name with a module in front is not guessed at.
+            if !path.around.is_empty() {
+                return error;
+            }
+
+            let declared = self.visible(from).filter(|symbol| symbol.kind.space().is_some_and(|space| spaces.contains(&space))).map(|symbol| symbol.name.as_str());
+            return suggestion(error, &name.text, beside.iter().copied().chain(declared));
         };
 
         let module = self.symbols[symbol].module;
@@ -313,7 +372,11 @@ impl Names {
     // The rule a path names, by its name alone or with its stage in front.
     pub fn find_rule(&self, path: &Path) -> Result<usize, Diagnostic> {
         let (n, from) = (&path.name.text, self.module_at(path.name.span.start));
-        let unknown = || Diagnostic::error(format!("unknown rule `{n}`"), path.name.span.clone(), "not declared");
+        let unknown = || {
+            let error = Diagnostic::error(format!("unknown rule `{n}`"), path.name.span.clone(), "not declared");
+            let seen = std::iter::once(from).chain(self.modules[from].uses.iter().map(|(_, used)| *used));
+            suggestion(error, n, seen.flat_map(|module| self.modules[module].rules.keys()))
+        };
         let mut modules = vec![from];
         if let Some((stage, around)) = path.around.split_last() {
             let stage = Path { around: around.to_vec(), name: stage.clone() };
