@@ -95,6 +95,8 @@ import math;                                 // 내장 모듈
 const int 월세 = 3;                          // 이름 붙인 정수, 바뀌지 않습니다
 const int 캡_상한 = 30;
 int 이자_포함(int 원금) { return 원금 + 원금 / 2; }    // 정수를 받아 정수를 돌려주는 함수
+const int 몸값[동료] = { [도그미트] = 2, [파우크스] = 4 };    // 표: 모든 상수에 값을 하나씩
+동료 다른_동료(동료 x) { if (x == 도그미트) { return 파우크스; } return 도그미트; }    // 상수를 돌려주는 함수
 
 bool 텐페니_생존 = true;                       // 모든 변수에는 시작값이 필요합니다
 bool 타워_완료 = false;
@@ -117,6 +119,10 @@ stage 메가톤 {
     }
 
     offer rule 노예상과_거래 { 캡 *= 2; }        // 받거나 거절하거나, 한 번만
+    rule 고용 limit 1 when 캡 >= 몸값[동행] {      // enum 값을 인덱스와 인자로 씁니다
+        캡 -= 몸값[동행];
+        동행 = 다른_동료(동행);
+    }
 
     default rule 월세_내기 {                    // 같은 스테이지의 다른 규칙이 하나도 맞지 않을 때만
         const int 낸_돈 = math.min(캡, 월세);    // 이 줄에서 정해져서 블록이 끝날 때까지 그대로입니다
@@ -158,7 +164,7 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 | --- | --- | --- |
 | 선언 | 파일 | `import`, `start` |
 | | 타입과 값 | `enum`, `bool`, `int`, enum 타입의 변수, `const` |
-| | 함수 | `bool 이름(...)`, `int 이름(...)` |
+| | 함수 | `bool 이름(...)`, `int 이름(...)`, `<enum> 이름(...)` |
 | | 흐름 | `stage`, `rule`, `ending`, `checkpoint` |
 | | 검사 | `assert` |
 | 한정자 | 선언 앞 | `export`, `clamp`, `default`, `offer` |
@@ -197,7 +203,8 @@ enum 이름으로는 타입 자리에 오는 `bool`, `int`, `clamp`, `const`를 
 | `bool` | 선언 | 참 또는 거짓인 변수. 상수마다 하나씩 둘 수도 있습니다. 이름 뒤에 `( )`가 있으면 조건을 돌려주는 함수입니다 |
 | `int` | 선언, `[min, max]` 앞 | 범위가 있는 정수 변수. 상수마다 하나씩 둘 수도 있습니다 |
 | `int` | 선언, `이름(` 앞 | 정수를 돌려주는 함수 |
-| `const` | 선언, 문장 | 이름 붙인 `bool`이나 `int` 값. 블록 밖에서는 플레이 전에, 블록 안에서는 그 줄에서 정해지고 바뀌지 않습니다 |
+| enum 이름 | 선언, `이름(` 앞 | 그 enum의 상수를 돌려주는 함수 |
+| `const` | 선언, 문장 | 이름 붙인 `bool`, `int`, enum 값. 블록 밖에서는 플레이 전에, 블록 안에서는 그 줄에서 정해지고 바뀌지 않습니다. `[ ]`가 있으면 상수마다 값이 하나씩 있는 표입니다 |
 | `start` | 선언 | 메인 플레이의 첫 스테이지 |
 | `stage` | 선언 | 규칙의 묶음. 현재 스테이지의 규칙만 발동합니다 |
 | `ending` | 선언 | 플레이의 끝. 적용할 규칙이 없을 때 적힌 순서대로 맞춰 봅니다 |
@@ -220,7 +227,7 @@ enum 이름으로는 타입 자리에 오는 `bool`, `int`, `clamp`, `const`를 
 | `always` | assert, `(` 앞 | `start`에서 도달할 수 있는 모든 상태에서 조건이 참입니다 |
 | `sometimes` | assert, `(` 앞 | `start`에서 도달할 수 있는 어떤 상태에서 조건이 참입니다 |
 | `reachable` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이가 그 엔딩으로 끝납니다 |
-| `fires` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이에서 그 규칙이 발동합니다 |
+| `fires` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이에서 그 규칙이 발동합니다. 인자가 있으면 그 인스턴스 하나를 뜻합니다 |
 | `stage` | 문장, `=` 앞 | 다른 스테이지로 옮깁니다. 뒤의 문장도 그대로 실행됩니다 |
 | `if`, `else` | 문장 | 조건에 따라 한쪽 블록만 실행합니다 |
 | `foreach` | 문장, `(T x)` 앞 | 상수마다 블록을 한 번씩 실행합니다 |
@@ -234,17 +241,19 @@ file        = { declaration } ;
 declaration = "import" path ";"
             | "start" path ";"
             | [ "export" ] "enum" name "{" name { "," name } [ "," ] "}"
-            | [ "export" ] "bool" name [ indices ] "=" expression ";"
-            | [ "export" ] [ "clamp" ] "int" "[" expression "," expression "]" name [ indices ] "=" expression ";"
-            | [ "export" ] path name [ indices ] "=" expression ";"
-            | [ "export" ] constant
-            | [ "export" ] ( "bool" | "int" ) name "(" [ parameter { "," parameter } ] ")" block
+            | [ "export" ] "bool" name [ indices ] "=" initial ";"
+            | [ "export" ] [ "clamp" ] "int" "[" expression "," expression "]" name [ indices ] "=" initial ";"
+            | [ "export" ] path name [ indices ] "=" initial ";"
+            | [ "export" ] "const" type name [ indices ] "=" initial ";"
+            | [ "export" ] type name "(" [ parameter { "," parameter } ] ")" block
             | [ "export" ] "stage" name "{" { rule } "}"
             | [ "export" ] "ending" name [ "when" expression ] ( block | ";" )
             | "checkpoint" name block
             | "assert" name expression ";" ;
-constant    = "const" ( "bool" | "int" ) name "=" expression ";" ;
+type        = "bool" | "int" | path ;
 indices     = "[" path { "," path } "]" ;
+initial     = expression | "{" entry { "," entry } [ "," ] "}" ;    (* 두 번째는 indices 뒤에만 *)
+entry       = "[" path { "," path } "]" "=" expression ;
 parameters  = "(" parameter { "," parameter } ")" ;
 parameter   = ( path | "int" ) name ;
 rule        = [ "default" | "offer" ] "rule" name [ parameters ]
@@ -257,7 +266,7 @@ statement   = "stage" "=" path ";"
             | "foreach" "(" path name ")" block
             | "print" "(" text ")" ";"
             | "return" expression ";"
-            | constant ;
+            | "const" type name "=" expression ";" ;
 if          = "if" "(" expression ")" block [ "else" ( block | if ) ] ;
 text        = quoted | "$" quoted ;    (* "{" expression "}" in the second shows a value, "{{" and "}}" are braces *)
 
@@ -284,6 +293,9 @@ path        = name { "." name } ;
 ### 값과 타입
 
 - 타입은 `bool`, 양 끝을 포함하는 `int[min, max]`, `enum` 세 종류이고, 서로 변환되지 않습니다.
+- `[ ]`가 있는 선언은 상수마다 값이 하나씩 있습니다. `= 0`은 모두 같은 값으로, `{ }`는 상수마다 다른 값으로 시작합니다: `int[0, 2] 호감[동료] = { [도그미트] = 2, [파우크스] = 0 };`. 빠뜨린 상수가 있으면 오류입니다.
+- `[ ]`가 있는 `const`는 그런 값의 표입니다. 변수처럼 `몸값[파우크스]`로 읽습니다.
+- enum 값은 인덱스나 인자로 쓸 수 있습니다. `호감[동행]`은 지금 동행하는 동료의 호감입니다.
 - `int`는 32비트 범위이고, 계산 중간의 값은 64비트입니다.
 - `float`, `++`, `--`, `?:`, `switch`는 없습니다. 비율은 `int[0, 100] 확률 = 50;`처럼 씁니다.
 - 이름에는 한글을 포함한 유니코드 식별자를 쓸 수 있습니다.
@@ -311,6 +323,7 @@ path        = name { "." name } ;
 ### 함수와 파라미터
 
 - 함수는 부를 때마다 계산합니다. 파라미터가 없어도 `( )`로 부릅니다.
+- 함수는 이름 앞의 타입에 따라 `bool`, `int`, enum의 상수 중 하나를 돌려줍니다.
 - 함수는 상태를 바꾸거나 출력하거나 자기 자신을 부를 수 없고, 어느 길로 가도 `return`에 닿아야 합니다.
 - 함수의 파라미터는 enum과 `int`이고, 규칙의 파라미터는 enum뿐입니다. 규칙은 상수마다 선택지가 하나씩 생깁니다.
 - 파라미터와 블록 안의 `const`는 바꿀 수 없습니다. 바깥의 변수는 가릴 수 있지만, 자신을 둘러싼 파라미터나 `const`와는 이름이 달라야 합니다.
@@ -335,12 +348,13 @@ path        = name { "." name } ;
 `print`는 이야기를 바꾸지 않고 값을 보여 줍니다. 문자열은 여기에만 쓸 수 있습니다.
 
 - 규칙이나 체크포인트에 쓰면 `play`와 `check`의 재현 경로에 나옵니다.
+- `{stage}`는 현재 스테이지의 이름을 보여 줍니다.
 - 엔딩에 쓰면 `play`는 그 값을, `check`는 모든 플레이에서의 범위를, `run`은 최솟값, 평균, 최댓값을 보여 줍니다.
 
 ```
-314 states, endings reached: 둘_다_완료 (2), 그_외 (2)
+1006 states, endings reached: 둘_다_완료 (4), 그_외 (4)
 ending `둘_다_완료` prints:
-  캡 [11, 25], 동행 {도그미트, 파우크스}
+  캡 [7, 23], 동행 {도그미트, 파우크스}
 ```
 
 엔딩에서 출력하는 값은 끝까지 구별해야 해서 상태 수가 늘 수 있습니다. 규칙에서 출력하는 값은 늘리지 않습니다.

@@ -95,6 +95,8 @@ import math;                                 // the built-in module
 const int rent = 3;                         // a named integer that never changes
 const int cap_limit = 30;
 int with_interest(int debt) { return debt + debt / 2; }    // a function from an integer to an integer
+const int price[companion] = { [dogmeat] = 2, [fawkes] = 4 };    // a table: a value for every constant
+companion other(companion x) { if (x == dogmeat) { return fawkes; } return dogmeat; }    // a function that gives a constant
 
 bool tenpenny_alive = true;                 // every variable needs a start value
 bool tower_done = false;
@@ -117,6 +119,10 @@ stage megaton {
     }
 
     offer rule slaver_deal { caps *= 2; }   // accept or decline, once
+    rule hire limit 1 when caps >= price[follower] {       // a value of an enum as an index and an argument
+        caps -= price[follower];
+        follower = other(follower);
+    }
 
     default rule pay_rent {                 // only when no other rule of the stage applies
         const int paid = math.min(caps, rent);     // fixed here, for the rest of the block
@@ -158,7 +164,7 @@ ending other;                               // no condition: always matches
 | --- | --- | --- |
 | Declarations | file | `import`, `start` |
 | | types and values | `enum`, `bool`, `int`, variables of an enum, `const` |
-| | functions | `bool name(...)`, `int name(...)` |
+| | functions | `bool name(...)`, `int name(...)`, `<enum> name(...)` |
 | | flow | `stage`, `rule`, `ending`, `checkpoint` |
 | | check | `assert` |
 | Specifiers | in front of a declaration | `export`, `clamp`, `default`, `offer` |
@@ -197,7 +203,8 @@ An enum cannot be called `bool`, `int`, `clamp` or `const`, which stand where a 
 | `bool` | declaration | a true or false variable, optionally one per constant; with `( )` after the name, a function that gives a condition |
 | `int` | declaration, before `[min, max]` | an integer variable with a range, optionally one per constant |
 | `int` | declaration, before `name(` | a function that gives an integer |
-| `const` | declaration, statement | a named `bool` or `int` value that never changes, set before the play, or at its line in a block |
+| the name of an enum | declaration, before `name(` | a function that gives a constant of the enum |
+| `const` | declaration, statement | a named `bool`, `int` or enum value that never changes, set before the play, or at its line in a block; with `[ ]` a table, one value per constant |
 | `start` | declaration | the first stage of the main play |
 | `stage` | declaration | a group of rules; only the current stage's rules can fire |
 | `ending` | declaration | an end of play, matched in order when nothing applies |
@@ -220,7 +227,7 @@ An enum cannot be called `bool`, `int`, `clamp` or `const`, which stand where a 
 | `always` | assert, before `(` | the condition holds in every state reached from `start` |
 | `sometimes` | assert, before `(` | some state reached from `start` satisfies the condition |
 | `reachable` | assert, before `(` | some play from `start` ends in the ending |
-| `fires` | assert, before `(` | some play from `start` fires the rule |
+| `fires` | assert, before `(` | some play from `start` fires the rule, or with arguments that one instance |
 | `stage` | statement, before `=` | goes on in another stage; the statements after it still run |
 | `if`, `else` | statement | runs one block or the other |
 | `foreach` | statement, before `(T x)` | runs a block once per constant |
@@ -234,17 +241,19 @@ file        = { declaration } ;
 declaration = "import" path ";"
             | "start" path ";"
             | [ "export" ] "enum" name "{" name { "," name } [ "," ] "}"
-            | [ "export" ] "bool" name [ indices ] "=" expression ";"
-            | [ "export" ] [ "clamp" ] "int" "[" expression "," expression "]" name [ indices ] "=" expression ";"
-            | [ "export" ] path name [ indices ] "=" expression ";"
-            | [ "export" ] constant
-            | [ "export" ] ( "bool" | "int" ) name "(" [ parameter { "," parameter } ] ")" block
+            | [ "export" ] "bool" name [ indices ] "=" initial ";"
+            | [ "export" ] [ "clamp" ] "int" "[" expression "," expression "]" name [ indices ] "=" initial ";"
+            | [ "export" ] path name [ indices ] "=" initial ";"
+            | [ "export" ] "const" type name [ indices ] "=" initial ";"
+            | [ "export" ] type name "(" [ parameter { "," parameter } ] ")" block
             | [ "export" ] "stage" name "{" { rule } "}"
             | [ "export" ] "ending" name [ "when" expression ] ( block | ";" )
             | "checkpoint" name block
             | "assert" name expression ";" ;
-constant    = "const" ( "bool" | "int" ) name "=" expression ";" ;
+type        = "bool" | "int" | path ;
 indices     = "[" path { "," path } "]" ;
+initial     = expression | "{" entry { "," entry } [ "," ] "}" ;    (* the second only after indices *)
+entry       = "[" path { "," path } "]" "=" expression ;
 parameters  = "(" parameter { "," parameter } ")" ;
 parameter   = ( path | "int" ) name ;
 rule        = [ "default" | "offer" ] "rule" name [ parameters ]
@@ -257,7 +266,7 @@ statement   = "stage" "=" path ";"
             | "foreach" "(" path name ")" block
             | "print" "(" text ")" ";"
             | "return" expression ";"
-            | constant ;
+            | "const" type name "=" expression ";" ;
 if          = "if" "(" expression ")" block [ "else" ( block | if ) ] ;
 text        = quoted | "$" quoted ;    (* "{" expression "}" in the second shows a value, "{{" and "}}" are braces *)
 
@@ -284,6 +293,9 @@ path        = name { "." name } ;
 ### Values and types
 
 - There are three types: `bool`, `int[min, max]` with both ends included, and `enum`. They never convert.
+- A declaration with `[ ]` has one value for each constant. `= 0` starts them all with the same one, and `{ }` gives each its own: `int[0, 2] affinity[companion] = { [dogmeat] = 2, [fawkes] = 0 };`. A constant left out is an error.
+- A `const` with `[ ]` is a table of such values. It is read like a variable: `price[fawkes]`.
+- A value of an enum can be an index or an argument: `affinity[follower]` is the affinity of whoever follows now.
 - An `int` has the range of 32 bits; what is worked out on the way has 64.
 - There is no `float`, `++`, `--`, `?:` or `switch`. Write a ratio as `int[0, 100] chance = 50;`.
 - Names can be any Unicode identifier.
@@ -311,6 +323,7 @@ From tightest to loosest; `( )` groups any of them.
 ### Functions and parameters
 
 - A function is worked out at every call. It is called with `( )`, also without parameters.
+- It gives a `bool`, an `int` or a constant of an enum, by the type in front of its name.
 - It cannot change the state, print or call itself, and every way through it has to reach a `return`.
 - A function takes enums and `int`s; a rule takes only enums, with one choice for each constant.
 - A parameter or a `const` in a block cannot be changed. It may hide a variable outside, but not a parameter or `const` around it.
@@ -335,12 +348,13 @@ The asserts and checkpoints of imported files are checked too, and their endings
 `print` shows values without changing the story. It is the only place for a string.
 
 - In a rule or checkpoint, the line shows up in `play` and in the traces of `check`.
+- `{stage}` shows the name of the stage the play is in.
 - In an ending, `play` shows the values, `check` their range over every play, and `run` the least, average and greatest.
 
 ```
-314 states, endings reached: both_done (2), other (2)
+1006 states, endings reached: both_done (4), other (4)
 ending `both_done` prints:
-  [11, 25] caps, with {dogmeat, fawkes}
+  [7, 23] caps, with {dogmeat, fawkes}
 ```
 
 What an ending prints is told apart until the end, so it can add states. What a rule prints adds none.
