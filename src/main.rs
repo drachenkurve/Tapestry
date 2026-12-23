@@ -13,6 +13,7 @@ mod profile;
 mod report;
 mod run;
 mod search;
+mod slim;
 mod store;
 mod syntax;
 #[cfg(test)]

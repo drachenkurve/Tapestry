@@ -7,7 +7,7 @@ pub const STAGE: &str = "stage";
 // The built-in module of functions on numbers.
 pub const MATH: &str = "math";
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Operator {
     Equal,
     NotEqual,
@@ -42,7 +42,7 @@ impl Operator {
 }
 
 // What makes one number of two: `+`, `-`, `*`, `/`, `%`, `math.min` and `math.max`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Arithmetic {
     Add,
     Subtract,

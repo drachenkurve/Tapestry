@@ -7,6 +7,7 @@ use crate::model::{Assert, Change, Check, Code, Fault, Model, Part, Rule, State,
 use crate::profile::{self, Judged};
 use crate::report::Report;
 use crate::search::{Choices, Graph, Search, Stop, Visit, explore, on_threads, real_state};
+use crate::slim::slim;
 use crate::store::{Bits, FxHasher, SHARDS, States};
 use crate::syntax::{Arithmetic, Span};
 
@@ -49,6 +50,7 @@ impl Edges {
         // Many rules can lead to the same next state; the loop check needs each pair once, sure if any of them is.
         if choices.len() > MANY_CHOICES {
             let mut different: Vec<u32> = edges.map(|(next, sure)| next | sure).collect();
+            different.dedup();
             different.sort_unstable_by_key(|to| (to & !SURE, to & SURE == 0));
             different.dedup_by_key(|to| *to & !SURE);
             self.to.extend(different);
@@ -357,15 +359,16 @@ const PATIENCE: u32 = 8;
 
 // The same, or None if `stop` says so before it is done.
 pub fn check_until(model: &Model, threads: usize, limit: usize, profile: bool, stop: &Stop) -> Option<(Vec<Diagnostic>, Summary)> {
-    let owners = counter_owners(model);
-    let forgotten = forgotten_from(model);
+    let slimmed = slim(model);
+    let owners = counter_owners(&slimmed);
+    let forgotten = forgotten_from(&slimmed);
     let mut mask: Vec<bool> = owners.iter().map(Option::is_some).collect();
     let mut searches = 0u32;
     let mut earlier = Duration::ZERO;
     loop {
         let search = Search { mask: &mask, forgotten: &forgotten, limit, threads, profile, stop };
         let started = Instant::now();
-        let result = check_masked(model, &search, &owners);
+        let result = check_masked(model, &slimmed, &search, &owners);
         if stop() {
             return None;
         }
@@ -395,12 +398,12 @@ pub fn check_until(model: &Model, threads: usize, limit: usize, profile: bool, s
     }
 }
 
-// The search with nothing masked and nothing forgotten, on one thread; tests compare `check` with it.
+// The search with nothing settled before it, masked or forgotten, on one thread; tests compare `check` with it.
 #[cfg(test)]
 pub fn check_unmasked(model: &Model) -> (Vec<Diagnostic>, Summary) {
     let nothing = vec![false; model.variables.len()];
     let search = Search { mask: &nothing, forgotten: &vec![Bits::default(); model.stages.len()], limit: crate::search::STATE_LIMIT, threads: 1, profile: false, stop: &|| false };
-    check_masked(model, &search, &vec![None; model.variables.len()]).unwrap_or_else(|_| unreachable!("nothing is masked"))
+    check_masked(model, model, &search, &vec![None; model.variables.len()]).unwrap_or_else(|_| unreachable!("nothing is masked"))
 }
 
 // For each stage, the variables that nothing reads from there on.
@@ -501,7 +504,7 @@ fn counters_of(mask: &[bool], owners: &[Option<usize>], rules: &HashSet<usize>) 
 fn undecided(model: &Model, mask: &[bool], owners: &[Option<usize>], state: &State) -> Vec<usize> {
     let masked: Vec<usize> = (0..mask.len()).filter(|&v| mask[v]).collect();
     let mut unsure = HashSet::new();
-    model.each_step(state, mask, &masked, &mut StepBuffers::default(), |rule, sure, _| {
+    model.each_step(state, mask, &masked, &[], &mut StepBuffers::default(), |rule, sure, _, _| {
         if !sure {
             unsure.insert(rule);
         }
@@ -535,7 +538,8 @@ fn witness(model: &Model, graph: &Graph, mask: &[bool], owners: &[Option<usize>]
     }
 }
 
-fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Result<(Vec<Diagnostic>, Summary), Vec<usize>> {
+// `whole` is the story as it is written, for what is said about it; `model` is the one to search.
+fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<usize>]) -> Result<(Vec<Diagnostic>, Summary), Vec<usize>> {
     let mask = search.mask;
     let mut ending_reads = Bits::new(model.variables.len());
     mark(model, model.endings.iter().map(|e| &e.condition), &mut ending_reads);
@@ -577,7 +581,7 @@ fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Res
             .note("narrow int ranges or split the story into smaller files"));
     }
 
-    let describe = |at: usize| format!("state: {}", model.describe_state(&played(model, &graph, at)));
+    let describe = |at: usize| format!("state: {}", whole.describe_state(&played(whole, &graph, at)));
     if let Some(at) = findings.dead_end {
         let stage = &model.stages[graph.states.get(at)[0] as usize];
         diagnostics.push(Diagnostic::error("dead end: no rule applies and no ending matches", stage.span.clone(), "play gets stuck in this stage")
@@ -684,7 +688,7 @@ fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Res
         }
     }
 
-    diagnostics.extend(unread(model));
+    diagnostics.extend(unread(whole));
     if graph.truncated.is_none() {
         diagnostics.extend(counter_cost(model, &graph, search.threads));
     }

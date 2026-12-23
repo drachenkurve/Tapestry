@@ -57,6 +57,94 @@ fn run(source: &str) -> (Vec<Diagnostic>, Option<check::Summary>) {
     }
 }
 
+// Random steps that a grounded expression could have: skips only lead forward, inside the number they are in.
+fn random_steps(random: &mut run::Random, depth: usize, steps: &mut Vec<model::Op>) {
+    use model::Op;
+    use syntax::Operator;
+
+    let (mut skips, mut places) = (Vec::new(), Vec::new());
+    for _ in 0..random.below(9) {
+        places.push(steps.len());
+        let (variable, n) = (random.below(3) as u32, random.below(3) as i64);
+        match random.below(12) {
+            0 | 1 => steps.push(Op::Constant(n > 0)),
+            2 => steps.push(Op::Flip),
+            3 | 4 => steps.push(Op::TestVariable(variable, Operator::Less, n)),
+            5 => steps.push(Op::Stage(variable, n > 0)),
+            6 => steps.extend([Op::Add(n, variable), Op::AddConstant(1), Op::Test(Operator::Greater, n)]),
+            7 if depth > 0 => {
+                steps.push(Op::Save);
+                random_steps(random, depth - 1, steps);
+                steps.push(if n > 0 { Op::Count(n) } else { Op::Join(2) });
+            }
+            _ => {
+                skips.push(steps.len());
+                steps.push(Op::SkipIf(n > 0, 0));
+            }
+        }
+    }
+
+    places.push(steps.len());
+    for skip in skips {
+        let later: Vec<usize> = places.iter().copied().filter(|&place| place > skip).collect();
+        if let Op::SkipIf(_, to) = &mut steps[skip] {
+            *to = later[random.below(later.len() as u64) as usize] as u32;
+        }
+    }
+}
+
+#[test]
+fn simplified_steps_end_the_same() {
+    let mut random = run::Random::new(7);
+    let mut shorter = 0;
+    for _ in 0..20_000 {
+        let mut steps = Vec::new();
+        random_steps(&mut random, 2, &mut steps);
+        let simple = slim::simplified(steps.clone());
+        assert!(simple.len() <= steps.len());
+        shorter += usize::from(simple.len() < steps.len());
+        let known = slim::answers(&steps)[steps.len()];
+        for state in (0..27).map(|i| [i % 2, i % 3, i / 3 % 3, i / 9]) {
+            let end = model::run::<false>(&steps, 0, &state).unwrap();
+            assert_eq!(end, model::run::<false>(&simple, 0, &state).unwrap(), "{steps:?} became {simple:?} in {state:?}");
+            assert!(known.unwrap().is_none_or(|on| on == end.1), "{steps:?} is not always {known:?}");
+        }
+    }
+
+    assert!(shorter > 10_000);
+}
+
+#[test]
+fn what_is_settled_is_left_out_of_the_search_only() {
+    let source = "enum 상점 { 고물상, 술집, 병원 }
+        bool 폐업[상점] = false; bool 다리_끊김 = false; bool 소문 = false; int[0, 5] 캡 = 0; int[0, 9] 물값 = 3;
+        bool 단골임(상점 x) { return x == 술집; }
+        start 메가톤;
+        stage 메가톤 {
+            rule 끊기 when 1 == 2 { 다리_끊김 = true; }
+            rule 닫기(상점 x) when 다리_끊김 { 폐업[x] = true; }
+            rule 거래(상점 x) when 캡 < 5 && !폐업[x] { 캡 += 1; if (단골임(x) && 다리_끊김) { 캡 = 0; } else { 소문 = true; } }
+            default rule 떠나기 { stage = 끝; }
+        }
+        stage 끝 { }
+        ending 부자 when 캡 == 5;
+        assert 헛소문 always(물값 == 3 || !소문);
+        assert 가난 always(캡 < 4);";
+    let model = model(source).1.unwrap();
+    let slimmed = slim::slim(&model);
+    let names: Vec<&str> = slimmed.variables.iter().map(|variable| variable.name.as_str()).collect();
+    assert_eq!(names, ["소문", "캡"]);
+    // Only the three trades are left, and they do the same.
+    assert_eq!(slimmed.stages[0].rules.len(), 3);
+    assert!(slimmed.stages[0].rules.windows(2).all(|two| slimmed.rules[two[0]].changes == slimmed.rules[two[1]].changes));
+
+    let (diagnostics, _) = run(source);
+    let messages: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(messages, ["assert `가난` failed", "rule `메가톤.끊기` never fires", "rule `메가톤.닫기` never fires"]);
+    // The state is shown with the variables the search left out.
+    assert!(diagnostics[0].notes.iter().any(|note| note.contains("물값") && note.contains("캡")), "{:?}", diagnostics[0].notes);
+}
+
 #[test]
 fn a_profile_names_rules_and_asserts_and_changes_nothing() {
     let source = "int[0, 3] caps = 0;\nstart town;\nstage town {\n    rule work limit 3 { caps += 1; }\n    default rule rest { stage = end; }\n}\nstage end { }\nending done when stage == end;\nassert poor always(caps <= 3);";

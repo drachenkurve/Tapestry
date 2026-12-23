@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::memory;
-use crate::model::{Fault, Model, State, StepBuffers};
+use crate::model::{Change, Fault, Model, State, StepBuffers};
 use crate::store::{Bits, Find, Reader, SHARDS, Shard, States, Stored, hash, shard_of};
 
 // What one visited state offers: the rule, whether it surely applies, and either the next state's index or what goes wrong.
@@ -142,6 +143,8 @@ struct Share {
     real: Vec<u32>,
     undecided: Option<usize>,
     state: State,
+    // The last next state that was looked up.
+    last: State,
     packed: Vec<u32>,
     buffers: StepBuffers,
 }
@@ -162,6 +165,7 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
     let real = Stored::new(masked.iter().map(|&v| (model.variables[v].min, model.variables[v].max)));
     let mut graph = Graph { states: States::new(model, search.mask), steps: Vec::new(), truncated: None, real, undecided: None, phases: Default::default() };
     let mut visited = visitor();
+    let effects = same_effects(model, search.mask);
     let forget = |state: &mut State| forget(model, search, state);
     let most_rules = model.stages.iter().map(|s| s.rules.len() + s.fallback.len()).max().unwrap_or(0).max(1);
     let size = graph.states.size();
@@ -207,7 +211,7 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
 
             head = end;
             let started = Instant::now();
-            on_threads(shares, |_, share| expand(model, search, &graph.states, &masked, &forget, share));
+            on_threads(shares, |_, share| expand(model, search, &graph.states, &masked, &forget, &effects, share));
             graph.phases[0] += started.elapsed();
 
             // Each shard settles on its own which finds are new; the first find in order wins.
@@ -288,6 +292,22 @@ pub fn forget(model: &Model, search: &Search, state: &mut State) {
     search.forgotten[state[0] as usize].iter().for_each(|v| state[v + 1] = model.variables[v].initial);
 }
 
+// Numbers the rules by what they do to a state apart from masked counters: those with the same number do the same.
+// A rule whose condition can fail has none, because it can also fail while it is taken.
+fn same_effects(model: &Model, mask: &[bool]) -> Vec<Option<u32>> {
+    let mut numbers = HashMap::new();
+    let mut effects = Vec::with_capacity(model.rules.len());
+    for rule in &model.rules {
+        // No skip leads past the change of a counter, so the others mean the same without it.
+        let counts = |change: &Change| matches!(change, Change::Update { variable, .. } if mask[*variable]);
+        let changes: Vec<&Change> = rule.changes.iter().filter(|change| !counts(change)).collect();
+        let next = numbers.len() as u32;
+        effects.push(rule.condition.places.is_none().then(|| *numbers.entry(changes).or_insert(next)));
+    }
+
+    effects
+}
+
 // Whether this many new states would be more than the limit.
 fn too_many(graph: &Graph, new: usize, limit: usize) -> Option<String> {
     (graph.states.len() + new > limit).then(|| format!("state space is larger than {limit} states"))
@@ -308,8 +328,8 @@ fn stop(graph: &Graph, search: &Search, all_real: bool, edges: usize) -> Option<
 }
 
 // Works out the choices of a share's states, and which of the states they lead to have no number yet.
-fn expand(model: &Model, search: &Search, known: &States, masked: &[usize], forget: &impl Fn(&mut State), share: &mut Share) {
-    let Share { range, states, choices, found, hashes, by_shard, first, state, packed, buffers, .. } = share;
+fn expand(model: &Model, search: &Search, known: &States, masked: &[usize], forget: &impl Fn(&mut State), effects: &[Option<u32>], share: &mut Share) {
+    let Share { range, states, choices, found, hashes, by_shard, first, state, last, packed, buffers, .. } = share;
     states.clear();
     choices.clear();
     found.clear();
@@ -319,20 +339,36 @@ fn expand(model: &Model, search: &Search, known: &States, masked: &[usize], forg
     for at in range.clone() {
         known.read(at, state);
         let before = choices.len();
-        let maybe_stop = model.each_step(state, search.mask, masked, buffers, |rule, sure, next| {
+        let mut led = None;
+        let maybe_stop = model.each_step(state, search.mask, masked, effects, buffers, |rule, sure, repeats, next| {
             let next = next.map(|next| {
-                forget(next);
-                known.pack(next, packed);
-                let hash = hash(packed);
-                if let Some(number) = known.find(hash, packed) {
-                    return Next::Known(number);
+                if let (Some(led), true) = (led, repeats) {
+                    return led;
                 }
 
-                let place = hashes.len() as u32;
-                found.extend_from_slice(packed);
-                hashes.push(hash);
-                by_shard[shard_of(hash)].push(place);
-                Next::Found(place)
+                forget(next);
+                // Neighbors often lead to the same state even if they do not do the same.
+                if let Some(led) = led
+                    && next == last
+                {
+                    return led;
+                }
+
+                last.clone_from(next);
+                known.pack(next, packed);
+                let hash = hash(packed);
+                let to = known.find(hash, packed).map_or_else(
+                    || {
+                        let place = hashes.len() as u32;
+                        found.extend_from_slice(packed);
+                        hashes.push(hash);
+                        by_shard[shard_of(hash)].push(place);
+                        Next::Found(place)
+                    },
+                    Next::Known,
+                );
+                led = Some(to);
+                to
             });
             choices.push((rule, sure, next));
         });
@@ -368,17 +404,19 @@ fn gather(model: &Model, graph: &Graph, masked: &[usize], forget: &impl Fn(&mut 
     share.undecided = None;
     share.order.clear();
     share.order.resize(share.hashes.len(), 0);
-    let mut from = 0;
+    // Several choices in a row can share a find, and the first one has collected it.
+    let (mut from, mut collected) = (0, 0);
     for (at, &(count, _)) in share.range.clone().zip(&share.states) {
         for (rule, sure, next) in &share.choices[from..from + count] {
             let Ok(Next::Found(place)) = *next else {
                 continue;
             };
 
-            if share.first(place) != (me, place) {
+            if place < collected || share.first(place) != (me, place) {
                 continue;
             }
 
+            collected = place + 1;
             let packed_next = &share.found[place as usize * size..(place as usize + 1) * size];
             share.order[place as usize] = share.steps.len() as u32;
             share.new.extend_from_slice(packed_next);

@@ -2,7 +2,7 @@ use crate::diagnostic::Diagnostic;
 use crate::syntax::{Arithmetic, Operator, Span};
 
 // One step of a grounded expression. Steps work on a running number and on an answer, the last condition that was decided.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Op {
     // Adds this many times a variable.
     Add(i64, u32),
@@ -94,14 +94,14 @@ pub fn clamp(value: i64, low: i64, high: i64) -> Result<i64, Reason> {
 
 // A grounded expression as a row of steps; parameters and consts are already filled in.
 // A row in place of a tree: it is worked out in one loop, however deep the written expression nests.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Code {
     pub steps: Vec<Op>,
     // Where it is written, if working it out can fail at all.
     pub places: Option<Box<Places>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Places {
     pub whole: Span,
     // The steps that have a place of their own.
@@ -215,14 +215,14 @@ impl Code {
 }
 
 // A part of what `print` shows.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Part {
     Text(String),
     Value(Code, ValueKind),
 }
 
 // One step of a grounded effect.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Change {
     // Combines the old value with an amount, as `+=` does.
     Update { variable: usize, arithmetic: Arithmetic, amount: Code, span: Span },
@@ -237,7 +237,7 @@ pub enum Change {
 }
 
 // The type of a value: a bool is stored as 0 or 1, an enum value as the position of its constant.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValueKind {
     Bool,
     Int,
@@ -245,7 +245,7 @@ pub enum ValueKind {
     Enum(usize),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Variable {
     pub name: String,
     pub kind: ValueKind,
@@ -261,7 +261,7 @@ pub struct Variable {
     pub declaration: Span,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Stage {
     pub name: String,
     pub span: Span,
@@ -271,13 +271,13 @@ pub struct Stage {
 }
 
 // One rule as written; grounding may turn it into several Rule instances.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Schema {
     pub name: String,
     pub span: Span,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Rule {
     pub name: String,
     pub schema: usize,
@@ -291,7 +291,7 @@ pub struct Rule {
     pub declines: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Ending {
     pub name: String,
     pub span: Span,
@@ -303,7 +303,7 @@ pub struct Ending {
 }
 
 // A starting state; the first one comes from `start`, the others from `checkpoint`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Checkpoint {
     pub name: String,
     pub state: State,
@@ -311,7 +311,7 @@ pub struct Checkpoint {
     pub printed: Vec<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Model {
     // The constant names of each enum, in declaration order.
     pub enums: Vec<Vec<String>>,
@@ -340,7 +340,7 @@ pub enum Check {
     Or(usize),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Assert {
     pub name: String,
     pub span: Span,
@@ -421,7 +421,7 @@ impl Model {
     // The choices of an abstract state, where the variables in `mask`, listed in `masked`, are unknown and stay at their start value.
     // `emit` gets each rule, whether it surely applies, and the next state: a sure rule is taken in every real state behind this one, another only in some.
     // Returns true when a real state behind this one may have no choice that stays in range, so may stop, while this one cannot tell.
-    pub fn each_step(&self, state: &State, mask: &[bool], masked: &[usize], buffers: &mut StepBuffers, mut emit: impl FnMut(usize, bool, Result<&mut State, Box<Fault>>)) -> bool {
+    pub fn each_step(&self, state: &State, mask: &[bool], masked: &[usize], effects: &[Option<u32>], buffers: &mut StepBuffers, mut emit: impl FnMut(usize, bool, bool, Result<&mut State, Box<Fault>>)) -> bool {
         let stage = &self.stages[state[0] as usize];
         let StepBuffers { held, next } = buffers;
         held.clear();
@@ -442,17 +442,26 @@ impl Model {
         // Fallback rules surely apply only when every main rule surely does not.
         let no_main = !held.iter().any(|(_, main, _)| *main);
         let (mut unsure, mut sure_goes_on, mut main_fails, mut fallback_goes_on) = (false, false, false, false);
+        let mut last = None;
         for &(rule, main, holds) in held.iter() {
-            next.clone_from(state);
-            let done = self.take(rule, next);
-            // A masked variable keeps its value: the abstract state does not track it.
-            masked.iter().for_each(|v| next[v + 1] = state[v + 1]);
+            let effect = effects.get(rule).copied().flatten();
+            let repeats = effect.is_some() && effect == last;
+            let done = if repeats {
+                Ok(())
+            } else {
+                next.clone_from(state);
+                let done = self.take(rule, next);
+                // A masked variable keeps its value: the abstract state does not track it.
+                masked.iter().for_each(|v| next[v + 1] = state[v + 1]);
+                last = effect.filter(|_| done.is_ok());
+                done
+            };
             let sure = holds && (main || no_main);
             unsure |= !sure;
             sure_goes_on |= sure && done.is_ok();
             main_fails |= main && done.is_err();
             fallback_goes_on |= !main && holds && done.is_ok();
-            emit(rule, sure, done.map(|()| &mut *next));
+            emit(rule, sure, repeats, done.map(|()| &mut *next));
         }
 
         if main_applies || no_main {

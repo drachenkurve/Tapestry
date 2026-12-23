@@ -79,10 +79,18 @@ pub fn describe(model: &Model, search: &Search, graph: &Graph, judged: &[Judged]
             }
 
             let change = started.elapsed();
+            // The search looks up what the choice before it of the same state led to only once.
+            let (mut last, mut last_of) = (State::new(), None);
             let started = Instant::now();
             for &(i, rule) in &held {
                 if take(i, rule, &mut next) {
                     forget(model, search, &mut next);
+                    if last_of == Some(i) && last == next {
+                        continue;
+                    }
+
+                    last_of = Some(i);
+                    last.clone_from(&next);
                     graph.states.pack(&next, &mut packed);
                     black_box(graph.states.find(hash(&packed), &packed));
                 }
