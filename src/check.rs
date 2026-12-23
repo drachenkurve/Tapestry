@@ -713,7 +713,7 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
                 Check::Fires(schema) => {
                     asserted_rules.insert(*schema);
                 }
-                Check::Reachable(ending) => {
+                Check::Reaches(ending) => {
                     asserted_endings.insert(*ending);
                 }
                 _ => {}
@@ -726,7 +726,7 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
             let holds = |leaf: &Check| match leaf {
                 Check::Always(i) => findings.always_broken[*i].is_none(),
                 Check::Sometimes(i) => findings.sometimes_at[*i].is_some(),
-                Check::Reachable(e) => findings.ending_at[*e].is_some(),
+                Check::Reaches(e) => findings.ending_at[*e].is_some(),
                 Check::Fires(s) => findings.fired[*s].is_some(),
                 Check::Instance(place) => findings.fired_instance[*place].is_some(),
                 _ => unreachable!(),
@@ -747,7 +747,7 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
                         Some(at) => diagnostic.note("`sometimes` holds").note(trace(model, &graph, at)),
                         None => diagnostic.note("`sometimes` never holds in a play from `start`"),
                     },
-                    Check::Reachable(e) => match findings.ending_at[*e] {
+                    Check::Reaches(e) => match findings.ending_at[*e] {
                         Some(at) => diagnostic.note(format!("ending `{}` is reached", model.endings[*e].name)).note(trace(model, &graph, at)),
                         None => diagnostic.note(format!("ending `{}` is never reached", model.endings[*e].name)),
                     },

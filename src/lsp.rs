@@ -27,7 +27,7 @@ use crate::syntax::{STAGE, Span};
 pub const KEYWORDS: [&str; 36] = [
     "import", "export", "enum", "bool", "int", "const", "start", "stage", "rule", "default", "offer", "limit", "weight", "when", "clamp", "ending", "assert",
     "checkpoint", "all", "any", "count", "sum", "min", "max", "math", "if", "else", "foreach", "print", "return", "true", "false", "always", "sometimes",
-    "reachable", "fires",
+    "reaches", "fires",
 ];
 
 const TOKEN_TYPES: [&str; 12] = ["keyword", "type", "enumMember", "variable", "property", "function", "namespace", "method", "event", "macro", "class", "parameter"];

@@ -871,7 +871,7 @@ impl<'a> Grounder<'a> {
             let beside: Vec<&str> = bindings.iter().map(|binding| binding.name).collect();
             let error = self.names.unknown_beside(path, &spaces, "name", &beside);
             self.errors.push(match n {
-                "reachable" | "fires" => error.note(format!("`{n}(...)` is a claim about the story; it stands only in an `assert`, alone or as a condition inside `always` and `sometimes`")),
+                "reaches" | "fires" => error.note(format!("`{n}(...)` is a claim about the story; it stands only in an `assert`, alone or as a condition inside `always` and `sometimes`")),
                 "always" | "sometimes" => error.note(format!("`{n}(...)` is a claim about the whole story; it stands only in an `assert`, not inside another claim")),
                 "min" | "max" | "clamp" => error.note(format!("the function is `math.{n}(...)`")),
                 "all" | "any" | "count" | "sum" => error.note(format!("write `{n}(T x)` with an enum and a name, then what it applies to")),
@@ -1410,7 +1410,7 @@ impl<'a> Grounder<'a> {
                 let parts = self.each(parameter, &bindings).into_iter().map(|inner| Task::Condition(*body, inner, true)).collect();
                 join(*fold == Fold::All, parts);
             }
-            claim @ (ExpressionKind::Reachable(_) | ExpressionKind::Fires(_)) => {
+            claim @ (ExpressionKind::Reaches(_) | ExpressionKind::Fires(_)) => {
                 let goal = self.goal(claim, &bindings);
                 let place = self.variables.len() + place_of(&mut self.ahead, goal);
                 tasks.push(Task::Emit(Op::TestVariable(place as u32, Operator::Equal, 1)));
@@ -1589,8 +1589,8 @@ impl<'a> Grounder<'a> {
                     out.sometimes.push(self.condition(*condition, &Bindings::default()));
                     (Check::Sometimes(out.sometimes.len() - 1), &[])
                 }
-                ExpressionKind::Reachable(_) | ExpressionKind::Fires(_) => match self.goal(&claim.kind, &Bindings::default()) {
-                    Goal::Ending(ending) => (Check::Reachable(ending), &[]),
+                ExpressionKind::Reaches(_) | ExpressionKind::Fires(_) => match self.goal(&claim.kind, &Bindings::default()) {
+                    Goal::Ending(ending) => (Check::Reaches(ending), &[]),
                     Goal::Fires(schema) => (Check::Fires(schema), &[]),
                     Goal::Instance(rule) => (Check::Instance(place_of(&mut out.watched, rule)), &[]),
                 },
@@ -1610,9 +1610,9 @@ impl<'a> Grounder<'a> {
         checks
     }
 
-    // What `reachable(ending)` or `fires(rule)` names.
+    // What `reaches(ending)` or `fires(rule)` names.
     fn goal(&mut self, claim: &'a ExpressionKind, bindings: &Bindings<'a>) -> Goal {
-        if let ExpressionKind::Reachable(reference) = claim {
+        if let ExpressionKind::Reaches(reference) = claim {
             let symbol = self.known(self.names.find(&reference.path, &[Space::Ending], "ending"));
             if !reference.arguments.is_empty() {
                 self.errors.push(Diagnostic::error("an ending takes no arguments", reference.span.clone(), "drop the arguments"));
@@ -2035,7 +2035,7 @@ fn binds_first(error: Diagnostic) -> Diagnostic {
 
 fn not_a_claim(span: &Span) -> Diagnostic {
     Diagnostic::error("an `assert` is made of claims about the story", span.clone(), "not a claim")
-        .note("claims are `always(...)`, `sometimes(...)`, `reachable(...)` and `fires(...)`, joined by `!`, `&&` and `||`; a condition stands inside `always` or `sometimes`")
+        .note("claims are `always(...)`, `sometimes(...)`, `reaches(...)` and `fires(...)`, joined by `!`, `&&` and `||`; a condition stands inside `always` or `sometimes`")
 }
 
 // The steps of one expression while they are put together.

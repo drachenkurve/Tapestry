@@ -460,15 +460,15 @@ fn a_condition_asks_what_is_still_ahead() {
         )
     };
     for claim in [
-        "reachable(평화) && sometimes(!reachable(평화))",
-        "always(텐페니_사망 || stage == 결말 || reachable(평화))",
-        "always(stage != 텐페니_타워 || reachable(유혈))",
-        "always(!텐페니_사망 || !reachable(평화) && !fires(처형))",
+        "reaches(평화) && sometimes(!reaches(평화))",
+        "always(텐페니_사망 || stage == 결말 || reaches(평화))",
+        "always(stage != 텐페니_타워 || reaches(유혈))",
+        "always(!텐페니_사망 || !reaches(평화) && !fires(처형))",
         "always(stage != 텐페니_타워 || 캡 == 2 || fires(약탈)) && always(캡 < 2 || !fires(약탈))",
         "always(all(동료 x) (stage == 결말 || 떠남[x] || fires(이별(x))))",
         "sometimes(떠남[도그미트] && !fires(이별(도그미트)) && fires(이별(포크스)))",
         "always(count(동료 x) fires(이별(x)) <= 2) && fires(이별(도그미트)) && !always(fires(이별(도그미트)))",
-        "always((reachable(평화) == true) == (!텐페니_사망 && (stage == 결말 || reachable(평화))))",
+        "always((reaches(평화) == true) == (!텐페니_사망 && (stage == 결말 || reaches(평화))))",
     ] {
         for threads in [1, 4] {
             let model = model(&story(claim)).1.unwrap_or_else(|errors| panic!("{claim}: {errors:?}"));
@@ -478,10 +478,10 @@ fn a_condition_asks_what_is_still_ahead() {
         }
     }
 
-    let (diagnostics, _) = run(&story("always(stage == 결말 || reachable(평화))"));
+    let (diagnostics, _) = run(&story("always(stage == 결말 || reaches(평화))"));
     assert_eq!(diagnostics[0].notes, ["`always` is broken", "trace: start `텐페니_타워` -> 텐페니_타워.처형", "state: stage `텐페니_타워`, 텐페니_사망 = true (the rest as at the start)"]);
     assert_eq!(messages(&story("always(fires(이별(동행)))")), ["unknown name `동행`"]);
-    assert_eq!(messages(&story("always(reachable(없음))")), ["unknown ending `없음`"]);
+    assert_eq!(messages(&story("always(reaches(없음))")), ["unknown ending `없음`"]);
     assert_eq!(messages(&story("always(sometimes(캡 > 0))")), ["unknown name `sometimes`"]);
     // Two claims about one instance both see it fire.
     assert_eq!(messages(&(story("fires(이별(도그미트))") + " assert 또 fires(이별(도그미트));")), Vec::<String>::new());
@@ -955,10 +955,10 @@ fn asserts_combine_search_results() {
 
         ending 처형 when 텐페니_사망;
         ending 숨겨진_엔딩 when 캡 > 100;
-        assert 처형할_수_있다 reachable(처형) && sometimes(텐페니_사망);
+        assert 처형할_수_있다 reaches(처형) && sometimes(텐페니_사망);
         assert 체납은_미정 !fires(체납);
-        assert 숨겨진_엔딩은_막힘 !reachable(숨겨진_엔딩);
-        assert 둘_중_하나 reachable(숨겨진_엔딩) || fires(텐페니_처형);
+        assert 숨겨진_엔딩은_막힘 !reaches(숨겨진_엔딩);
+        assert 둘_중_하나 reaches(숨겨진_엔딩) || fires(텐페니_처형);
     ";
 
     // The asserts hold, and they silence the unreachable ending and the rule that never fires.
@@ -993,7 +993,7 @@ fn assert_names_must_exist() {
         }
 
         ending 끝;
-        assert 가 reachable(없는_엔딩) || fires(없는_규칙);
+        assert 가 reaches(없는_엔딩) || fires(없는_규칙);
     ";
     let found = messages(source);
     assert!(has(&found, "unknown ending `없는_엔딩`"), "{found:?}");
@@ -1183,7 +1183,7 @@ fn modules_may_use_each_other_and_are_read_once() {
 
 #[test]
 fn stages_rules_and_endings_cross_modules() {
-    let main = "import 볼트;\nstart 메가톤;\nstage 메가톤 { rule 떠나기 { stage = 볼트_안; } }\nending 여기 when stage == 볼트_안;\nassert 쉼 fires(볼트_안.쉬기) && fires(볼트.쉬기) && fires(쉬기) && !reachable(여기);";
+    let main = "import 볼트;\nstart 메가톤;\nstage 메가톤 { rule 떠나기 { stage = 볼트_안; } }\nending 여기 when stage == 볼트_안;\nassert 쉼 fires(볼트_안.쉬기) && fires(볼트.쉬기) && fires(쉬기) && !reaches(여기);";
     let vault = "bool 쉬었음 = false;\nexport stage 볼트_안 { rule 쉬기 limit 1 { 쉬었음 = true; } }\nexport ending 먼저 when 쉬었음;";
     let (_, model) = load_files(&[("main.tap", main), ("볼트.tap", vault)]);
     let (diagnostics, summary) = check::check(&model.unwrap().unwrap(), 4, search::STATE_LIMIT, false);
@@ -2056,10 +2056,10 @@ fn stage_is_the_only_reserved_word() {
 #[test]
 fn an_assert_is_a_name_and_a_claim() {
     let story = |claim: &str| messages(&format!("start 곳; stage 곳 {{ }} ending 끝; assert {claim};"));
-    assert_eq!(story("하나 reachable(끝)"), Vec::<String>::new());
-    assert_eq!(story("하나 (reachable(끝) || !reachable(끝)) && always(stage == 곳)"), Vec::<String>::new());
+    assert_eq!(story("하나 reaches(끝)"), Vec::<String>::new());
+    assert_eq!(story("하나 (reaches(끝) || !reaches(끝)) && always(stage == 곳)"), Vec::<String>::new());
     assert_eq!(story("always(stage == 곳)"), ["expected a name for the assert, found `always`"]);
-    assert_eq!(story("하나: reachable(끝)"), ["unexpected character `:`"]);
+    assert_eq!(story("하나: reaches(끝)"), ["unexpected character `:`"]);
 }
 
 #[test]
@@ -2209,7 +2209,7 @@ fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
 
     out += &format!("assert x1 always({});\n", condition(&mut pick));
     out += &format!("assert x2 sometimes({});\n", condition(&mut pick));
-    out += &format!("assert x3 fires({}) || !reachable(e1);\n", names[pick(names.len() as u64)]);
+    out += &format!("assert x3 fires({}) || !reaches(e1);\n", names[pick(names.len() as u64)]);
     out
 }
 
@@ -2281,8 +2281,8 @@ fn extreme_stories_give_errors_not_crashes() {
         story("", &nested("if (!떠남) { ", "", "}", n), "떠남"),
         story("enum 상점 { 고물상 }", &nested("foreach (상점 x) { ", "", "}", n), "떠남"),
         story("", &format!("if (떠남) {{ }} {}", "else if (떠남) { } ".repeat(n)), "떠남"),
-        story("", "", "떠남; assert 확인 ").replace("확인 ;", &format!("확인 {};", nested("!", "reachable(끝)", "", n))),
-        story("", "", "떠남; assert 확인 ").replace("확인 ;", &format!("확인 {};", nested("(", "reachable(끝)", ")", n))),
+        story("", "", "떠남; assert 확인 ").replace("확인 ;", &format!("확인 {};", nested("!", "reaches(끝)", "", n))),
+        story("", "", "떠남; assert 확인 ").replace("확인 ;", &format!("확인 {};", nested("(", "reaches(끝)", ")", n))),
         story(&calls("떠남", ""), "", &format!("c{}()", n - 1)),
         story(&calls("!떠남", "!"), "", &format!("c{}()", n - 1)),
         story(&backward("true"), "", &format!("떠남 && !c{}", n - 1)),

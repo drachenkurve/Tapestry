@@ -330,7 +330,7 @@ pub struct Model {
     // Conditions under `always(...)` and `sometimes(...)`, indexed by Check.
     pub always: Vec<Code>,
     pub sometimes: Vec<Code>,
-    // What `reachable` and `fires` inside those ask about.
+    // What `reaches` and `fires` inside those ask about.
     // Whether a play can still get there from a state is known once the search is done, and then stands behind the variables of the state.
     pub ahead: Vec<Goal>,
     // The rule instances that asserts name, indexed by Check.
@@ -351,7 +351,7 @@ pub enum Goal {
 pub enum Check {
     Always(usize),
     Sometimes(usize),
-    Reachable(usize),
+    Reaches(usize),
     // Some instance of a rule fires, or the one watched instance does.
     Fires(usize),
     Instance(usize),

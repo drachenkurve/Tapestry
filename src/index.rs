@@ -192,7 +192,7 @@ impl Index {
                     ExpressionKind::Fold(_, parameter, body) => {
                         inside.extend(parameters(std::slice::from_ref(parameter)).chain([Visit::Expression(*body), Visit::Leave(depth)]));
                     }
-                    ExpressionKind::Reachable(reference) => self.mention(&reference.path, &[Space::Ending]),
+                    ExpressionKind::Reaches(reference) => self.mention(&reference.path, &[Space::Ending]),
                     ExpressionKind::Fires(reference) => self.rule(reference, &mut inside),
                 },
                 Visit::Statement(statement) => match &tree.statements[statement] {

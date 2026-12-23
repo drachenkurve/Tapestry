@@ -37,7 +37,7 @@ const BRACKETS: [(&str, Brackets, &str); 2] = [("[", Brackets::Square, "]"), ("(
 
 const FOLDS: [(&str, Fold); 6] = [("all", Fold::All), ("any", Fold::Any), ("count", Fold::Count), ("sum", Fold::Sum), ("min", Fold::Min), ("max", Fold::Max)];
 
-const CLAIMS: [(&str, Function); 4] = [("always", Function::Always), ("sometimes", Function::Sometimes), ("reachable", Function::Reachable), ("fires", Function::Fires)];
+const CLAIMS: [(&str, Function); 4] = [("always", Function::Always), ("sometimes", Function::Sometimes), ("reaches", Function::Reaches), ("fires", Function::Fires)];
 
 const ASSIGNMENTS: [(&str, Option<Arithmetic>); 6] = [
     ("=", None),
@@ -52,7 +52,7 @@ const ASSIGNMENTS: [(&str, Option<Arithmetic>); 6] = [
 #[derive(Clone, Copy, PartialEq)]
 enum Claims {
     None,
-    // Inside `always` and `sometimes`, about the state: `reachable` and `fires`.
+    // Inside `always` and `sometimes`, about the state: `reaches` and `fires`.
     Ahead,
     All,
 }
@@ -108,7 +108,7 @@ enum Function {
     Clamp,
     Always,
     Sometimes,
-    Reachable,
+    Reaches,
     Fires,
 }
 
@@ -211,7 +211,7 @@ impl Parser<'_> {
 
         match word {
             "all" | "any" | "count" | "sum" | "min" | "max" | "foreach" => self.is_binder_at(1),
-            "if" | "print" | "always" | "sometimes" | "reachable" | "fires" => self.is_symbol_at(1, "("),
+            "if" | "print" | "always" | "sometimes" | "reaches" | "fires" => self.is_symbol_at(1, "("),
             "default" | "offer" => self.is_word_at(1, "rule"),
             "return" => !self.is_symbol_at(1, "[") && !self.is_symbol_at(1, ".") && !ASSIGNMENTS.iter().any(|(symbol, _)| self.is_symbol_at(1, symbol)),
             "const" => self.is_name_at(1),
@@ -1060,7 +1060,7 @@ impl Parser<'_> {
 
         let stands = |claims: Claims, function: Function| match claims {
             Claims::None => false,
-            Claims::Ahead => matches!(function, Function::Reachable | Function::Fires),
+            Claims::Ahead => matches!(function, Function::Reaches | Function::Fires),
             Claims::All => true,
         };
         Ok(CLAIMS.into_iter().find(|(word, function)| stands(self.claims, *function) && self.eat_keyword(word)).map(|(_, function)| function))
@@ -1085,7 +1085,7 @@ impl Parser<'_> {
         };
 
         let inside = &self.tree.expressions[argument];
-        if let (Function::Reachable | Function::Fires, ExpressionKind::Name(Reference { arguments, brackets: Brackets::Round, .. })) = (function, &inside.kind)
+        if let (Function::Reaches | Function::Fires, ExpressionKind::Name(Reference { arguments, brackets: Brackets::Round, .. })) = (function, &inside.kind)
             && arguments.is_empty()
         {
             return Err(Diagnostic::error("empty `( )` belongs to a function", inside.span.clone(), "drop the `( )`"));
@@ -1094,10 +1094,10 @@ impl Parser<'_> {
         Ok(match (function, &inside.kind) {
             (Function::Always, _) => ExpressionKind::Always(argument),
             (Function::Sometimes, _) => ExpressionKind::Sometimes(argument),
-            (Function::Reachable, ExpressionKind::Name(reference)) => ExpressionKind::Reachable(reference.clone()),
+            (Function::Reaches, ExpressionKind::Name(reference)) => ExpressionKind::Reaches(reference.clone()),
             (Function::Fires, ExpressionKind::Name(reference)) => ExpressionKind::Fires(reference.clone()),
             _ => {
-                let wanted = if function == Function::Reachable { "an ending" } else { "a rule" };
+                let wanted = if function == Function::Reaches { "an ending" } else { "a rule" };
                 return Err(Diagnostic::error(format!("expected the name of {wanted}"), inside.span.clone(), "not a name"));
             }
         })

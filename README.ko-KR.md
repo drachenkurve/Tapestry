@@ -143,7 +143,7 @@ stage 텐페니_타워 {
 
 assert 빚지면_가난 always(빚 == 0 || 캡 == 0);
 assert 호감_예산 always(sum(동료 x) 호감[x] <= 4);
-assert 타워_이야기 reachable(둘_다_완료) && fires(텐페니_처형);
+assert 타워_이야기 reaches(둘_다_완료) && fires(텐페니_처형);
 
 checkpoint 부자로_시작 { 캡 = 25; stage = 텐페니_타워; }    // 추가 시작 상태, 이것도 검사합니다
 
@@ -177,7 +177,7 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 | 표현식 | 값 | 정수, `true`, `false`, 이름 |
 | | 연산자 | 논리, 비교, 산술, 묶음 연산자 `all`, `any`, `count`, `sum`, `min`, `max` |
 | | 함수 | `math.min`, `math.max`, `math.clamp`, 직접 선언한 함수 |
-| | 주장 | `always`, `sometimes`, `reachable`, `fires` |
+| | 주장 | `always`, `sometimes`, `reaches`, `fires` |
 
 블록마다 넣을 수 있는 것이 다릅니다.
 
@@ -227,7 +227,7 @@ enum 이름으로는 타입 자리에 오는 `bool`, `int`, `clamp`, `const`를 
 | `stage` | 조건, `==`나 `!=`의 어느 쪽이든 | 현재 스테이지를 스테이지 이름과 비교합니다 |
 | `always` | assert, `(` 앞 | `start`에서 도달할 수 있는 모든 상태에서 조건이 참입니다 |
 | `sometimes` | assert, `(` 앞 | `start`에서 도달할 수 있는 어떤 상태에서 조건이 참입니다 |
-| `reachable` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이가 그 엔딩으로 끝납니다. `always`와 `sometimes` 안에서는 그 상태에서 이어지는 플레이를 뜻합니다 |
+| `reaches` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이가 그 엔딩으로 끝납니다. `always`와 `sometimes` 안에서는 그 상태에서 이어지는 플레이를 뜻합니다 |
 | `fires` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이에서 그 규칙이 발동합니다. 인자가 있으면 그 인스턴스 하나를 뜻합니다. `always`와 `sometimes` 안에서는 그 상태에서 이어지는 플레이를 뜻합니다 |
 | `stage` | 문장, `=` 앞 | 다른 스테이지로 옮깁니다. 뒤의 문장도 그대로 실행됩니다 |
 | `if`, `else` | 문장 | 조건에 따라 한쪽 블록만 실행합니다 |
@@ -286,7 +286,7 @@ operand     = integer
             | "math" "." ( "min" | "max" ) "(" expression "," expression ")"
             | "math" "." "clamp" "(" expression "," expression "," expression ")"
             | ( "always" | "sometimes" ) "(" expression ")"
-            | ( "reachable" | "fires" ) "(" reference ")" ;
+            | ( "reaches" | "fires" ) "(" reference ")" ;
 reference   = path [ "[" expression { "," expression } "]" | "(" [ expression { "," expression } ] ")" ] ;
 variable    = path [ "[" expression { "," expression } "]" ] ;
 path        = name { "." name } ;
@@ -372,17 +372,17 @@ ending `둘_다_완료` prints:
 - 상태는 현재 스테이지, 모든 변수, 규칙 카운터로 이루어집니다.
 - 문장은 적힌 순서대로 실행됩니다. `stage = ...;` 뒤의 문장도 실행됩니다.
 - `offer rule`은 받거나 거절하고, 한 번만 결정합니다. 거절은 `fires`에서 발동으로 치지 않습니다.
-- `limit`은 규칙을 막기만 합니다. 횟수를 세려면 규칙에서 변수를 바꿉니다: `int[0, 4] 상자_수 = 0;`과 `상자_수 += 1;`. 다섯 번째 발동이 가능하면 규칙이 조용히 멈추지 않고 재현 경로와 함께 오류가 납니다.
+- `limit`은 규칙을 막기만 하고 횟수를 읽을 수는 없습니다. 횟수를 세려면 규칙에서 변수를 바꿉니다: `int[0, 4] 상자_수 = 0;`과 `상자_수 += 1;`. 다섯 번째 발동이 가능하면 규칙이 조용히 멈추지 않고 재현 경로와 함께 오류가 납니다.
 - `int`가 범위를 벗어나면 오류입니다. `clamp`인 `int`는 경계에서 멈춥니다.
 
-`reachable`과 `fires`로 플레이 도중에 아직 가능한 것도 물을 수 있습니다.
+`reaches`와 `fires`는 플레이 도중에 아직 가능한 것도 물을 수 있습니다. 엔딩 `평화`와 마지막 스테이지 `결말`이 있는 이야기의 예시입니다.
 
 ```
-assert 처형만_막는다 always(텐페니_사망 || stage == 결말 || reachable(평화));    // 다른 이유로는 엔딩이 막히지 않음
-assert 놓칠_수_있다 sometimes(!reachable(평화));                              // 엔딩이 막히는 일이 있음
+assert 처형만_막는다 always(텐페니_사망 || stage == 결말 || reaches(평화));    // 다른 이유로는 엔딩이 막히지 않음
+assert 놓칠_수_있다 sometimes(!reaches(평화));                              // 엔딩이 막히는 일이 있음
 ```
 
-첫 번째가 실패하면 재현 경로가 엔딩을 막은 선택에서 끝납니다. 플레이가 다른 엔딩으로 끝난 상태에서는 `reachable(평화)`가 거짓입니다.
+첫 번째가 실패하면 재현 경로가 엔딩을 막은 선택에서 끝납니다. 플레이가 다른 엔딩으로 끝난 상태에서는 `reaches(평화)`가 거짓입니다.
 
 assert의 주장과 "도달 불가", "발동하지 않음" 진단은 `start`에서 시작한 플레이만 봅니다.
 
@@ -449,7 +449,7 @@ assert의 주장과 "도달 불가", "발동하지 않음" 진단은 `start`에�
 
 `editors/vscode`에 VS Code 확장이 있습니다.
 
-- 입력하는 동안 이름과 타입 오류를 보여 줍니다.
+- 입력하는 동안 문법, 이름, 타입 오류를 보여 줍니다. 문법 오류가 있어도 나머지 기능은 계속 동작합니다.
 - 저장하면 바뀐 이야기를 백그라운드에서 전부 탐색합니다. 고쳐서 다시 저장하면 이전 탐색은 취소합니다.
 - 정의로 이동, 참조 찾기, 이름 바꾸기, 개요, 자동 완성, 호버, 강조 표시를 지원합니다.
 

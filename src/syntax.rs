@@ -153,7 +153,7 @@ pub enum ExpressionKind {
     Always(usize),
     Sometimes(usize),
     // Some play ends in this ending, or fires this rule.
-    Reachable(Reference),
+    Reaches(Reference),
     Fires(Reference),
 }
 
