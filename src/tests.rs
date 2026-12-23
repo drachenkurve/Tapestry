@@ -741,6 +741,25 @@ fn a_missing_import_says_where_paths_start() {
 }
 
 #[test]
+fn a_function_takes_a_bool() {
+    let story = |rule: &str| {
+        format!(
+            "int[0, 9] 캡 = 0; bool 무장 = false;
+            bool 둘_다(bool a, bool b) {{ return a && b; }}
+            int 값(bool 비쌈, int n) {{ if (비쌈) {{ return n * 2; }} return n; }}
+            start 메가톤;
+            stage 메가톤 {{ rule 무장하기 limit 1 {{ 무장 = true; }} {rule} }}
+            ending 끝 when 캡 == 4;"
+        )
+    };
+    let (diagnostics, summary) = run(&story("rule 사기 limit 1 when 둘_다(무장, 캡 < 5) { 캡 += 값(무장 && 캡 == 0, 2); }"));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(summary.unwrap().reached, ["끝"]);
+    assert_eq!(messages(&story("rule 사기 limit 1 when 둘_다(캡, 무장) { 캡 += 4; }")), ["`캡` is an int, not a bool"]);
+    assert_eq!(messages(&story("rule 사기(bool 급함) limit 1 { 캡 += 4; }")), ["only a function takes a `bool` or an `int` parameter"]);
+}
+
+#[test]
 fn stuck_on_range_is_not_an_endless_loop() {
     let source = "
         int[0, 3] 방사능 = 2;

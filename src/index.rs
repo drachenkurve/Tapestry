@@ -239,5 +239,5 @@ fn statements(list: &[usize]) -> impl Iterator<Item = Visit<'_>> {
 }
 
 fn parameters(list: &[Parameter]) -> impl Iterator<Item = Visit<'_>> {
-    list.iter().flat_map(|parameter| parameter.type_name.iter().map(Visit::Type).chain([Visit::Enter(&parameter.name, SymbolKind::Parameter)]))
+    list.iter().flat_map(|parameter| type_of(&parameter.type_name).chain([Visit::Enter(&parameter.name, SymbolKind::Parameter)]))
 }

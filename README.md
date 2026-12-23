@@ -255,7 +255,7 @@ indices     = "[" path { "," path } "]" ;
 initial     = expression | "{" entry { "," entry } [ "," ] "}" ;    (* the second only after indices *)
 entry       = "[" path { "," path } "]" "=" expression ;
 parameters  = "(" parameter { "," parameter } ")" ;
-parameter   = ( path | "int" ) name ;
+parameter   = type name ;    (* only a function takes "bool" or "int" *)
 rule        = [ "default" | "offer" ] "rule" name [ parameters ]
               { "limit" expression | "weight" expression } [ "when" expression ] block ;    (* each at most once *)
 
@@ -325,7 +325,7 @@ From tightest to loosest; `( )` groups any of them.
 - A function is worked out at every call. It is called with `( )`, also without parameters.
 - It gives a `bool`, an `int` or a constant of an enum, by the type in front of its name.
 - It cannot change the state, print or call itself, and every way through it has to reach a `return`.
-- A function takes enums and `int`s; a rule takes only enums, with one choice for each constant.
+- A function takes enums, `int`s and `bool`s; a rule takes only enums, with one choice for each constant.
 - A parameter or a `const` in a block cannot be changed. It may hide a variable outside, but not a parameter or `const` around it.
 
 ### Modules

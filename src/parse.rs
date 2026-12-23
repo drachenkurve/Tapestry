@@ -272,13 +272,16 @@ impl Parser<'_> {
         Ok(out)
     }
 
-    // `동료 x` or `int x`.
+    // `동료 x`, `int x` or `bool x`.
     fn parameter(&mut self) -> Result<Parameter, Diagnostic> {
         let type_name = if self.is_word_at(0, "int") {
             self.keyword();
-            None
+            TypeName::Int
+        } else if self.is_word_at(0, "bool") {
+            self.keyword();
+            TypeName::Bool
         } else {
-            Some(self.path()?)
+            TypeName::Enum(self.path()?)
         };
         Ok(Parameter { type_name, name: self.value_name()? })
     }

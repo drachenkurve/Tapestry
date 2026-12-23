@@ -51,7 +51,8 @@ enum Bound<'a> {
     Written(usize, ValueKind, Bindings<'a>),
     // A place after the variables.
     Local(usize, ValueKind),
-    Unknown,
+    // A value of this type that only a call gives.
+    Unknown(ValueKind),
 }
 
 impl<'a> Bindings<'a> {
@@ -102,7 +103,7 @@ enum Found<'a> {
     Written(usize, ValueKind, Bindings<'a>),
     // One of several by the state: each with the expressions, written under these names, that have to be at these positions of their enums for it.
     Choice(Bindings<'a>, Vec<(Guards, Found<'a>)>),
-    Unknown,
+    Unknown(ValueKind),
 }
 
 // Expressions of an enum, and the position each has to have.
@@ -168,7 +169,7 @@ impl Found<'_> {
             Found::Bool(_) => ValueKind::Bool,
             Found::Definition(.., kind) => *kind,
             Found::Choice(_, alternatives) => alternatives.first().map_or(ValueKind::Int, |(_, found)| found.kind()),
-            Found::Unknown => ValueKind::Int,
+            Found::Unknown(kind) => *kind,
         }
     }
 }
@@ -668,26 +669,27 @@ impl<'a> Grounder<'a> {
         self.enumeration_index.get(&symbol).copied()
     }
 
-    // The enum of each parameter, or None for an `int`; None in all if one of them is wrong.
-    fn parameter_types(&mut self, parameters: &[Parameter]) -> Option<Vec<Option<usize>>> {
+    // The type of each parameter; None in all if one of them names no enum.
+    fn parameter_types(&mut self, parameters: &[Parameter]) -> Option<Vec<ValueKind>> {
         for (i, parameter) in parameters.iter().enumerate() {
             if parameters[..i].iter().any(|p| p.name.text == parameter.name.text) {
                 self.errors.push(duplicate("parameter", &parameter.name));
             }
         }
 
-        let types: Vec<Option<usize>> = parameters.iter().map(|p| p.type_name.as_ref().and_then(|path| self.enumeration_of(path))).collect();
-        types.iter().zip(parameters).all(|(found, p)| found.is_some() || p.type_name.is_none()).then_some(types)
+        let types: Vec<Option<ValueKind>> = parameters.iter().map(|parameter| self.result_kind(&parameter.type_name)).collect();
+        types.into_iter().collect()
     }
 
-    // The same where each value makes an instance of its own, so an `int` cannot stand there.
+    // The same where each value makes an instance of its own, so only an enum can stand there.
     fn enum_types(&mut self, parameters: &[Parameter]) -> Option<Vec<usize>> {
         let types = self.parameter_types(parameters)?;
-        for parameter in parameters.iter().filter(|p| p.type_name.is_none()) {
-            self.errors.push(Diagnostic::error("only a function takes an `int` parameter", parameter.name.span.clone(), "here").note("name an enum: there is one instance for each of its constants"));
+        let enumerations: Vec<Option<usize>> = types.iter().map(|kind| if let ValueKind::Enum(enumeration) = kind { Some(*enumeration) } else { None }).collect();
+        for (parameter, _) in parameters.iter().zip(&enumerations).filter(|(_, enumeration)| enumeration.is_none()) {
+            self.errors.push(Diagnostic::error("only a function takes a `bool` or an `int` parameter", parameter.name.span.clone(), "here").note("name an enum: there is one instance for each of its constants"));
         }
 
-        types.into_iter().collect()
+        enumerations.into_iter().collect()
     }
 
     fn stage(&mut self, path: &Path) -> Option<usize> {
@@ -850,7 +852,7 @@ impl<'a> Grounder<'a> {
                 }
                 Bound::Written(value, kind, around) => Found::Written(*value, *kind, around.clone()),
                 Bound::Local(place, kind) => Found::Variable(*place, *kind),
-                Bound::Unknown => Found::Unknown,
+                Bound::Unknown(kind) => Found::Unknown(*kind),
             });
         }
 
@@ -903,10 +905,10 @@ impl<'a> Grounder<'a> {
                 }
 
                 // The arguments for parameters of an enum, each a constant or one of them by the state.
-                let enumerations: Vec<usize> = types.iter().flatten().copied().collect();
+                let enumerations: Vec<usize> = types.iter().filter_map(|kind| if let ValueKind::Enum(enumeration) = kind { Some(*enumeration) } else { None }).collect();
                 let mut chosen = Vec::new();
-                for (&argument, enumeration) in reference.arguments.iter().zip(&types) {
-                    if let Some(enumeration) = enumeration {
+                for (&argument, kind) in reference.arguments.iter().zip(&types) {
+                    if let ValueKind::Enum(enumeration) = kind {
                         chosen.push(self.argument(argument, *enumeration, bindings)?);
                     }
                 }
@@ -917,10 +919,10 @@ impl<'a> Grounder<'a> {
                         .arguments
                         .iter()
                         .zip(&types)
-                        .map(|(&argument, enumeration)| match enumeration {
+                        .map(|(&argument, &kind)| match kind {
                             // There is one constant for each parameter of an enum.
-                            Some(_) => constants.next().map_or(Bound::Unknown, Bound::Constant),
-                            None => Bound::Written(argument, ValueKind::Int, bindings.clone()),
+                            ValueKind::Enum(_) => constants.next().map_or(Bound::Unknown(kind), Bound::Constant),
+                            _ => Bound::Written(argument, kind, bindings.clone()),
                         })
                         .collect();
                     (guards, Found::Definition(symbol, definition, Bindings::new(definition.parameters(), bounds), gives))
@@ -1259,7 +1261,7 @@ impl<'a> Grounder<'a> {
             Found::Written(value, ValueKind::Bool, bindings) => tasks.push(Task::Condition(value, bindings, false)),
             Found::Written(value, ValueKind::Int, bindings) => tasks.push(Task::Number(value, bindings, times)),
             Found::Written(value, _, bindings) => tasks.push(Task::Value(value, bindings, times)),
-            Found::Unknown => tasks.push(unknown(ValueKind::Int)),
+            Found::Unknown(kind) => tasks.push(unknown(kind)),
             Found::Choice(bindings, alternatives) => {
                 // A number is worked out on its own, because deciding between them uses the running number.
                 let is_bool = alternatives.first().is_some_and(|(_, found)| found.kind() == ValueKind::Bool);
@@ -1653,7 +1655,7 @@ impl<'a> Grounder<'a> {
                 continue;
             };
 
-            let first = |&enumeration: &Option<usize>| enumeration.map_or(Bound::Unknown, |e| Bound::Constant(self.enumerations[e].constants[0]));
+            let first = |&kind: &ValueKind| if let ValueKind::Enum(enumeration) = kind { Bound::Constant(self.enumerations[enumeration].constants[0]) } else { Bound::Unknown(kind) };
             let bounds: Vec<Bound> = types.iter().map(first).collect();
             self.code(&declaration.block, vec![Task::Body(definition, Bindings::new(&declaration.parameters, bounds), kind)]);
         }

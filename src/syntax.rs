@@ -104,8 +104,8 @@ impl Reference {
 // `동료 x`: a parameter of a rule or function, or the variable of a fold or `foreach`.
 #[derive(Debug, Clone)]
 pub struct Parameter {
-    // The enum, or None for the `int` parameter of a function.
-    pub type_name: Option<Path>,
+    // An enum; in a function it can also be an `int` or a `bool`.
+    pub type_name: TypeName,
     pub name: Name,
 }
 

@@ -255,7 +255,7 @@ indices     = "[" path { "," path } "]" ;
 initial     = expression | "{" entry { "," entry } [ "," ] "}" ;    (* 두 번째는 indices 뒤에만 *)
 entry       = "[" path { "," path } "]" "=" expression ;
 parameters  = "(" parameter { "," parameter } ")" ;
-parameter   = ( path | "int" ) name ;
+parameter   = type name ;    (* "bool"과 "int"는 함수에만 *)
 rule        = [ "default" | "offer" ] "rule" name [ parameters ]
               { "limit" expression | "weight" expression } [ "when" expression ] block ;    (* 각각 한 번까지 *)
 
@@ -325,7 +325,7 @@ path        = name { "." name } ;
 - 함수는 부를 때마다 계산합니다. 파라미터가 없어도 `( )`로 부릅니다.
 - 함수는 이름 앞의 타입에 따라 `bool`, `int`, enum의 상수 중 하나를 돌려줍니다.
 - 함수는 상태를 바꾸거나 출력하거나 자기 자신을 부를 수 없고, 어느 길로 가도 `return`에 닿아야 합니다.
-- 함수의 파라미터는 enum과 `int`이고, 규칙의 파라미터는 enum뿐입니다. 규칙은 상수마다 선택지가 하나씩 생깁니다.
+- 함수의 파라미터는 enum, `int`, `bool`이고, 규칙의 파라미터는 enum뿐입니다. 규칙은 상수마다 선택지가 하나씩 생깁니다.
 - 파라미터와 블록 안의 `const`는 바꿀 수 없습니다. 바깥의 변수는 가릴 수 있지만, 자신을 둘러싼 파라미터나 `const`와는 이름이 달라야 합니다.
 
 ### 모듈
