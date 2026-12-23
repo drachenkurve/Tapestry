@@ -16,11 +16,11 @@ use crate::check;
 use crate::diagnostic::{Diagnostic, Level, SourceMap};
 use crate::ground;
 use crate::index::Index;
-use crate::lexer::{self, TokenKind};
+use crate::lexer::{self, Token, TokenKind};
 use crate::load::{self, Files as _, Loaded, Outline};
 use crate::memory;
 use crate::model::Model;
-use crate::names::SymbolKind;
+use crate::names::{Symbol, SymbolKind};
 use crate::search;
 use crate::syntax::{STAGE, Span};
 
@@ -791,7 +791,7 @@ impl Server {
             }
             "textDocument/documentSymbol" => json(self.outline(&parameters::<lsp::DocumentSymbolParams>(params).ok_or_else(invalid)?.text_document.uri)),
             "textDocument/completion" => {
-                json(self.completion(&parameters::<lsp::CompletionParams>(params).ok_or_else(invalid)?.text_document_position.text_document.uri))
+                json(self.completion(&parameters::<lsp::CompletionParams>(params).ok_or_else(invalid)?.text_document_position))
             }
             "textDocument/semanticTokens/full" => json(self.semantic_tokens(&parameters::<lsp::SemanticTokensParams>(params).ok_or_else(invalid)?.text_document.uri)),
             _ => return Err((ErrorCode::MethodNotFound, format!("unhandled method `{method}`"))),
@@ -833,7 +833,12 @@ impl Server {
         let (_, start) = source.line_at(local);
         let end = source.text[local..].find('\n').map_or(source.text.len(), |i| local + i);
         let line = source.text[start..end].trim();
-        let value = format!("```tapestry\n{line}\n```\n{} `{}`", declared.kind.word(), declared.name);
+        // The comment right above it says what it is for; above a parameter it is about the rule.
+        let above = if declared.kind == SymbolKind::Parameter { "" } else { &source.text[..start] };
+        let mut comment: Vec<&str> = above.lines().rev().map_while(|line| line.trim().strip_prefix("//")).map(str::trim).collect();
+        comment.reverse();
+        let comment = if comment.is_empty() { String::new() } else { format!("\n\n{}", comment.join("\n")) };
+        let value = format!("```tapestry\n{line}\n```\n{} `{}`{comment}", declared.kind.word(), declared.name);
         Some(lsp::Hover { contents: lsp::HoverContents::Markup(lsp::MarkupContent { kind: lsp::MarkupKind::Markdown, value }), range: None })
     }
 
@@ -949,17 +954,22 @@ impl Server {
         Some(lsp::DocumentSymbolResponse::Nested(out))
     }
 
-    fn completion(&self, uri: &lsp::Uri) -> lsp::CompletionResponse {
+    fn completion(&self, position: &lsp::TextDocumentPositionParams) -> lsp::CompletionResponse {
         let mut items: Vec<lsp::CompletionItem> = KEYWORDS
             .iter()
             .map(|k| lsp::CompletionItem { label: k.to_string(), kind: Some(lsp::CompletionItemKind::KEYWORD), ..Default::default() })
             .collect();
 
-        if let Some((analysis, file)) = self.locate(uri)
+        if let Some((analysis, file)) = self.locate(&position.text_document.uri)
             && let Some(index) = &analysis.index
         {
+            let source = &analysis.map.files[file];
+            let offset = analysis.map.offset(file, position.position.line, position.position.character);
+            let (tokens, _) = lexer::tokenize(&source.text, source.base);
+            let is_inner = |symbol: &Symbol| matches!(symbol.kind, SymbolKind::Parameter | SymbolKind::Local);
+            let inner = index.names.symbols.iter().filter(|s| s.module == file && is_inner(s) && reaches(&tokens, s, offset));
             let mut seen = HashSet::new();
-            for declared in index.names.visible(file).filter(|s| !matches!(s.kind, SymbolKind::Parameter | SymbolKind::Local)) {
+            for declared in inner.chain(index.names.visible(file).filter(|s| !is_inner(s))) {
                 if seen.insert(declared.name.clone()) {
                     items.push(lsp::CompletionItem {
                         label: declared.name.clone(),
@@ -1007,6 +1017,41 @@ impl Server {
         let path = map.file_of(span.start).map_or_else(PathBuf::new, |file| self.files.canonical(&map.files[file].path));
         lsp::Location { uri: uri_of(&path), range: range_of(map, span) }
     }
+}
+
+// Whether a parameter or a `const` in a block can be used at this offset.
+fn reaches(tokens: &[Token], declared: &Symbol, offset: usize) -> bool {
+    let Some(at) = tokens.iter().position(|token| token.span == declared.span).filter(|_| declared.span.end <= offset) else {
+        return false;
+    };
+
+    // The parameter of `all(T x)` lasts for its expression, any other one up to the end of the block behind it.
+    let is_parameter = declared.kind == SymbolKind::Parameter;
+    let is_word = |token: &Token, words: &[&str]| matches!(&token.kind, TokenKind::Word(word) if words.contains(&word.as_str()));
+    let opening = tokens[..at].iter().rposition(|token| token.kind == TokenKind::Symbol("(")).unwrap_or(0);
+    let folds = is_parameter && opening > 0 && is_word(&tokens[opening - 1], &["all", "any", "count", "sum", "min", "max"]);
+    let mut depth = i32::from(is_parameter);
+    for token in tokens[at + 1..].iter().take_while(|token| token.span.start < offset) {
+        let TokenKind::Symbol(symbol) = token.kind else {
+            continue;
+        };
+
+        if folds && depth == 0 && symbol == "{" {
+            return false;
+        }
+
+        depth += match symbol {
+            "(" | "[" | "{" => 1,
+            ")" | "]" | "}" => -1,
+            _ => 0,
+        };
+
+        if depth < 0 || (is_parameter && depth == 0 && matches!(symbol, "}" | ";")) {
+            return false;
+        }
+    }
+
+    true
 }
 
 fn range_of(map: &SourceMap, span: &Span) -> lsp::Range {
@@ -1317,5 +1362,35 @@ mod tests {
         client.request("shutdown", Value::Null);
         client.notify("exit", Value::Null);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn completion_knows_what_is_in_scope() {
+        let source = "enum 동료 { 도그미트 }\nbool 떠남[동료] = false;\nstage 메가톤 { rule 이별(동료 누구) when all(동료 모두) (떠남[모두]) { const int 몫 = 1; foreach (동료 각자) { 떠남[각자] = true; } 떠남[누구] = ; } rule 다음 { } }";
+        let (tokens, _) = lexer::tokenize(source, 0);
+        let index = Index::new(&load::load(Path::new("main.tap"), &mut SourceMap::default(), &Only(source)).unwrap());
+        let offered = |before: &str| -> Vec<&str> {
+            let offset = source.find(before).unwrap() + before.len();
+            index.names.symbols.iter().filter(|s| matches!(s.kind, SymbolKind::Parameter | SymbolKind::Local) && reaches(&tokens, s, offset)).map(|s| s.name.as_str()).collect()
+        };
+        assert_eq!(offered("(떠남["), ["누구", "모두"]);
+        assert_eq!(offered("{ const"), ["누구"]);
+        assert_eq!(offered("각자) { "), ["누구", "몫", "각자"]);
+        // The statement that is being typed is broken, and still sees them.
+        assert_eq!(offered("떠남[누구] = "), ["누구", "몫"]);
+        assert_eq!(offered("rule 다음 { "), Vec::<&str>::new());
+    }
+
+    // One file with this text, whatever is asked for.
+    struct Only(&'static str);
+
+    impl load::Files for Only {
+        fn read(&self, _: &Path) -> std::io::Result<String> {
+            Ok(self.0.to_string())
+        }
+
+        fn canonical(&self, path: &Path) -> PathBuf {
+            path.to_path_buf()
+        }
     }
 }
