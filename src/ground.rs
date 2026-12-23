@@ -190,7 +190,7 @@ enum Task<'a> {
     // The end of a const's value in a function: it is only kept here if it can fail.
     Attempt,
     // The end of a const or a function.
-    Leave(usize, Definition<'a>),
+    Leave(usize, Definition<'a>, Option<Vec<usize>>),
 }
 
 // The same for the statements of one rule, checkpoint or ending.
@@ -242,7 +242,7 @@ struct Grounder<'a> {
     declarations: HashMap<usize, Declaration>,
     definitions: HashMap<usize, Definition<'a>>,
     // Those without parameters that came out as one constant, a bool as 0 or 1.
-    constant_values: HashMap<usize, i64>,
+    constant_values: HashMap<(usize, Vec<usize>), i64>,
     variables: Vec<Variable>,
     // The largest absolute value of each local const in scope.
     locals: Vec<u128>,
@@ -957,11 +957,11 @@ impl<'a> Grounder<'a> {
                 }
                 Task::Block(statements, bindings, kind, end, last) => self.block_tasks(statements, bindings, (kind, end, last), &mut skips, &mut inside),
                 Task::Attempt => out.attempt(),
-                Task::Leave(symbol, definition) => {
+                Task::Leave(symbol, definition, arguments) => {
                     if let Some(value) = out.settle(definition.kind() == ValueKind::Bool)
-                        && definition.parameters().is_empty()
+                        && let Some(arguments) = arguments
                     {
-                        self.constant_values.insert(symbol, value);
+                        self.constant_values.insert((symbol, arguments), value);
                     }
                 }
             }
@@ -1058,12 +1058,19 @@ impl<'a> Grounder<'a> {
 
                 tasks.push(unknown(definition.kind()));
             }
-            Found::Definition(symbol, definition, bindings) => match (definition.kind() == ValueKind::Bool, self.constant_values.get(&symbol)) {
-                (true, Some(value)) => tasks.push(Task::Emit(Op::Constant(*value == 1))),
-                (true, None) => tasks.extend([Task::Open, Task::Body(definition, bindings), Task::Leave(symbol, definition)]),
-                (false, Some(value)) => tasks.extend([Task::Begin, Task::Emit(Op::AddConstant(*value)), Task::Join(times)]),
-                (false, None) => tasks.extend([Task::Begin, Task::Body(definition, bindings), Task::Leave(symbol, definition), Task::Join(times)]),
-            },
+            Found::Definition(symbol, definition, bindings) => {
+                // Only arguments that are constants of an enum are remembered.
+                let constant = |binding: &Binding| if let Bound::Constant(constant) = binding.bound { Some(constant) } else { None };
+                let arguments: Option<Vec<usize>> = bindings.iter().map(constant).collect();
+                let known = arguments.as_ref().and_then(|arguments| self.constant_values.get(&(symbol, arguments.clone()))).copied();
+                let leave = Task::Leave(symbol, definition, arguments);
+                match (definition.kind() == ValueKind::Bool, known) {
+                    (true, Some(value)) => tasks.push(Task::Emit(Op::Constant(value == 1))),
+                    (true, None) => tasks.extend([Task::Open, Task::Body(definition, bindings), leave]),
+                    (false, Some(value)) => tasks.extend([Task::Begin, Task::Emit(Op::AddConstant(value)), Task::Join(times)]),
+                    (false, None) => tasks.extend([Task::Begin, Task::Body(definition, bindings), leave, Task::Join(times)]),
+                }
+            }
         }
     }
 
