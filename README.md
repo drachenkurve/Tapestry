@@ -457,7 +457,7 @@ cargo build --release
 cd editors/vscode
 npm install
 npm run package
-code --install-extension tapestry-0.4.2.vsix
+code --install-extension tapestry-0.5.0.vsix
 ```
 
 Put `target/release/tapestry` on `PATH`, or set `tapestry.serverPath`.
