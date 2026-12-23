@@ -1263,7 +1263,7 @@ impl<'a> Grounder<'a> {
         self.schema_index.get(&symbol).copied()
     }
 
-    // `==` and `!=` compare two ints, two values of one enum, or `stage` with a stage; ordering compares only ints; bools are never compared.
+    // `==` and `!=` compare two ints, two bools, two values of one enum, or `stage` with a stage; ordering compares only ints.
     fn compare(&mut self, left: usize, operator: Operator, right: usize, bindings: Bindings<'a>, tasks: &mut Vec<Task<'a>>) {
         let tree = self.tree;
         let span = tree.expressions[left].span.start..tree.expressions[right].span.end;
@@ -1295,29 +1295,38 @@ impl<'a> Grounder<'a> {
             return tasks.extend(longer);
         };
 
-        for (kind, side) in [(a, left), (b, right)] {
-            if kind == ValueKind::Bool {
-                let place = tree.expressions[side].span.clone();
-                let error = match self.name_of(side) {
-                    Some(name) => {
-                        let name = &name.path.name.text;
-                        Diagnostic::error(format!("`{name}` is a bool and cannot be compared"), place, "bool").note(format!("use it as a condition: `{name}` or `!{name}`"))
-                    }
-                    None => binds_first(Diagnostic::error("a condition cannot be compared", place, "this is a condition")),
-                };
-                self.errors.push(error);
-                return tasks.extend(longer);
-            }
-        }
-
         if a != b {
-            self.errors.push(Diagnostic::error(format!("cannot compare {} with {}", self.describe(a), self.describe(b)), span, "different types"));
+            // A bool beside another type is most often a comparison that was meant to stand inside.
+            let error = match [(a, left, b), (b, right, a)].into_iter().find(|(kind, ..)| *kind == ValueKind::Bool) {
+                Some((_, side, other)) => {
+                    let (place, other) = (tree.expressions[side].span.clone(), self.describe(other));
+                    match self.name_of(side) {
+                        Some(name) => {
+                            let name = &name.path.name.text;
+                            Diagnostic::error(format!("`{name}` is a bool and cannot be compared with {other}"), place, "bool").note(format!("use it as a condition: `{name}` or `!{name}`"))
+                        }
+                        None => binds_first(Diagnostic::error(format!("a condition cannot be compared with {other}"), place, "this is a condition")),
+                    }
+                }
+                None => Diagnostic::error(format!("cannot compare {} with {}", self.describe(a), self.describe(b)), span, "different types"),
+            };
+            self.errors.push(error);
             return tasks.extend(longer);
         }
 
         if a != ValueKind::Int && !matches!(operator, Operator::Equal | Operator::NotEqual) {
-            self.errors.push(Diagnostic::error("enums can only be compared with `==` or `!=`", span, "here"));
+            let what = if a == ValueKind::Bool { "bools" } else { "enums" };
+            self.errors.push(Diagnostic::error(format!("{what} can only be compared with `==` or `!=`"), span, "here"));
             return;
+        }
+
+        if a == ValueKind::Bool {
+            // Each side counts 1 if it holds, and their difference is compared with 0.
+            let counted = |side: usize, times: i64, bindings: Bindings<'a>| [Task::Emit(Op::Save), Task::Condition(side, bindings, false), Task::Emit(Op::Count(times))];
+            tasks.push(Task::Open);
+            tasks.extend(counted(left, 1, bindings.clone()));
+            tasks.extend(counted(right, -1, bindings));
+            return tasks.push(Task::Close(operator));
         }
 
         // `left - right` is compared with 0.

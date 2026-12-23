@@ -306,7 +306,7 @@ From tightest to loosest; `( )` groups any of them.
 
 - A fold takes only the one name or `( )` that follows. `count(T x) a[x] >= 2` compares the count, and `all(T x) (v[x] >= 2)` compares inside.
 - `math.max(a, b)` compares two integers; `max(T x) a[x]` goes through the constants of an enum.
-- `==` and `!=` take two `int`s or two values of one enum; the others compare only `int`s.
+- `==` and `!=` take two `int`s, two `bool`s or two values of one enum; the others compare only `int`s.
 - `/` rounds toward zero, and `%` has the sign of its left side: `-7 / 2` is `-3` and `-7 % 2` is `-1`.
 - `&&` and `||` stop once the answer is known, so `people != 0 && caps / people > 2` never divides by zero.
 

@@ -293,7 +293,7 @@ fn name_errors_are_collected() {
         }
     ";
     let found = messages(source);
-    assert!(has(&found, "`핍보이` is a bool and cannot be compared"), "{found:?}");
+    assert!(has(&found, "`핍보이` is a bool and cannot be compared with an int"), "{found:?}");
     assert!(has(&found, "unknown name `모름`"), "{found:?}");
     assert!(has(&found, "unknown stage `없는_장소`"), "{found:?}");
 }
@@ -443,6 +443,18 @@ fn a_panic_on_a_search_thread_ends_the_search() {
 
     let search = search::Search { mask: &mask, forgotten: &forgotten, limit: search::STATE_LIMIT, threads: 4, profile: false, stop: &|| false };
     assert_eq!(search::explore(&model, &search, || Fails(usize::MAX)).0.states.len(), 1000);
+}
+
+#[test]
+fn bools_are_compared_for_equality() {
+    let story = |claim: &str| format!("bool 떠남 = false; bool 무장 = true; int[0, 3] 캡 = 0; start 메가톤; stage 메가톤 {{ rule 이별 limit 1 {{ 떠남 = true; 무장 = false; 캡 += 1; }} }} ending 끝 when 캡 >= 0 && 무장 == 무장 && 떠남 == 떠남; assert 확인 {claim};");
+    for holds in ["always(떠남 != 무장)", "always(떠남 == (캡 > 0))", "always((캡 == 0) == 무장 && 무장 == !떠남)", "always(떠남 == true || 떠남 == false)", "sometimes(떠남 == true)"] {
+        assert!(messages(&story(holds)).is_empty(), "{holds}: {:?}", messages(&story(holds)));
+    }
+
+    assert_eq!(messages(&story("always(떠남 == 무장)")), ["assert `확인` failed"]);
+    assert_eq!(messages(&story("always(떠남 < 무장)")), ["bools can only be compared with `==` or `!=`"]);
+    assert_eq!(messages(&story("always(떠남 == 캡)")), ["`떠남` is a bool and cannot be compared with an int"]);
 }
 
 #[test]
@@ -1191,7 +1203,7 @@ fn types_never_convert() {
                 월세 = 1;
             }
 
-            rule 다 when 떠남 == true && true + 1 > 캡 { 캡 = true; }
+            rule 다 when 떠남 == 1 && true + 1 > 캡 { 캡 = true; }
         }
     ";
     let found = messages(source);
@@ -1204,7 +1216,7 @@ fn types_never_convert() {
         "enums can only be compared with `==` or `!=`",
         "`동행` is a `동료`; `+=` and the like take an int",
         "`월세` is a const and cannot be changed",
-        "`떠남` is a bool and cannot be compared",
+        "`떠남` is a bool and cannot be compared with an int",
         "`true` is a bool, not an int",
     ] {
         assert!(has(&found, wanted), "{wanted}: {found:?}");
@@ -1449,13 +1461,14 @@ fn what_stands_in_front_binds_before_a_comparison() {
         "count(동료 x) !떠남[x] + 1 == 2",
         "count(동료 x) (호감[x] >= 2) == 2",
         "sum(동료 x) 호감[x] + 1 == 5",
+        "캡 >= 1 == 떠남[도그미트]",
     ] {
         assert!(holds(condition), "{condition}");
     }
 
-    for condition in ["!캡 >= 4", "all(동료 x) 호감[x] >= 2", "캡 >= 1 == 떠남[도그미트]", "1 <= 캡 <= 3"] {
+    for condition in ["!캡 >= 4", "all(동료 x) 호감[x] >= 2", "1 <= 캡 <= 3"] {
         let source = format!("enum 동료 {{ 도그미트 }} int[0, 9] 캡 = 3; int[0, 9] 호감[동료] = 2; bool 떠남[동료] = false; start 메가톤; stage 메가톤 {{ }} ending 끝 when {condition};");
-        assert_eq!(messages(&source), ["a condition cannot be compared"], "{condition}");
+        assert_eq!(messages(&source), ["a condition cannot be compared with an int"], "{condition}");
     }
 }
 
