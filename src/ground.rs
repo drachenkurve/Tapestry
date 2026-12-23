@@ -10,7 +10,7 @@ use crate::model::{Assert, Change, Check, Checkpoint, Code, Ending, Model, Op, P
 use crate::names::{Names, Space, SymbolKind, duplicate};
 use crate::syntax::{
     Arithmetic, Brackets, ConstDeclaration, ExpressionKind, Fold, FunctionDeclaration, ItemKind, Name, Operator, Parameter, Path, Piece, Reference, Rule as WrittenRule, RuleKind, Span,
-    Statement, Tree, VariableDeclaration, VariableKind,
+    Statement, Tree, TypeName, VariableDeclaration, VariableKind,
 };
 
 // About how many bytes a step of an expression, and a rule instance or variable with its names and lists, take.
@@ -92,8 +92,8 @@ enum Found<'a> {
     Constant(usize, usize),
     Variable(usize, ValueKind),
     Bool(bool),
-    // A const, or a function with its parameters bound to the arguments.
-    Definition(usize, Definition<'a>, Bindings<'a>),
+    // A const, or a function with its parameters bound to the arguments, and the type it gives.
+    Definition(usize, Definition<'a>, Bindings<'a>, ValueKind),
     Written(usize, ValueKind, Bindings<'a>),
     Unknown,
 }
@@ -128,11 +128,11 @@ impl<'a> Definition<'a> {
         }
     }
 
-    fn kind(self) -> ValueKind {
-        kind_of(match self {
-            Definition::Const(declaration) => declaration.is_bool,
-            Definition::Function(declaration) => declaration.is_bool,
-        })
+    fn type_name(self) -> &'a TypeName {
+        match self {
+            Definition::Const(declaration) => &declaration.type_name,
+            Definition::Function(declaration) => &declaration.type_name,
+        }
     }
 
     fn body(self, tree: &'a Tree) -> &'a Span {
@@ -143,17 +143,13 @@ impl<'a> Definition<'a> {
     }
 }
 
-fn kind_of(is_bool: bool) -> ValueKind {
-    if is_bool { ValueKind::Bool } else { ValueKind::Int }
-}
-
 impl Found<'_> {
     fn kind(&self) -> ValueKind {
         match self {
             Found::Constant(enumeration, _) => ValueKind::Enum(*enumeration),
             Found::Variable(_, kind) | Found::Written(_, kind, _) => *kind,
             Found::Bool(_) => ValueKind::Bool,
-            Found::Definition(_, definition, _) => definition.kind(),
+            Found::Definition(.., kind) => *kind,
             Found::Unknown => ValueKind::Int,
         }
     }
@@ -183,14 +179,14 @@ enum Task<'a> {
     // Goes there whatever the answer is.
     Skip(usize),
     Land(usize),
-    // The steps of a const or a function.
-    Body(Definition<'a>, Bindings<'a>),
+    // The steps of a const or a function that gives this type.
+    Body(Definition<'a>, Bindings<'a>, ValueKind),
     // What is left of a block of a function that gives this type and ends at this place; the flag says that the function ends with it.
     Block(&'a [usize], Bindings<'a>, ValueKind, usize, bool),
     // The end of a const's value in a function: it is only kept here if it can fail.
     Attempt,
-    // The end of a const or a function.
-    Leave(usize, Definition<'a>, Option<Vec<usize>>),
+    // The end of a const or a function, with whether it gives a bool and the constants it was called with.
+    Leave(usize, bool, Option<Vec<usize>>),
 }
 
 // The same for the statements of one rule, checkpoint or ending.
@@ -727,7 +723,7 @@ impl<'a> Grounder<'a> {
         };
 
         match self.names.symbols[symbol].kind {
-            kind @ (SymbolKind::ConstInt | SymbolKind::ConstBool | SymbolKind::Function) => {
+            kind @ (SymbolKind::Const | SymbolKind::Function) => {
                 let (what, wanted, how) = if kind == SymbolKind::Function { ("function", Brackets::Round, "call it with `( )`") } else { ("const", Brackets::None, "write it without brackets") };
                 if reference.brackets != wanted {
                     self.errors.push(Diagnostic::error(format!("`{n}` is a {what}; {how}"), span.clone(), what));
@@ -736,6 +732,7 @@ impl<'a> Grounder<'a> {
 
                 // One that refers to itself was reported.
                 let definition = *self.definitions.get(&symbol)?;
+                let gives = self.result_kind(definition.type_name())?;
                 let types = self.parameter_types(definition.parameters())?;
                 if !self.count_arguments(reference, types.len()) {
                     return None;
@@ -749,7 +746,7 @@ impl<'a> Grounder<'a> {
                     });
                 }
 
-                Some(Found::Definition(symbol, definition, Bindings::new(definition.parameters(), bounds)))
+                Some(Found::Definition(symbol, definition, Bindings::new(definition.parameters(), bounds), gives))
             }
             SymbolKind::Constant => {
                 if reference.brackets != Brackets::None {
@@ -860,16 +857,40 @@ impl<'a> Grounder<'a> {
     fn typed(&mut self, expression: usize, wanted: ValueKind, bindings: &Bindings<'a>) -> Option<Code> {
         let found = self.kind(expression, bindings)?;
         if found != wanted {
-            let error = match (found, wanted, self.name_of(expression)) {
-                (ValueKind::Enum(_), ValueKind::Enum(enumeration), Some(name)) => self.not_a(&name.path.name.text, &name.span, enumeration),
-                _ => self.wrong_type(found, wanted, expression),
-            };
-            self.errors.push(error);
+            self.mismatch(found, wanted, expression);
         }
 
         // Going on finds the mistakes inside too.
         let code = self.value(expression, found, bindings);
         (found == wanted).then_some(code)
+    }
+
+    // Reports an expression of another type than the one that is wanted.
+    fn mismatch(&mut self, found: ValueKind, wanted: ValueKind, expression: usize) {
+        let error = match (found, wanted, self.name_of(expression)) {
+            (ValueKind::Enum(_), ValueKind::Enum(enumeration), Some(name)) => self.not_a(&name.path.name.text, &name.span, enumeration),
+            _ => self.wrong_type(found, wanted, expression),
+        };
+        self.errors.push(error);
+    }
+
+    // Reports a value where a constant of an enum is wanted and it is none; the steps of a bool or an int report their own mistakes.
+    fn expect(&mut self, expression: usize, wanted: ValueKind, bindings: &Bindings<'a>) {
+        if let ValueKind::Enum(_) = wanted
+            && let Some(found) = self.kind(expression, bindings)
+            && found != wanted
+        {
+            self.mismatch(found, wanted, expression);
+        }
+    }
+
+    // The type that a const or a function gives; an unknown enum is reported.
+    fn result_kind(&mut self, type_name: &TypeName) -> Option<ValueKind> {
+        Some(match type_name {
+            TypeName::Bool => ValueKind::Bool,
+            TypeName::Int => ValueKind::Int,
+            TypeName::Enum(path) => ValueKind::Enum(self.enumeration_of(path)?),
+        })
     }
 
     // A value that has to be known before the search, such as the bound of a range.
@@ -950,15 +971,18 @@ impl<'a> Grounder<'a> {
                         }
                     }
                 }
-                Task::Body(Definition::Const(declaration), bindings) => inside.push(written(declaration.body, kind_of(declaration.is_bool), bindings)),
-                Task::Body(Definition::Function(declaration), bindings) => {
+                Task::Body(Definition::Const(declaration), bindings, kind) => {
+                    self.expect(declaration.body, kind, &bindings);
+                    inside.push(written(declaration.body, kind, bindings));
+                }
+                Task::Body(Definition::Function(declaration), bindings, kind) => {
                     let end = landing(&mut skips);
-                    inside.extend([Task::Block(&declaration.statements, bindings, kind_of(declaration.is_bool), end, true), Task::Land(end)]);
+                    inside.extend([Task::Block(&declaration.statements, bindings, kind, end, true), Task::Land(end)]);
                 }
                 Task::Block(statements, bindings, kind, end, last) => self.block_tasks(statements, bindings, (kind, end, last), &mut skips, &mut inside),
                 Task::Attempt => out.attempt(),
-                Task::Leave(symbol, definition, arguments) => {
-                    if let Some(value) = out.settle(definition.kind() == ValueKind::Bool)
+                Task::Leave(symbol, is_bool, arguments) => {
+                    if let Some(value) = out.settle(is_bool)
                         && let Some(arguments) = arguments
                     {
                         self.constant_values.insert((symbol, arguments), value);
@@ -1046,29 +1070,30 @@ impl<'a> Grounder<'a> {
             Found::Variable(variable, ValueKind::Bool) => tasks.push(Task::Emit(Op::TestVariable(variable as u32, Operator::Equal, 1))),
             Found::Variable(variable, _) => tasks.push(Task::Emit(Op::Add(times, variable as u32))),
             Found::Written(value, ValueKind::Bool, bindings) => tasks.push(Task::Condition(value, bindings, false)),
-            Found::Written(value, _, bindings) => tasks.push(Task::Number(value, bindings, times)),
+            Found::Written(value, ValueKind::Int, bindings) => tasks.push(Task::Number(value, bindings, times)),
+            Found::Written(value, _, bindings) => tasks.push(Task::Value(value, bindings, times)),
             Found::Unknown => tasks.push(unknown(ValueKind::Int)),
             // A const is worked out before the search, so what its functions read matters.
-            Found::Definition(_, definition, bindings) if self.checking && (self.fixed.is_none() || matches!(definition, Definition::Const(_))) => {
+            Found::Definition(_, definition, bindings, kind) if self.checking && (self.fixed.is_none() || matches!(definition, Definition::Const(_))) => {
                 for binding in bindings.iter() {
                     if let Bound::Written(argument, _, around) = &binding.bound {
                         tasks.extend([Task::Begin, Task::Number(*argument, around.clone(), 1), Task::Join(1)]);
                     }
                 }
 
-                tasks.push(unknown(definition.kind()));
+                tasks.push(unknown(kind));
             }
-            Found::Definition(symbol, definition, bindings) => {
+            Found::Definition(symbol, definition, bindings, kind) => {
                 // Only arguments that are constants of an enum are remembered.
                 let constant = |binding: &Binding| if let Bound::Constant(constant) = binding.bound { Some(constant) } else { None };
                 let arguments: Option<Vec<usize>> = bindings.iter().map(constant).collect();
                 let known = arguments.as_ref().and_then(|arguments| self.constant_values.get(&(symbol, arguments.clone()))).copied();
-                let leave = Task::Leave(symbol, definition, arguments);
-                match (definition.kind() == ValueKind::Bool, known) {
+                let leave = Task::Leave(symbol, kind == ValueKind::Bool, arguments);
+                match (kind == ValueKind::Bool, known) {
                     (true, Some(value)) => tasks.push(Task::Emit(Op::Constant(value == 1))),
-                    (true, None) => tasks.extend([Task::Open, Task::Body(definition, bindings), leave]),
+                    (true, None) => tasks.extend([Task::Open, Task::Body(definition, bindings, kind), leave]),
                     (false, Some(value)) => tasks.extend([Task::Begin, Task::Emit(Op::AddConstant(value)), Task::Join(times)]),
-                    (false, None) => tasks.extend([Task::Begin, Task::Body(definition, bindings), leave, Task::Join(times)]),
+                    (false, None) => tasks.extend([Task::Begin, Task::Body(definition, bindings, kind), leave, Task::Join(times)]),
                 }
             }
         }
@@ -1084,19 +1109,24 @@ impl<'a> Grounder<'a> {
         let mut inner = bindings.clone();
         match &self.tree.statements[*first] {
             Statement::Return(value, _) => {
+                self.expect(*value, kind, &bindings);
                 tasks.push(written(*value, kind, bindings));
                 if !last || !rest.is_empty() {
                     tasks.push(Task::Skip(end));
                 }
             }
             Statement::Local(declaration) => {
-                let (kind, name) = (kind_of(declaration.is_bool), &declaration.name);
+                let name = &declaration.name;
                 if bindings.get(&name.text).is_some() {
                     self.errors.push(duplicate("name", name));
                 }
 
-                tasks.extend([Task::Begin, written(declaration.body, kind, bindings.clone()), Task::Attempt]);
-                inner = inner.with(&name.text, Bound::Written(declaration.body, kind, bindings));
+                // A const of an unknown enum was reported, and so is every use of it.
+                if let Some(kind) = self.result_kind(&declaration.type_name) {
+                    self.expect(declaration.body, kind, &bindings);
+                    tasks.extend([Task::Begin, written(declaration.body, kind, bindings.clone()), Task::Attempt]);
+                    inner = inner.with(&name.text, Bound::Written(declaration.body, kind, bindings));
+                }
             }
             Statement::If(condition, then, otherwise) => {
                 let (no, after) = (landing(skips), landing(skips));
@@ -1403,22 +1433,22 @@ impl<'a> Grounder<'a> {
         for definition in loaded.items().filter_map(|item| Definition::of(&item.kind)) {
             self.at = definition.name().span.clone();
             let Definition::Function(declaration) = definition else {
-                if let Definition::Const(declaration) = definition {
+                if let (Definition::Const(declaration), Some(kind)) = (definition, self.result_kind(definition.type_name())) {
                     self.fixed = Some(self.span(declaration.body).clone());
-                    self.typed(declaration.body, definition.kind(), &Bindings::default());
+                    self.typed(declaration.body, kind, &Bindings::default());
                     self.fixed = None;
                 }
 
                 continue;
             };
 
-            let Some(types) = self.parameter_types(&declaration.parameters) else {
+            let (Some(types), Some(kind)) = (self.parameter_types(&declaration.parameters), self.result_kind(definition.type_name())) else {
                 continue;
             };
 
             let first = |&enumeration: &Option<usize>| enumeration.map_or(Bound::Unknown, |e| Bound::Constant(self.enumerations[e].constants[0]));
             let bounds: Vec<Bound> = types.iter().map(first).collect();
-            self.code(&declaration.block, vec![Task::Body(definition, Bindings::new(&declaration.parameters, bounds))]);
+            self.code(&declaration.block, vec![Task::Body(definition, Bindings::new(&declaration.parameters, bounds), kind)]);
         }
 
         self.checking = false;
@@ -1576,10 +1606,15 @@ impl<'a> Grounder<'a> {
             };
 
             if let Statement::Local(declaration) = statement {
-                let (kind, name) = (kind_of(declaration.is_bool), &declaration.name);
+                let name = &declaration.name;
                 if bindings.get(&name.text).is_some() {
                     self.errors.push(duplicate("name", name));
                 }
+
+                let Some(kind) = self.result_kind(&declaration.type_name) else {
+                    left.push(Step::Block(rest, bindings, locals));
+                    continue;
+                };
 
                 let place = self.variables.len() + locals;
                 if let Some(code) = self.typed(declaration.body, kind, &bindings) {
@@ -1635,7 +1670,7 @@ impl<'a> Grounder<'a> {
         // Its brackets and arguments are checked the same way as where it is read.
         let found = self.find(reference, bindings)?;
         let fixed = match (reference.path.alone().and_then(|name| bindings.get(name)), &found) {
-            (Some(Bound::Local(..)), _) | (None, Found::Definition(_, Definition::Const(_), _)) => Some("const"),
+            (Some(Bound::Local(..)), _) | (None, Found::Definition(_, Definition::Const(_), ..)) => Some("const"),
             (None, Found::Definition(..)) => Some("function"),
             (Some(_), _) => Some("parameter"),
             (None, Found::Constant(..)) => Some("constant"),
@@ -1708,7 +1743,11 @@ fn landing(skips: &mut Vec<Vec<usize>>) -> usize {
 
 // The steps of a value of this type.
 fn written(expression: usize, kind: ValueKind, bindings: Bindings<'_>) -> Task<'_> {
-    if kind == ValueKind::Bool { Task::Condition(expression, bindings, false) } else { Task::Number(expression, bindings, 1) }
+    match kind {
+        ValueKind::Bool => Task::Condition(expression, bindings, false),
+        ValueKind::Int => Task::Number(expression, bindings, 1),
+        ValueKind::Enum(_) => Task::Value(expression, bindings, 1),
+    }
 }
 
 fn binds_first(error: Diagnostic) -> Diagnostic {

@@ -237,11 +237,19 @@ pub struct VariableDeclaration {
     pub initial: usize,
 }
 
+// The type that a const or a function is declared with.
+#[derive(Debug, Clone)]
+pub enum TypeName {
+    Bool,
+    Int,
+    Enum(Path),
+}
+
 // `const int 월세 = 3;`.
 #[derive(Debug, Clone)]
 pub struct ConstDeclaration {
     pub name: Name,
-    pub is_bool: bool,
+    pub type_name: TypeName,
     pub body: usize,
 }
 
@@ -250,7 +258,7 @@ pub struct ConstDeclaration {
 pub struct FunctionDeclaration {
     pub name: Name,
     pub parameters: Vec<Parameter>,
-    pub is_bool: bool,
+    pub type_name: TypeName,
     pub statements: Vec<usize>,
     // The whole block.
     pub block: Span,

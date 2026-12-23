@@ -2,7 +2,7 @@ use crate::diagnostic::Diagnostic;
 use crate::lexer::{CLOSE_TEXT, OPEN_TEXT, Token, TokenKind, describe};
 use crate::syntax::{
     Arithmetic, Brackets, ConstDeclaration, Expression, ExpressionKind, Fold, FunctionDeclaration, Item, ItemKind, MATH, Name, Operator, Parameter, Path, Piece,
-    Reference, Rule, RuleKind, STAGE, Span, Statement, Tree, VariableDeclaration, VariableKind,
+    Reference, Rule, RuleKind, STAGE, Span, Statement, Tree, TypeName, VariableDeclaration, VariableKind,
 };
 
 // Items, whose parts go in `tree`, plus the spans of every word that was read as a keyword, for highlighting.
@@ -188,7 +188,7 @@ impl Parser<'_> {
             "if" | "print" | "times" | "always" | "sometimes" | "reachable" | "fires" => self.is_symbol_at(1, "("),
             "default" | "offer" => self.is_word_at(1, "rule"),
             "return" => !self.is_symbol_at(1, "[") && !self.is_symbol_at(1, ".") && !ASSIGNMENTS.iter().any(|(symbol, _)| self.is_symbol_at(1, symbol)),
-            "const" => self.is_word_at(1, "int") || self.is_word_at(1, "bool"),
+            "const" => self.is_name_at(1),
             // The rest only appear where no name could: `rule`, `limit`, `weight`, `when` and `else`.
             _ => true,
         }
@@ -342,6 +342,11 @@ impl Parser<'_> {
             // `동료 동행 = 도그미트;`: a declaration that starts with an enum name.
             if self.is_name_at(0) && (self.is_name_at(1) || self.is_symbol_at(1, ".")) {
                 let type_name = self.path()?;
+                // `동료 단짝(동료 x) { ... }`: a function that gives a constant of the enum.
+                if self.is_name_at(0) && self.is_symbol_at(1, "(") {
+                    return Ok(ItemKind::Function(self.function(TypeName::Enum(type_name))?));
+                }
+
                 return self.variable(VariableKind::Enum(type_name));
             }
 
@@ -370,8 +375,8 @@ impl Parser<'_> {
                 self.expect_symbol("}")?;
                 ItemKind::Enum(name, constants)
             }
-            "bool" if self.is_name_at(0) && self.is_symbol_at(1, "(") => ItemKind::Function(self.function(true)?),
-            "int" if self.is_name_at(0) && self.is_symbol_at(1, "(") => ItemKind::Function(self.function(false)?),
+            "bool" if self.is_name_at(0) && self.is_symbol_at(1, "(") => ItemKind::Function(self.function(TypeName::Bool)?),
+            "int" if self.is_name_at(0) && self.is_symbol_at(1, "(") => ItemKind::Function(self.function(TypeName::Int)?),
             "bool" => self.variable(VariableKind::Bool)?,
             "int" | "clamp" => {
                 let clamp = word == "clamp";
@@ -460,7 +465,7 @@ impl Parser<'_> {
     }
 
     // `bool name(T x) { statements }`, after its type.
-    fn function(&mut self, is_bool: bool) -> Result<FunctionDeclaration, Diagnostic> {
+    fn function(&mut self, type_name: TypeName) -> Result<FunctionDeclaration, Diagnostic> {
         let name = self.name()?;
         if name.text == "times" {
             return Err(Diagnostic::error("a function cannot be called `times`", name.span, "built in").note("`times(rule)` is how often a rule fired"));
@@ -486,26 +491,36 @@ impl Parser<'_> {
             return Err(Diagnostic::error(format!("function `{}` can end without a `return`", name.text), name.span, "here").note("every way through its block has to reach a `return`"));
         }
 
-        Ok(FunctionDeclaration { name, parameters, is_bool, statements, block: start..self.previous_end() })
+        Ok(FunctionDeclaration { name, parameters, type_name, statements, block: start..self.previous_end() })
     }
 
-    // `const bool name = condition;` or `const int name = number;`, after the `const`.
+    // `const bool name = condition;`, `const int name = number;` or `const 동료 name = constant;`, after the `const`.
     fn constant(&mut self) -> Result<ConstDeclaration, Diagnostic> {
-        let is_bool = self.eat_keyword("bool");
-        if !is_bool && !self.eat_keyword("int") {
-            return Err(self.unexpected("`bool` or `int` after `const`"));
+        if self.is_name_at(0) && !self.is_name_at(1) && !self.is_symbol_at(1, ".") {
+            return Err(self.unexpected("a type after `const`").note("for example `const int rent = 3;`"));
         }
 
+        let type_name = if self.eat_keyword("bool") {
+            TypeName::Bool
+        } else if self.eat_keyword("int") {
+            TypeName::Int
+        } else {
+            TypeName::Enum(self.path()?)
+        };
+        let (word, value) = match &type_name {
+            TypeName::Bool => ("bool", "true"),
+            TypeName::Int => ("int", "3"),
+            TypeName::Enum(path) => (path.name.text.as_str(), "<constant>"),
+        };
         let name = self.name()?;
         if self.is_symbol("(") {
-            let word = if is_bool { "bool" } else { "int" };
             return Err(Diagnostic::error("a `const` takes no parameters", self.span(), "here").note(format!("write a function outside the stages: `{word} {}(...) {{ return ...; }}`", name.text)));
         }
 
-        let example = if is_bool { format!("const bool {} = true;", name.text) } else { format!("const int {} = 3;", name.text) };
+        let example = format!("const {word} {} = {value};", name.text);
         let body = self.initializer(&name, &example)?;
         self.semicolon()?;
-        Ok(ConstDeclaration { name, is_bool, body })
+        Ok(ConstDeclaration { name, type_name, body })
     }
 
     // `rule name(T x) limit N weight N when condition { statements }`.

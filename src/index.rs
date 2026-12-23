@@ -1,6 +1,6 @@
 use crate::load::Loaded;
 use crate::names::{Names, Space, Symbol, SymbolKind};
-use crate::syntax::{ExpressionKind, ItemKind, Name, Parameter, Path, Piece, Reference, Span, Statement, Tree, VariableKind};
+use crate::syntax::{ExpressionKind, ItemKind, Name, Parameter, Path, Piece, Reference, Span, Statement, Tree, TypeName, VariableKind};
 
 #[derive(Debug)]
 pub struct Occurrence {
@@ -117,8 +117,8 @@ impl Index {
 
                 self.visit(tree, [Visit::Expression(declaration.initial)]);
             }
-            ItemKind::Const(declaration) => self.visit(tree, [Visit::Expression(declaration.body)]),
-            ItemKind::Function(declaration) => self.visit(tree, parameters(&declaration.parameters).chain(statements(&declaration.statements))),
+            ItemKind::Const(declaration) => self.visit(tree, type_of(&declaration.type_name).chain([Visit::Expression(declaration.body)])),
+            ItemKind::Function(declaration) => self.visit(tree, type_of(&declaration.type_name).chain(parameters(&declaration.parameters)).chain(statements(&declaration.statements))),
             ItemKind::Start(path) => self.mention(path, &[Space::Stage]),
             ItemKind::Stage(_, rules) => {
                 for rule in rules {
@@ -198,12 +198,20 @@ impl Index {
                         inside.extend(pieces.iter().filter_map(|piece| if let Piece::Value(value) = piece { Some(Visit::Expression(*value)) } else { None }));
                     }
                     // Its own value cannot read it yet.
-                    Statement::Local(declaration) => inside.extend([Visit::Expression(declaration.body), Visit::Enter(&declaration.name, SymbolKind::Local)]),
+                    Statement::Local(declaration) => {
+                        inside.extend(type_of(&declaration.type_name).chain([Visit::Expression(declaration.body), Visit::Enter(&declaration.name, SymbolKind::Local)]));
+                    }
                     Statement::Return(value, _) => inside.push(Visit::Expression(*value)),
                 },
             }
         }
     }
+}
+
+// The enum that a const or a function is declared with, if it is one.
+fn type_of(type_name: &TypeName) -> impl Iterator<Item = Visit<'_>> {
+    let path = if let TypeName::Enum(path) = type_name { Some(path) } else { None };
+    path.into_iter().map(Visit::Type)
 }
 
 fn expressions<'a>(list: impl IntoIterator<Item = &'a usize>) -> impl Iterator<Item = Visit<'a>> {

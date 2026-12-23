@@ -458,6 +458,44 @@ fn bools_are_compared_for_equality() {
 }
 
 #[test]
+fn a_function_and_a_const_give_a_constant_of_an_enum() {
+    let story = |more: &str| {
+        format!(
+            "enum 동료 {{ 도그미트, 포크스, 카론 }}
+            enum 무기 {{ 권총 }}
+            const 동료 첫_동료 = 도그미트;
+            동료 동행 = 첫_동료;
+            int[0, 3] 호감[동료] = 0;
+            동료 다음(동료 x) {{ if (x == 도그미트) {{ return 포크스; }} if (x == 포크스) {{ return 카론; }} return 첫_동료; }}
+            동료 단짝() {{ const 동료 후보 = 다음(도그미트); if (호감[포크스] >= 2) {{ return 후보; }} return 첫_동료; }}
+            {more}
+            start 메가톤;
+            stage 메가톤 {{
+                rule 교대(동료 x) limit 1 when 동행 == x && x != 카론 {{ const 동료 새 = 다음(x); 동행 = 새; }}
+                rule 돕기 when 호감[포크스] < 2 && 동행 == 첫_동료 {{ 호감[포크스] += 1; }}
+            }}
+            ending 단짝과 when 단짝() == 포크스 {{ print($\"{{단짝()}}, {{다음(카론)}}\"); }}
+            ending 따로;"
+        )
+    };
+    let (diagnostics, summary) = run(&story(""));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let summary = summary.unwrap();
+    assert_eq!(summary.reached, ["단짝과", "따로"]);
+    assert_eq!(summary.prints[0], ["포크스, 도그미트"]);
+    for (more, wanted) in [
+        ("동료 틀림() { return 3; }", "this expression is an int, not a `동료`"),
+        ("동료 틀림() { return 권총; }", "`권총` is not a `동료`"),
+        ("const 동료 틀림 = 1 >= 1;", "this expression is a bool, not a `동료`"),
+        ("없는 틀림() { return 도그미트; }", "unknown enum `없는`"),
+        ("const 틀림 = 3;", "expected a type after `const`, found `틀림`"),
+        ("bool 틀림() { return 단짝() >= 1; }", "cannot compare a `동료` with an int"),
+    ] {
+        assert_eq!(messages(&story(more)), [wanted], "{more}");
+    }
+}
+
+#[test]
 fn stuck_on_range_is_not_an_endless_loop() {
     let source = "
         int[0, 3] 방사능 = 2;

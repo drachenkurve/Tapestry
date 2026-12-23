@@ -12,8 +12,7 @@ pub enum SymbolKind {
     Bool,
     // An `int` or enum-typed variable.
     Variable,
-    ConstInt,
-    ConstBool,
+    Const,
     Function,
     Stage,
     Rule,
@@ -33,8 +32,7 @@ impl SymbolKind {
             SymbolKind::Constant => "constant",
             SymbolKind::Bool => "bool",
             SymbolKind::Variable => "variable",
-            SymbolKind::ConstInt => "const int",
-            SymbolKind::ConstBool => "const bool",
+            SymbolKind::Const => "const",
             SymbolKind::Function => "function",
             SymbolKind::Stage => "stage",
             SymbolKind::Rule => "rule",
@@ -139,8 +137,7 @@ impl Names {
                     names.declare(&declaration.name, kind, Space::Value, exported);
                 }
                 ItemKind::Const(declaration) => {
-                    let kind = if declaration.is_bool { SymbolKind::ConstBool } else { SymbolKind::ConstInt };
-                    names.declare(&declaration.name, kind, Space::Value, exported);
+                    names.declare(&declaration.name, SymbolKind::Const, Space::Value, exported);
                 }
                 ItemKind::Function(declaration) => {
                     names.declare(&declaration.name, SymbolKind::Function, Space::Value, exported);
@@ -207,7 +204,7 @@ impl Names {
         let taken = match self.symbols[symbol].kind {
             SymbolKind::Enum => first(Space::Type),
             SymbolKind::Constant => first(Space::Constant),
-            SymbolKind::Bool | SymbolKind::Variable | SymbolKind::ConstInt | SymbolKind::ConstBool | SymbolKind::Function => first(Space::Value),
+            SymbolKind::Bool | SymbolKind::Variable | SymbolKind::Const | SymbolKind::Function => first(Space::Value),
             SymbolKind::Stage => first(Space::Stage),
             SymbolKind::Ending => first(Space::Ending),
             SymbolKind::Assertion => first(Space::Assertion),
