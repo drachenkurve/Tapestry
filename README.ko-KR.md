@@ -162,12 +162,13 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 
 | | 요소 | 단어 |
 | --- | --- | --- |
-| 선언 | 파일 | `import`, `start` |
-| | 타입과 값 | `enum`, `bool`, `int`, enum 타입의 변수, `const` |
+| 지시 | 파일 | `import`, `start` |
+| 선언 | 타입과 값 | `enum`, 타입이 `bool`, `int`, enum인 변수와 `const` |
 | | 함수 | `bool 이름(...)`, `int 이름(...)`, `<enum> 이름(...)` |
-| | 흐름 | `stage`, `rule`, `ending`, `checkpoint` |
+| | 흐름 | `stage`, `ending`, `checkpoint` |
+| | 스테이지 안 | `rule` |
 | | 검사 | `assert` |
-| 한정자 | 선언 앞 | `export`, `clamp`, `default`, `offer` |
+| 한정자 | 선언 앞 | `export`, `const`, `clamp`, `default`, `offer` |
 | 절 | 규칙이나 엔딩의 이름 뒤 | `when`, `limit`, `weight` |
 | 문장 | 변경 | `x = ...;`, `x += ...;` 등, `stage = ...;` |
 | | 흐름 | `if`, `else`, `foreach`, `return` |
@@ -197,15 +198,15 @@ enum 이름으로는 타입 자리에 오는 `bool`, `int`, `clamp`, `const`를 
 
 | 키워드 | 위치 | 뜻 |
 | --- | --- | --- |
-| `import` | 선언 | 다른 파일이 내보낸 이름이나 내장 모듈 `math`를 이 파일에서 쓸 수 있게 합니다 |
+| `import` | 지시 | 다른 파일이 내보낸 이름이나 내장 모듈 `math`를 이 파일에서 쓸 수 있게 합니다 |
 | `export` | 선언 앞 | 이름을 내보내서 다른 파일에서도 쓸 수 있게 합니다. 없으면 이 파일에서만 씁니다 |
 | `enum` | 선언 | 상수의 유한한 집합. 이름은 변수 타입으로도 씁니다 |
 | `bool` | 선언 | 참 또는 거짓인 변수. 상수마다 하나씩 둘 수도 있습니다. 이름 뒤에 `( )`가 있으면 조건을 돌려주는 함수입니다 |
 | `int` | 선언, `[min, max]` 앞 | 범위가 있는 정수 변수. 상수마다 하나씩 둘 수도 있습니다 |
 | `int` | 선언, `이름(` 앞 | 정수를 돌려주는 함수 |
 | enum 이름 | 선언, `이름(` 앞 | 그 enum의 상수를 돌려주는 함수 |
-| `const` | 선언, 문장 | 이름 붙인 `bool`, `int`, enum 값. 블록 밖에서는 플레이 전에, 블록 안에서는 그 줄에서 정해지고 바뀌지 않습니다. `[ ]`가 있으면 상수마다 값이 하나씩 있는 표입니다 |
-| `start` | 선언 | 메인 플레이의 첫 스테이지 |
+| `const` | 선언과 문장, 타입 앞 | 이름 붙인 `bool`, `int`, enum 값. 블록 밖에서는 플레이 전에, 블록 안에서는 그 줄에서 정해지고 바뀌지 않습니다. `[ ]`가 있으면 상수마다 값이 하나씩 있는 표입니다 |
+| `start` | 지시 | 메인 플레이의 첫 스테이지 |
 | `stage` | 선언 | 규칙의 묶음. 현재 스테이지의 규칙만 발동합니다 |
 | `ending` | 선언 | 플레이의 끝. 적용할 규칙이 없을 때 적힌 순서대로 맞춰 봅니다 |
 | `assert` | 선언 | 탐색 결과에 대한 주장. 탐색이 끝난 뒤 확인합니다 |
@@ -261,7 +262,7 @@ rule        = [ "default" | "offer" ] "rule" name [ parameters ]
 
 block       = "{" { statement } "}" ;
 statement   = "stage" "=" path ";"
-            | reference ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" ) expression ";"
+            | variable ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" ) expression ";"
             | if
             | "foreach" "(" path name ")" block
             | "print" "(" text ")" ";"
@@ -287,6 +288,7 @@ operand     = integer
             | ( "always" | "sometimes" ) "(" expression ")"
             | ( "reachable" | "fires" ) "(" reference ")" ;
 reference   = path [ "[" expression { "," expression } "]" | "(" [ expression { "," expression } ] ")" ] ;
+variable    = path [ "[" expression { "," expression } "]" ] ;
 path        = name { "." name } ;
 ```
 

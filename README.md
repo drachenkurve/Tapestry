@@ -162,12 +162,13 @@ ending other;                               // no condition: always matches
 
 | | Element | Words |
 | --- | --- | --- |
-| Declarations | file | `import`, `start` |
-| | types and values | `enum`, `bool`, `int`, variables of an enum, `const` |
+| Directives | file | `import`, `start` |
+| Declarations | types and values | `enum`, variables and `const` of type `bool`, `int` or an enum |
 | | functions | `bool name(...)`, `int name(...)`, `<enum> name(...)` |
-| | flow | `stage`, `rule`, `ending`, `checkpoint` |
+| | flow | `stage`, `ending`, `checkpoint` |
+| | in a stage | `rule` |
 | | check | `assert` |
-| Specifiers | in front of a declaration | `export`, `clamp`, `default`, `offer` |
+| Specifiers | in front of a declaration | `export`, `const`, `clamp`, `default`, `offer` |
 | Clauses | after a rule or ending name | `when`, `limit`, `weight` |
 | Statements | change | `x = ...;`, `x += ...;` and the like, `stage = ...;` |
 | | flow | `if`, `else`, `foreach`, `return` |
@@ -197,15 +198,15 @@ An enum cannot be called `bool`, `int`, `clamp` or `const`, which stand where a 
 
 | Keyword | Where | Meaning |
 | --- | --- | --- |
-| `import` | declaration | makes the exported names of another file, or the built-in `math`, visible in this one |
+| `import` | directive | makes the exported names of another file, or the built-in `math`, visible in this one |
 | `export` | before a declaration | other files can use the name; without it only this file can |
 | `enum` | declaration | a finite set of constants; its name is also a variable type |
 | `bool` | declaration | a true or false variable, optionally one per constant; with `( )` after the name, a function that gives a condition |
 | `int` | declaration, before `[min, max]` | an integer variable with a range, optionally one per constant |
 | `int` | declaration, before `name(` | a function that gives an integer |
 | the name of an enum | declaration, before `name(` | a function that gives a constant of the enum |
-| `const` | declaration, statement | a named `bool`, `int` or enum value that never changes, set before the play, or at its line in a block; with `[ ]` a table, one value per constant |
-| `start` | declaration | the first stage of the main play |
+| `const` | declaration and statement, before a type | a named `bool`, `int` or enum value that never changes, set before the play, or at its line in a block; with `[ ]` a table, one value per constant |
+| `start` | directive | the first stage of the main play |
 | `stage` | declaration | a group of rules; only the current stage's rules can fire |
 | `ending` | declaration | an end of play, matched in order when nothing applies |
 | `assert` | declaration | a claim about the search results, checked after the search |
@@ -261,7 +262,7 @@ rule        = [ "default" | "offer" ] "rule" name [ parameters ]
 
 block       = "{" { statement } "}" ;
 statement   = "stage" "=" path ";"
-            | reference ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" ) expression ";"
+            | variable ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" ) expression ";"
             | if
             | "foreach" "(" path name ")" block
             | "print" "(" text ")" ";"
@@ -287,6 +288,7 @@ operand     = integer
             | ( "always" | "sometimes" ) "(" expression ")"
             | ( "reachable" | "fires" ) "(" reference ")" ;
 reference   = path [ "[" expression { "," expression } "]" | "(" [ expression { "," expression } ] ")" ] ;
+variable    = path [ "[" expression { "," expression } "]" ] ;
 path        = name { "." name } ;
 ```
 
