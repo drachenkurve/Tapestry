@@ -229,6 +229,15 @@ impl Parser<'_> {
         self.word()
     }
 
+    // The name of something that stands where a value does: `true` and `false` are values themselves.
+    fn value_name(&mut self) -> Result<Name, Diagnostic> {
+        if let Some(word) = ["true", "false"].into_iter().find(|word| self.is_word_at(0, word)) {
+            return Err(Diagnostic::error(format!("`{word}` is a value and cannot be a name here"), self.span(), "a bool value"));
+        }
+
+        self.name()
+    }
+
     // A name, or `stage` for the current stage.
     fn word(&mut self) -> Result<Name, Diagnostic> {
         if let TokenKind::Word(text) = self.peek() {
@@ -271,7 +280,7 @@ impl Parser<'_> {
         } else {
             Some(self.path()?)
         };
-        Ok(Parameter { type_name, name: self.name()? })
+        Ok(Parameter { type_name, name: self.value_name()? })
     }
 
     // `word(T x)` after `is_keyword(word)` was checked.
@@ -371,9 +380,9 @@ impl Parser<'_> {
                 }
 
                 self.expect_symbol("{")?;
-                let mut constants = vec![self.name()?];
+                let mut constants = vec![self.value_name()?];
                 while self.eat_symbol(",") && !self.is_symbol("}") {
-                    constants.push(self.name()?);
+                    constants.push(self.value_name()?);
                 }
 
                 self.expect_symbol("}")?;
@@ -455,7 +464,7 @@ impl Parser<'_> {
 
     // The rest of a variable declaration, after its type.
     fn variable(&mut self, kind: VariableKind) -> Result<ItemKind, Diagnostic> {
-        let name = self.name()?;
+        let name = self.value_name()?;
         let indices = if self.eat_symbol("[") { self.list("]", Self::path)? } else { Vec::new() };
         let example = match &kind {
             VariableKind::Bool => format!("bool {} = false;", name.text),
@@ -470,7 +479,7 @@ impl Parser<'_> {
 
     // `bool name(T x) { statements }`, after its type.
     fn function(&mut self, type_name: TypeName) -> Result<FunctionDeclaration, Diagnostic> {
-        let name = self.name()?;
+        let name = self.value_name()?;
         self.expect_symbol("(")?;
         let parameters = if self.eat_symbol(")") { Vec::new() } else { self.list(")", Self::parameter)? };
         let (start, first) = (self.span().start, self.tree.statements.len());
@@ -512,7 +521,7 @@ impl Parser<'_> {
             TypeName::Int => ("int", "3"),
             TypeName::Enum(path) => (path.name.text.as_str(), "<constant>"),
         };
-        let name = self.name()?;
+        let name = self.value_name()?;
         if self.is_symbol("(") {
             return Err(Diagnostic::error("a `const` takes no parameters", self.span(), "here").note(format!("write a function outside the stages: `{word} {}(...) {{ return ...; }}`", name.text)));
         }

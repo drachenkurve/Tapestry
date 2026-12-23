@@ -175,8 +175,16 @@ impl Names {
         let symbol = self.add(Symbol { name: name.text.clone(), kind, span: name.span.clone(), module, exported });
         self.at.insert(name.span.start, symbol);
         let declared = self.modules[module].declared.entry(name.text.clone()).or_default();
+        // Where a value stands, a name is looked up among the values and the constants alike.
+        let other = match space {
+            Space::Value => Some((Space::Constant, "a constant of an enum")),
+            Space::Constant => Some((Space::Value, "a variable, a const or a function")),
+            _ => None,
+        };
         if declared.iter().any(|(known, _)| *known == space) {
             self.errors.push(duplicate(space.word(), name));
+        } else if let Some((_, what)) = other.filter(|(other, _)| declared.iter().any(|(known, _)| known == other)) {
+            self.errors.push(Diagnostic::error(format!("`{}` is already {what}", name.text), name.span.clone(), "second declaration").note("where a value stands, one name means one thing"));
         } else {
             *self.shared.entry((space, name.text.clone())).or_default() += 1;
         }

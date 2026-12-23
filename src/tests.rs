@@ -689,6 +689,30 @@ fn print_shows_the_stage() {
 }
 
 #[test]
+fn true_and_false_are_no_names() {
+    let story = |declaration: &str| messages(&format!("{declaration} start 메가톤; stage 메가톤 {{ }} ending 끝;"));
+    for (declaration, word) in [
+        ("bool true = false;", "true"),
+        ("const bool false = true;", "false"),
+        ("enum 답 { 예, false }", "false"),
+        ("bool true() { return false; }", "true"),
+        ("bool 맞음(int false) { return false > 0; }", "false"),
+    ] {
+        assert_eq!(story(declaration), [format!("`{word}` is a value and cannot be a name here")], "{declaration}");
+    }
+}
+
+#[test]
+fn a_value_and_a_constant_share_no_name() {
+    let story = |declarations: &str| messages(&format!("{declarations} start 메가톤; stage 메가톤 {{ }} ending 끝;"));
+    assert_eq!(story("enum 동료 { 도그미트 } bool 도그미트 = false;"), ["`도그미트` is already a constant of an enum"]);
+    assert_eq!(story("bool 도그미트() { return true; } enum 동료 { 도그미트 }"), ["`도그미트` is already a variable, a const or a function"]);
+    // Another file's constant is hidden as a whole, so that is no mistake.
+    let files = [("main.tap", "import 동료들;\nbool 도그미트 = true;\nstart 메가톤;\nstage 메가톤 { }\nending 끝 when 도그미트;"), ("동료들.tap", "export enum 동료 { 도그미트 }")];
+    assert_eq!(file_messages(&files), Vec::<String>::new());
+}
+
+#[test]
 fn stuck_on_range_is_not_an_endless_loop() {
     let source = "
         int[0, 3] 방사능 = 2;
