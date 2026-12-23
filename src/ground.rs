@@ -95,7 +95,19 @@ enum Found<'a> {
     // A const, or a function with its parameters bound to the arguments, and the type it gives.
     Definition(usize, Definition<'a>, Bindings<'a>, ValueKind),
     Written(usize, ValueKind, Bindings<'a>),
+    // One of several by the state: each with the expressions, written under these names, that have to be at these positions of their enums for it.
+    Choice(Bindings<'a>, Vec<(Guards, Found<'a>)>),
     Unknown,
+}
+
+// Expressions of an enum, and the position each has to have.
+type Guards = Vec<(usize, i64)>;
+
+// What stands where a constant of an enum is wanted: one, or an expression that gives one in each state.
+#[derive(Clone, Copy)]
+enum Chosen {
+    Constant(usize),
+    Follows(usize),
 }
 
 // What a name with a value of its own stands for.
@@ -150,6 +162,7 @@ impl Found<'_> {
             Found::Variable(_, kind) | Found::Written(_, kind, _) => *kind,
             Found::Bool(_) => ValueKind::Bool,
             Found::Definition(.., kind) => *kind,
+            Found::Choice(_, alternatives) => alternatives.first().map_or(ValueKind::Int, |(_, found)| found.kind()),
             Found::Unknown => ValueKind::Int,
         }
     }
@@ -179,6 +192,8 @@ enum Task<'a> {
     // Goes there whatever the answer is.
     Skip(usize),
     Land(usize),
+    // The steps that give true only if every one of these expressions is at its position.
+    Guards(Guards, Bindings<'a>),
     // The steps of a const or a function that gives this type.
     Body(Definition<'a>, Bindings<'a>, ValueKind),
     // What is left of a block of a function that gives this type and ends at this place; the flag says that the function ends with it.
@@ -639,8 +654,8 @@ impl<'a> Grounder<'a> {
         got == wanted
     }
 
-    // Arguments as constants, checked against the expected enums.
-    fn arguments(&mut self, reference: &Reference, enumerations: &[usize], bindings: &Bindings<'a>) -> Option<Vec<usize>> {
+    // What the arguments stand for, checked against the expected enums.
+    fn arguments(&mut self, reference: &Reference, enumerations: &[usize], bindings: &Bindings<'a>) -> Option<Vec<Chosen>> {
         if !self.count_arguments(reference, enumerations.len()) {
             return None;
         }
@@ -648,34 +663,68 @@ impl<'a> Grounder<'a> {
         reference.arguments.iter().zip(enumerations).map(|(&argument, &enumeration)| self.argument(argument, enumeration, bindings)).collect()
     }
 
-    // One argument that has to be a constant of an enum, or a parameter that stands for one.
-    fn argument(&mut self, argument: usize, enumeration: usize, bindings: &Bindings<'a>) -> Option<usize> {
-        let span = &self.tree.expressions[argument].span;
-        let Some(Reference { path, .. }) = self.name_of(argument).filter(|name| name.brackets == Brackets::None && !name.is_stage()) else {
-            self.errors.push(Diagnostic::error(format!("expected a constant of `{}`", self.enumerations[enumeration].name), span.clone(), "not a constant"));
-            return None;
+    // One argument for an index or a parameter of an enum.
+    fn argument(&mut self, argument: usize, enumeration: usize, bindings: &Bindings<'a>) -> Option<Chosen> {
+        // Most are a constant by its name, or a parameter that stands for one.
+        let named = self.name_of(argument).filter(|name| name.brackets == Brackets::None && !name.is_stage());
+        let constant = match named.map(|name| (&name.path, name.path.alone().and_then(|alone| bindings.get(alone)))) {
+            Some((_, Some(Bound::Constant(constant)))) => Some(*constant),
+            Some((path, None)) => match self.names.look(path, &[Space::Constant, Space::Value]) {
+                Ok(Some(symbol)) if self.names.symbols[symbol].kind == SymbolKind::Constant => self.constant_index.get(&symbol).copied(),
+                _ => None,
+            },
+            _ => None,
         };
 
-        let constant = match path.alone().and_then(|name| bindings.get(name)) {
-            Some(Bound::Constant(constant)) => Some(*constant),
-            Some(_) => None,
-            None => {
-                let symbol = self.known(self.names.find(path, &[Space::Constant, Space::Value], "name"))?;
-                if self.names.symbols[symbol].kind != SymbolKind::Constant {
-                    self.errors.push(Diagnostic::error(format!("`{}` is not a constant", path.name.text), span.clone(), "not a constant").note("only a constant of the enum or a parameter can stand here"));
-                    return None;
-                }
-
-                self.constant_index.get(&symbol).copied()
+        if let (Some(constant), Some(name)) = (constant, named) {
+            if self.constants[constant].enumeration != enumeration {
+                self.errors.push(self.not_a(&name.path.name.text, &name.span, enumeration));
+                return None;
             }
-        };
 
-        let constant = constant.filter(|&constant| self.constants[constant].enumeration == enumeration);
-        if constant.is_none() {
-            self.errors.push(self.not_a(&path.name.text, span, enumeration));
+            return Some(Chosen::Constant(constant));
         }
 
-        constant
+        // Anything else by its type: a variable, or what a const or a function gives.
+        let wanted = ValueKind::Enum(enumeration);
+        let found = self.kind(argument, bindings)?;
+        if found != wanted {
+            self.mismatch(found, wanted, argument);
+            return None;
+        }
+
+        let code = self.value(argument, wanted, bindings);
+        if code.places.is_some() || code.steps.iter().any(|op| matches!(op, Op::Add(..) | Op::TestVariable(..) | Op::Stage(..))) {
+            return Some(Chosen::Follows(argument));
+        }
+
+        // Steps that stopped for lack of room mean nothing.
+        if self.too_large.is_some() {
+            return None;
+        }
+
+        let position = code.value(&[]).ok()?;
+        self.enumerations[enumeration].constants.get(position as usize).map(|&constant| Chosen::Constant(constant))
+    }
+
+    // Every way the arguments can be constants, each with what those that follow the state have to be for it; none when that is too many.
+    fn ways(&mut self, chosen: &[Chosen], enumerations: &[usize]) -> Vec<(Vec<usize>, Guards)> {
+        let sizes = |g: &Self, enumeration: usize| g.enumerations[enumeration].constants.len();
+        let count = chosen.iter().zip(enumerations).filter(|(chosen, _)| matches!(chosen, Chosen::Follows(_))).fold(1usize, |count, (_, &enumeration)| count.saturating_mul(sizes(self, enumeration)));
+        if count > 1 && !self.grow(count.saturating_mul(STEP)) {
+            return Vec::new();
+        }
+
+        let mut ways: Vec<(Vec<usize>, Guards)> = vec![(Vec::new(), Vec::new())];
+        for (chosen, &enumeration) in chosen.iter().zip(enumerations) {
+            let constants = match *chosen {
+                Chosen::Constant(constant) => vec![(constant, None)],
+                Chosen::Follows(expression) => self.enumerations[enumeration].constants.iter().enumerate().map(|(position, &constant)| (constant, Some((expression, position as i64)))).collect(),
+            };
+            ways = ways.iter().flat_map(|(before, guards)| constants.iter().map(move |(constant, guard)| ([before.as_slice(), &[*constant]].concat(), guards.iter().copied().chain(*guard).collect()))).collect();
+        }
+
+        ways
     }
 
     // What a name means where a value is expected: a parameter, a variable, a const, a function, an enum constant, or `true` and `false`, the first that fits.
@@ -738,15 +787,30 @@ impl<'a> Grounder<'a> {
                     return None;
                 }
 
-                let mut bounds = Vec::new();
-                for (&argument, enumeration) in reference.arguments.iter().zip(types) {
-                    bounds.push(match enumeration {
-                        Some(enumeration) => Bound::Constant(self.argument(argument, enumeration, bindings)?),
-                        None => Bound::Written(argument, ValueKind::Int, bindings.clone()),
-                    });
+                // The arguments for parameters of an enum, each a constant or one of them by the state.
+                let enumerations: Vec<usize> = types.iter().flatten().copied().collect();
+                let mut chosen = Vec::new();
+                for (&argument, enumeration) in reference.arguments.iter().zip(&types) {
+                    if let Some(enumeration) = enumeration {
+                        chosen.push(self.argument(argument, *enumeration, bindings)?);
+                    }
                 }
 
-                Some(Found::Definition(symbol, definition, Bindings::new(definition.parameters(), bounds), gives))
+                let alternatives = self.ways(&chosen, &enumerations).into_iter().map(|(constants, guards)| {
+                    let mut constants = constants.into_iter();
+                    let bounds: Vec<Bound> = reference
+                        .arguments
+                        .iter()
+                        .zip(&types)
+                        .map(|(&argument, enumeration)| match enumeration {
+                            // There is one constant for each parameter of an enum.
+                            Some(_) => constants.next().map_or(Bound::Unknown, Bound::Constant),
+                            None => Bound::Written(argument, ValueKind::Int, bindings.clone()),
+                        })
+                        .collect();
+                    (guards, Found::Definition(symbol, definition, Bindings::new(definition.parameters(), bounds), gives))
+                });
+                one_of(alternatives.collect(), bindings)
             }
             SymbolKind::Constant => {
                 if reference.brackets != Brackets::None {
@@ -777,9 +841,12 @@ impl<'a> Grounder<'a> {
                 // A variable whose type is unknown was reported.
                 let Declaration { base, indices, kind } = self.declarations.get(&symbol)?;
                 let (base, indices, kind) = (*base, indices.clone(), *kind);
-                let arguments = self.arguments(reference, &indices, bindings)?;
-                let offset = indices.iter().zip(&arguments).fold(0, |offset, (&enumeration, &constant)| offset * self.enumerations[enumeration].constants.len() + self.constants[constant].position);
-                Some(Found::Variable(base + offset, kind))
+                let chosen = self.arguments(reference, &indices, bindings)?;
+                let alternatives = self.ways(&chosen, &indices).into_iter().map(|(constants, guards)| {
+                    let offset = indices.iter().zip(&constants).fold(0, |offset, (&enumeration, &constant)| offset * self.enumerations[enumeration].constants.len() + self.constants[constant].position);
+                    (guards, Found::Variable(base + offset, kind))
+                });
+                one_of(alternatives.collect(), bindings)
             }
         }
     }
@@ -938,15 +1005,20 @@ impl<'a> Grounder<'a> {
 
             match task {
                 Task::Condition(expression, bindings, operand) => self.condition_tasks(expression, bindings, operand, &mut skips, &mut inside),
-                Task::Number(expression, bindings, times) => self.number_tasks(expression, bindings, times, &mut inside),
+                Task::Number(expression, bindings, times) => self.number_tasks(expression, bindings, times, &mut skips, &mut inside),
                 Task::Value(expression, bindings, times) => match self.name_of(expression) {
                     Some(reference) => {
                         if let Some(found) = self.find(reference, &bindings) {
-                            self.found_tasks(found, times, &mut inside);
+                            self.found_tasks(found, times, &mut skips, &mut inside);
                         }
                     }
-                    None => self.number_tasks(expression, bindings, times, &mut inside),
+                    None => self.number_tasks(expression, bindings, times, &mut skips, &mut inside),
                 },
+                Task::Guards(guards, bindings) => {
+                    let failed = landing(&mut skips);
+                    inside.extend(guard_tasks(&guards, &bindings, failed));
+                    inside.push(Task::Land(failed));
+                }
                 Task::Emit(op) => out.emit(op),
                 Task::Begin => out.begin(),
                 Task::Join(times) => out.join(times),
@@ -1062,7 +1134,7 @@ impl<'a> Grounder<'a> {
     }
 
     // What `find` found, as a condition when it is a bool, otherwise added to the running number.
-    fn found_tasks(&mut self, found: Found<'a>, times: i64, tasks: &mut Vec<Task<'a>>) {
+    fn found_tasks(&mut self, found: Found<'a>, times: i64, skips: &mut Vec<Vec<usize>>, tasks: &mut Vec<Task<'a>>) {
         let unknown = |kind: ValueKind| Task::Emit(if kind == ValueKind::Bool { Op::TestVariable(UNKNOWN, Operator::Equal, 1) } else { Op::Add(1, UNKNOWN) });
         match found {
             Found::Bool(on) => tasks.push(Task::Emit(Op::Constant(on))),
@@ -1073,6 +1145,32 @@ impl<'a> Grounder<'a> {
             Found::Written(value, ValueKind::Int, bindings) => tasks.push(Task::Number(value, bindings, times)),
             Found::Written(value, _, bindings) => tasks.push(Task::Value(value, bindings, times)),
             Found::Unknown => tasks.push(unknown(ValueKind::Int)),
+            Found::Choice(bindings, alternatives) => {
+                // A number is worked out on its own, because deciding between them uses the running number.
+                let is_bool = alternatives.first().is_some_and(|(_, found)| found.kind() == ValueKind::Bool);
+                if !is_bool {
+                    tasks.push(Task::Begin);
+                }
+
+                let (end, last) = (landing(skips), alternatives.len().saturating_sub(1));
+                for (i, (guards, found)) in alternatives.into_iter().enumerate() {
+                    // The last one is all that is left.
+                    if i == last {
+                        self.found_tasks(found, 1, skips, tasks);
+                        break;
+                    }
+
+                    let next = landing(skips);
+                    tasks.extend(guard_tasks(&guards, &bindings, next));
+                    self.found_tasks(found, 1, skips, tasks);
+                    tasks.extend([Task::Skip(end), Task::Land(next)]);
+                }
+
+                tasks.push(Task::Land(end));
+                if !is_bool {
+                    tasks.push(Task::Join(times));
+                }
+            }
             // A const is worked out before the search, so what its functions read matters.
             Found::Definition(_, definition, bindings, kind) if self.checking && (self.fixed.is_none() || matches!(definition, Definition::Const(_))) => {
                 for binding in bindings.iter() {
@@ -1173,7 +1271,7 @@ impl<'a> Grounder<'a> {
             ExpressionKind::Name(reference) => {
                 if let Some(found) = self.find(reference, &bindings) {
                     if found.kind() == ValueKind::Bool {
-                        return self.found_tasks(found, 1, tasks);
+                        return self.found_tasks(found, 1, skips, tasks);
                     }
 
                     let error = self.wrong_type(found.kind(), ValueKind::Bool, expression);
@@ -1197,7 +1295,7 @@ impl<'a> Grounder<'a> {
         }
     }
 
-    fn number_tasks(&mut self, expression: usize, bindings: Bindings<'a>, times: i64, tasks: &mut Vec<Task<'a>>) {
+    fn number_tasks(&mut self, expression: usize, bindings: Bindings<'a>, times: i64, skips: &mut Vec<Vec<usize>>, tasks: &mut Vec<Task<'a>>) {
         let tree = self.tree;
         let span = &tree.expressions[expression].span;
         // An argument can be a constant in one use and not in the next.
@@ -1207,7 +1305,7 @@ impl<'a> Grounder<'a> {
             ExpressionKind::Name(reference) => {
                 if let Some(found) = self.find(reference, &bindings) {
                     if found.kind() == ValueKind::Int {
-                        return self.found_tasks(found, times, tasks);
+                        return self.found_tasks(found, times, skips, tasks);
                     }
 
                     let error = self.wrong_type(found.kind(), ValueKind::Int, expression);
@@ -1228,7 +1326,7 @@ impl<'a> Grounder<'a> {
                 tasks.extend(parts.iter().flat_map(|&part| [Task::Begin, Task::Number(part, bindings.clone(), 1)]));
                 tasks.extend([Task::Clamp(span, certain()), Task::Join(times)]);
             }
-            ExpressionKind::Times(reference) => self.times(reference, &bindings, times, tasks),
+            ExpressionKind::Times(reference) => self.times(reference, &bindings, times, skips, tasks),
             ExpressionKind::Fold(Fold::Count, parameter, body) => {
                 for inner in self.each(parameter, &bindings) {
                     tasks.extend([Task::Emit(Op::Save), Task::Condition(*body, inner, true), Task::Emit(Op::Count(times))]);
@@ -1262,7 +1360,7 @@ impl<'a> Grounder<'a> {
     }
 
     // `times(rule)` reads a rule counter.
-    fn times(&mut self, reference: &Reference, bindings: &Bindings<'a>, times: i64, tasks: &mut Vec<Task<'a>>) {
+    fn times(&mut self, reference: &Reference, bindings: &Bindings<'a>, times: i64, skips: &mut Vec<Vec<usize>>, tasks: &mut Vec<Task<'a>>) {
         let n = &reference.path.name.text;
         if self.not_fixed("number", &reference.span) {
             return;
@@ -1279,12 +1377,13 @@ impl<'a> Grounder<'a> {
         }
 
         let types = self.schemas[schema].types.clone();
-        let Some(arguments) = self.arguments(reference, &types, bindings) else {
+        let Some(chosen) = self.arguments(reference, &types, bindings) else {
             return;
         };
 
-        if let Some(&counter) = self.schemas[schema].counters.get(&arguments) {
-            tasks.push(Task::Emit(Op::Add(times, counter as u32)));
+        let counters = self.ways(&chosen, &types).into_iter().filter_map(|(constants, guards)| Some((guards, Found::Variable(*self.schemas[schema].counters.get(&constants)?, ValueKind::Int))));
+        if let Some(found) = one_of(counters.collect(), bindings) {
+            self.found_tasks(found, times, skips, tasks);
         }
     }
 
@@ -1645,7 +1744,7 @@ impl<'a> Grounder<'a> {
                     left.extend([Step::Else(out.len(), otherwise, bindings.clone(), locals), Step::Block(then, bindings, locals)]);
                     out.push(Change::Unless(condition, 0));
                 }
-                Statement::Assign(reference, arithmetic, value, span) => out.extend(self.assign(reference, *arithmetic, *value, span, &bindings)),
+                Statement::Assign(reference, arithmetic, value, span) => self.assign(reference, *arithmetic, *value, span, &bindings, &mut out),
                 Statement::Print(pieces) => {
                     let parts = pieces.iter().filter_map(|piece| match piece {
                         Piece::Text(text) => Some(Part::Text(text.clone())),
@@ -1665,11 +1764,20 @@ impl<'a> Grounder<'a> {
     }
 
     // `x = value` for any variable, `x += n` and the like for an int.
-    fn assign(&mut self, reference: &'a Reference, arithmetic: Option<Arithmetic>, value: usize, span: &Span, bindings: &Bindings<'a>) -> Option<Change> {
+    // With an index that follows the state, the one variable it names then is changed.
+    fn assign(&mut self, reference: &'a Reference, arithmetic: Option<Arithmetic>, value: usize, span: &Span, bindings: &Bindings<'a>, out: &mut Vec<Change>) {
         let n = reference.path.name.text.as_str();
         // Its brackets and arguments are checked the same way as where it is read.
-        let found = self.find(reference, bindings)?;
-        let fixed = match (reference.path.alone().and_then(|name| bindings.get(name)), &found) {
+        let alternatives = match self.find(reference, bindings) {
+            Some(Found::Choice(_, alternatives)) => alternatives,
+            Some(found) => vec![(Vec::new(), found)],
+            None => return,
+        };
+        let Some((_, first)) = alternatives.first() else {
+            return;
+        };
+
+        let fixed = match (reference.path.alone().and_then(|name| bindings.get(name)), first) {
             (Some(Bound::Local(..)), _) | (None, Found::Definition(_, Definition::Const(_), ..)) => Some("const"),
             (None, Found::Definition(..)) => Some("function"),
             (Some(_), _) => Some("parameter"),
@@ -1682,29 +1790,48 @@ impl<'a> Grounder<'a> {
             self.errors.push(Diagnostic::error(format!("`{n}` is a {what} and cannot be changed"), reference.span.clone(), what));
         }
 
-        let (Found::Variable(variable, declared), None) = (found, fixed) else {
-            return None;
+        let variables: Option<Vec<(Guards, usize)>> = alternatives.iter().map(|(guards, found)| if let Found::Variable(variable, _) = found { Some((guards.clone(), *variable)) } else { None }).collect();
+        let (Some(variables), Found::Variable(_, declared), None) = (variables, first, fixed) else {
+            return;
         };
 
-        let span = span.clone();
-        let Some(arithmetic) = arithmetic else {
-            return self.typed(value, declared, bindings).map(|value| Change::Set { variable, value, span });
+        let (declared, span) = (*declared, span.clone());
+        let change: Box<dyn Fn(usize) -> Change> = match arithmetic {
+            None => {
+                let Some(value) = self.typed(value, declared, bindings) else {
+                    return;
+                };
+
+                Box::new(move |variable| Change::Set { variable, value: value.clone(), span: span.clone() })
+            }
+            Some(_) if declared != ValueKind::Int => {
+                let error = Diagnostic::error(format!("`{n}` is {}; `+=` and the like take an int", self.describe(declared)), span, "not an int").note(format!("write `{n} = ...;`"));
+                return self.errors.push(error);
+            }
+            Some(arithmetic) => {
+                // Taking away is adding the negative.
+                let (arithmetic, times) = if arithmetic == Arithmetic::Subtract { (Arithmetic::Add, -1) } else { (arithmetic, 1) };
+                let amount = self.code(self.span(value), vec![Task::Number(value, bindings.clone(), times)]);
+                if matches!(arithmetic, Arithmetic::Divide | Arithmetic::Remainder) && matches!(amount.steps.as_slice(), [Op::AddConstant(0)]) {
+                    self.certain(Some(Reason::DivisionByZero), &span, true);
+                }
+
+                Box::new(move |variable| Change::Update { variable, arithmetic, amount: amount.clone(), span: span.clone() })
+            }
         };
 
-        if declared != ValueKind::Int {
-            let error = Diagnostic::error(format!("`{n}` is {}; `+=` and the like take an int", self.describe(declared)), span, "not an int").note(format!("write `{n} = ...;`"));
-            self.errors.push(error);
-            return None;
-        }
+        // Each but the last is skipped unless its guards hold, and ends by going past the rest.
+        let (first, last) = (out.len(), variables.len() - 1);
+        let end = first + 3 * last + 1;
+        for (i, (guards, variable)) in variables.into_iter().enumerate() {
+            if i == last {
+                out.push(change(variable));
+                break;
+            }
 
-        // Taking away is adding the negative.
-        let (arithmetic, times) = if arithmetic == Arithmetic::Subtract { (Arithmetic::Add, -1) } else { (arithmetic, 1) };
-        let amount = self.code(self.span(value), vec![Task::Number(value, bindings.clone(), times)]);
-        if matches!(arithmetic, Arithmetic::Divide | Arithmetic::Remainder) && matches!(amount.steps.as_slice(), [Op::AddConstant(0)]) {
-            self.certain(Some(Reason::DivisionByZero), &span, true);
+            let guard = self.code(&reference.span, vec![Task::Guards(guards, bindings.clone())]);
+            out.extend([Change::Unless(guard, first + 3 * (i + 1)), change(variable), Change::Skip(end)]);
         }
-
-        Some(Change::Update { variable, arithmetic, amount, span })
     }
 
     // The endings, and the place of each by its symbol.
@@ -1733,6 +1860,23 @@ impl<'a> Grounder<'a> {
 
         (out, places)
     }
+}
+
+// The one thing a name stands for, or a choice between several by what its arguments are in a state.
+fn one_of<'a>(mut alternatives: Vec<(Guards, Found<'a>)>, bindings: &Bindings<'a>) -> Option<Found<'a>> {
+    match alternatives.len() {
+        0 => None,
+        1 => alternatives.pop().map(|(_, found)| found),
+        _ => Some(Found::Choice(bindings.clone(), alternatives)),
+    }
+}
+
+// The steps that go to `failed` unless every one of these expressions is at its position.
+fn guard_tasks<'a>(guards: &[(usize, i64)], bindings: &Bindings<'a>, failed: usize) -> Vec<Task<'a>> {
+    let steps = |&(expression, position): &(usize, i64)| {
+        [Task::Open, Task::Value(expression, bindings.clone(), 1), Task::Emit(Op::AddConstant(-position)), Task::Close(Operator::Equal), Task::SkipIf(false, failed)]
+    };
+    guards.iter().flat_map(steps).collect()
 }
 
 // A new place to skip to.

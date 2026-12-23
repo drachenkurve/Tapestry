@@ -496,6 +496,81 @@ fn a_function_and_a_const_give_a_constant_of_an_enum() {
 }
 
 #[test]
+fn a_value_of_an_enum_is_an_index_and_an_argument() {
+    let story = |help: &str, friend: &str, part: &str, more: &str| {
+        format!(
+            "enum 동료 {{ 도그미트, 포크스, 카론 }}
+            enum 장소 {{ 메가톤, 리벳_시티 }}
+            동료 동행 = 도그미트;
+            장소 여기 = 메가톤;
+            int[0, 3] 호감[동료] = 0;
+            bool 들름[동료, 장소] = false;
+            bool 떠남[동료] = false;
+            bool 친함(동료 x) {{ return 호감[x] >= 2; }}
+            int 갑절(동료 x, int n) {{ return 호감[x] * n; }}
+            동료 다음(동료 x) {{ if (x == 도그미트) {{ return 포크스; }} if (x == 포크스) {{ return 카론; }} return 도그미트; }}
+            {more}
+            start 황무지;
+            stage 황무지 {{
+                rule 교대 limit 2 {{ 동행 = 다음(동행); }}
+                rule 이동 limit 1 {{ 여기 = 리벳_시티; }}
+                rule 돕기 when {help}
+                rule 이별 limit 1 when {friend}
+                rule 들르기 limit 2 {part}
+            }}
+            ending 끝 when 떠남[포크스] && 들름[포크스, 리벳_시티];
+            ending 그_외;"
+        )
+    };
+    let short = story(
+        "호감[동행] < 3 { 호감[동행] += 1; }",
+        "친함(동행) && 갑절(동행, 2) >= 4 { 떠남[동행] = true; }",
+        "{ 들름[동행, 여기] = true; }",
+        "assert 따라감 always(!떠남[다음(동행)] || 호감[다음(동행)] >= 2);",
+    );
+    let long = story(
+        "any(동료 x) (동행 == x && 호감[x] < 3) { foreach (동료 x) { if (동행 == x) { 호감[x] += 1; } } }",
+        "any(동료 x) (동행 == x && 친함(x) && 갑절(x, 2) >= 4) { foreach (동료 x) { if (동행 == x) { 떠남[x] = true; } } }",
+        "{ foreach (동료 x) { foreach (장소 y) { if (동행 == x && 여기 == y) { 들름[x, y] = true; } } } }",
+        "assert 따라감 always(all(동료 x) (다음(동행) != x || !떠남[x] || 호감[x] >= 2));",
+    );
+    let [(short_found, short_summary), (long_found, long_summary)] = [short.as_str(), long.as_str()].map(run);
+    assert!(short_found.is_empty() && long_found.is_empty(), "{short_found:?} {long_found:?}");
+    let [short_summary, long_summary] = [short_summary, long_summary].map(Option::unwrap);
+    assert_eq!((short_summary.states, &short_summary.reached, &short_summary.end_states), (long_summary.states, &long_summary.reached, &long_summary.end_states));
+    assert_eq!(short_summary.reached, ["끝", "그_외"]);
+
+    let wrong = |help: &str, more: &str| messages(&story(help, "친함(동행) { 떠남[동행] = true; }", "{ 들름[동행, 여기] = true; }", more));
+    assert_eq!(wrong("호감[여기] < 3 { 호감[동행] += 1; }", ""), ["`여기` is not a `동료`"]);
+    assert_eq!(wrong("호감[호감[동행]] < 3 { 호감[동행] += 1; }", ""), ["`호감` is an int, not a `동료`"]);
+    assert_eq!(wrong("호감[동행] < 3 { 친함(동행) = true; }", ""), ["`친함` is a function and cannot be changed"]);
+    assert_eq!(wrong("호감[동행] < 3 { 호감[동행] += 1; }", "int[0, 호감[동행]] 틀림 = 0;"), ["expected a constant number"]);
+}
+
+#[test]
+fn what_a_const_or_a_function_gives_is_an_argument_too() {
+    let source = "
+        enum 동료 { 도그미트, 포크스, 카론 }
+        const 동료 첫_동료 = 도그미트;
+        동료 동행 = 첫_동료;
+        int[0, 3] 호감[동료] = 0;
+        동료 다음(동료 x) { if (x == 도그미트) { return 포크스; } if (x == 포크스) { return 카론; } return 도그미트; }
+        동료 단짝() { const 동료 후보 = 다음(동행); if (호감[후보] >= 2) { return 후보; } return 첫_동료; }
+        start 메가톤;
+        stage 메가톤 {
+            rule 교대 limit 2 { const 동료 새 = 다음(동행); 동행 = 새; }
+            rule 돕기 when 호감[다음(첫_동료)] < 2 { 호감[다음(다음(카론))] += 1; }
+        }
+
+        ending 끝 when 동행 == 카론 && 호감[포크스] == 2 && 단짝() == 다음(동행) { print($\"{호감[다음(첫_동료)]} {단짝()}\"); }
+    ";
+    let (diagnostics, summary) = run(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let summary = summary.unwrap();
+    assert_eq!((summary.states, summary.prints), (9, vec![vec!["2 도그미트".to_string()]]));
+}
+
+#[test]
 fn stuck_on_range_is_not_an_endless_loop() {
     let source = "
         int[0, 3] 방사능 = 2;
