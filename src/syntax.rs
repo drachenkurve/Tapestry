@@ -149,8 +149,6 @@ pub enum ExpressionKind {
     Fold(Fold, Parameter, usize),
     // `math.clamp(value, low, high)`.
     Clamp([usize; 3]),
-    // `times(rule)`: how often it fired.
-    Times(Reference),
     // Claims about the whole search, only in an `assert`: the condition holds in every reachable state, or in some.
     Always(usize),
     Sometimes(usize),

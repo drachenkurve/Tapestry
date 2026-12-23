@@ -303,7 +303,7 @@ impl Names {
     }
 
     // The rule a path names, by its name alone or with its stage in front.
-    pub fn find_rule(&self, path: &Path, form: &str) -> Result<usize, Diagnostic> {
+    pub fn find_rule(&self, path: &Path) -> Result<usize, Diagnostic> {
         let (n, from) = (&path.name.text, self.module_at(path.name.span.start));
         let unknown = || Diagnostic::error(format!("unknown rule `{n}`"), path.name.span.clone(), "not declared");
         let mut modules = vec![from];
@@ -322,7 +322,7 @@ impl Names {
         match hits.as_slice() {
             [rule] => Ok(*rule),
             [] => Err(unknown()),
-            _ => Err(Diagnostic::error(format!("rule name `{n}` is used in several stages"), path.span(), "ambiguous").note(format!("write `{form}(<stage>.{n})`"))),
+            _ => Err(Diagnostic::error(format!("rule name `{n}` is used in several stages"), path.span(), "ambiguous").note(format!("write `fires(<stage>.{n})`"))),
         }
     }
 

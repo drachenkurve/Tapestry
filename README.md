@@ -169,7 +169,7 @@ ending other;                               // no condition: always matches
 | | output | `print` |
 | Expressions | values | integers, `true`, `false`, names |
 | | operators | logic, comparison, arithmetic, the folds `all`, `any`, `count`, `sum`, `min`, `max` |
-| | functions | `math.min`, `math.max`, `math.clamp`, `times`, your own functions |
+| | functions | `math.min`, `math.max`, `math.clamp`, your own functions |
 | | claims | `always`, `sometimes`, `reachable`, `fires` |
 
 What each block holds:
@@ -187,7 +187,7 @@ What each block holds:
 
 A word is a keyword only where the grammar expects one, so it can also be a name.
 The one exception is `stage`: it is a built-in value, the stage the play is in, so nothing else can have that name.
-An enum cannot be called `bool`, `int`, `clamp` or `const`, which stand where a type is written, and a function cannot be called `times`.
+An enum cannot be called `bool`, `int`, `clamp` or `const`, which stand where a type is written.
 
 | Keyword | Where | Meaning |
 | --- | --- | --- |
@@ -216,7 +216,6 @@ An enum cannot be called `bool`, `int`, `clamp` or `const`, which stand where a 
 | `sum`, `min`, `max` | integer, before `(T x)` | the sum, least or most of an integer over the constants |
 | `math.min`, `math.max` | integer, before `(` | the lesser or greater of two integers |
 | `math.clamp` | integer, before `(` | `math.clamp(value, low, high)`: the value, kept between two bounds |
-| `times` | integer, before `(` | how often a rule with `limit` or an `offer` fired |
 | `stage` | condition, on either side of `==` or `!=` | compares the current stage with a stage name |
 | `always` | assert, before `(` | the condition holds in every state reached from `start` |
 | `sometimes` | assert, before `(` | some state reached from `start` satisfies the condition |
@@ -274,7 +273,6 @@ operand     = integer
             | "stage"
             | reference
             | "(" expression ")"
-            | "times" "(" reference ")"
             | "math" "." ( "min" | "max" ) "(" expression "," expression ")"
             | "math" "." "clamp" "(" expression "," expression "," expression ")"
             | ( "always" | "sometimes" ) "(" expression ")"
@@ -357,7 +355,8 @@ A rule is not a function that something calls: it is a choice the player may tak
 
 - A state is the current stage, every variable and the rule counters.
 - Statements run in order, also those after `stage = ...;`.
-- An `offer rule` is accepted or declined, once. Declining does not count as firing in `fires` and `times`.
+- An `offer rule` is accepted or declined, once. Declining does not count as firing in `fires`.
+- `limit` only holds a rule back. To count, change a variable in the rule: `int[0, 4] boxes = 0;` and `boxes += 1;`. A fifth time is then an error with its trace, not a rule that silently stops.
 - An `int` outside its range is an error, unless it is `clamp`: then it stops at the bound.
 
 The claims of an assert, and the "unreachable" and "never fires" diagnostics, look only at plays from `start`.

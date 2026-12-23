@@ -363,12 +363,12 @@ fn the_lowest_int_is_written_with_its_sign() {
 
 #[test]
 fn a_claim_inside_a_claim_is_named_after_a_call_too() {
-    let story = |claim: &str| messages(&format!("int[0, 3] 캡 = 0; start 메가톤; stage 메가톤 {{ rule 줍기 limit 2 {{ 캡 += 1; }} }} ending 끝; assert 확인 {claim};"));
-    for claim in ["always(캡 >= 0 && sometimes(캡 > 1))", "always(times(줍기) >= 0 && sometimes(캡 > 1))"] {
+    let story = |claim: &str| messages(&format!("import math; int[0, 3] 캡 = math.min(0, 1); start 메가톤; stage 메가톤 {{ rule 줍기 limit 2 {{ 캡 += 1; }} }} ending 끝; assert 확인 {claim};"));
+    for claim in ["always(캡 >= 0 && sometimes(캡 > 1))", "always(math.max(캡, 0) >= 0 && sometimes(캡 > 1))"] {
         assert_eq!(story(claim), ["unknown name `sometimes`"], "{claim}");
     }
 
-    assert!(story("always(times(줍기) >= 0) && sometimes(캡 > 1)").is_empty());
+    assert!(story("always(math.max(캡, 0) >= 0) && sometimes(캡 > 1)").is_empty());
 }
 
 #[test]
@@ -391,11 +391,6 @@ fn an_enum_named_like_a_declaration_types_a_variable() {
     for word in ["bool", "int", "clamp", "const"] {
         assert_eq!(messages(&format!("enum {word} {{ 가 }} start 메가톤; stage 메가톤 {{ }} ending 끝;")), [format!("an enum cannot be called `{word}`")]);
     }
-}
-
-#[test]
-fn a_function_cannot_be_called_times() {
-    assert_eq!(messages("int times(int n) { return n; } start 메가톤; stage 메가톤 { } ending 끝;"), ["a function cannot be called `times`"]);
 }
 
 #[test]
@@ -653,6 +648,33 @@ fn a_const_with_an_index_is_a_table() {
 }
 
 #[test]
+fn a_claim_names_one_instance_of_a_rule() {
+    let story = |condition: &str, claim: &str| {
+        format!(
+            "enum 동료 {{ 도그미트, 포크스 }}
+            bool 떠남[동료] = false;
+            동료 동행 = 도그미트;
+            start 메가톤;
+            stage 메가톤 {{ rule 이별(동료 x) limit 2 when {condition} {{ 떠남[x] = true; }} }}
+            ending 끝 when 동행 == 도그미트 && all(동료 x) (떠남[x] || !떠남[x]);
+            assert 확인 {claim};"
+        )
+    };
+    let both = "x == 도그미트 || 떠남[도그미트]";
+    let found = messages(&story(both, "fires(이별(도그미트)) && fires(메가톤.이별(포크스)) && fires(이별)"));
+    assert!(found.is_empty(), "{found:?}");
+
+    let (diagnostics, _) = run(&story("x == 도그미트", "fires(이별(도그미트)) && fires(이별(포크스))"));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].message, "assert `확인` failed");
+    assert!(diagnostics[0].notes.iter().any(|note| note == "rule `메가톤.이별(포크스)` never fires in a play from `start`"), "{:?}", diagnostics[0].notes);
+    assert!(diagnostics[0].notes.iter().any(|note| note.ends_with("-> 메가톤.이별(도그미트)")), "{:?}", diagnostics[0].notes);
+    assert_eq!(messages(&story(both, "fires(이별(동행))")), ["a claim names one instance of a rule, whatever the state is"]);
+    assert_eq!(messages(&story(both, "fires(이별[도그미트])")), ["an instance of a rule is written with `( )`"]);
+    assert_eq!(messages(&story(both, "fires(이별(도그미트, 포크스))")), ["`이별` takes 1 argument(s), got 2"]);
+}
+
+#[test]
 fn stuck_on_range_is_not_an_endless_loop() {
     let source = "
         int[0, 3] 방사능 = 2;
@@ -880,7 +902,7 @@ fn recursive_definition_is_an_error() {
 }
 
 #[test]
-fn limit_caps_a_rule_and_times_reads_it() {
+fn limit_caps_a_rule() {
     let source = "
         int[0, 9] 캡 = 0;
         start 메가톤;
@@ -888,24 +910,11 @@ fn limit_caps_a_rule_and_times_reads_it() {
             rule 퀘스트_보상 limit 2 { 캡 += 1; }
         }
 
-        ending 끝 when times(퀘스트_보상) == 2 && 캡 == 2;
+        ending 끝 when 캡 == 2;
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(summary.unwrap().reached, vec!["끝"]);
-}
-
-#[test]
-fn times_needs_a_limit() {
-    let source = "
-        start 메가톤;
-        stage 메가톤 {
-            rule 퀘스트_보상 { stage = 메가톤; }
-        }
-
-        ending 끝 when times(퀘스트_보상) >= 1;
-    ";
-    assert!(has(&messages(source), "rule `퀘스트_보상` has no `limit`, so `times` cannot read it"));
 }
 
 #[test]
@@ -996,7 +1005,7 @@ fn modules_may_use_each_other_and_are_read_once() {
 #[test]
 fn stages_rules_and_endings_cross_modules() {
     let main = "import 볼트;\nstart 메가톤;\nstage 메가톤 { rule 떠나기 { stage = 볼트_안; } }\nending 여기 when stage == 볼트_안;\nassert 쉼 fires(볼트_안.쉬기) && fires(볼트.쉬기) && fires(쉬기) && !reachable(여기);";
-    let vault = "export stage 볼트_안 { rule 쉬기 limit 1 { } }\nexport ending 먼저 when times(쉬기) == 1;";
+    let vault = "bool 쉬었음 = false;\nexport stage 볼트_안 { rule 쉬기 limit 1 { 쉬었음 = true; } }\nexport ending 먼저 when 쉬었음;";
     let (_, model) = load_files(&[("main.tap", main), ("볼트.tap", vault)]);
     let (diagnostics, summary) = check::check(&model.unwrap().unwrap(), 4, search::STATE_LIMIT, false);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1231,7 +1240,7 @@ fn offers_can_be_accepted_or_declined_once() {
             offer rule 노예상과_거래 { 캡 += 5; }
         }
 
-        ending 거래함 when times(노예상과_거래) == 1 && 캡 == 5;
+        ending 거래함 when 캡 == 5;
         ending 거절함 when 캡 == 0;
     ";
     let (diagnostics, summary) = run(source);
@@ -1747,7 +1756,7 @@ fn declining_an_offer_is_not_firing_it() {
         start 메가톤;
         stage 메가톤 { offer rule 거래 { 캡 += 1; } }
         ending 끝 when 캡 == 1;
-        assert 거래는_없다 !fires(거래) && always(times(거래) == 0);
+        assert 거래는_없다 !fires(거래) && always(캡 == 1);
     ";
     assert_eq!(messages(source), ["`캡` goes out of range [0, 1]"]);
 }
@@ -1928,17 +1937,16 @@ fn stored_states_come_back_unchanged() {
     }
 }
 
-// A small random story: limits, defaults, offers, a parameterized rule, `times` reads, `if`, a checkpoint and asserts.
+// A small random story: limits, defaults, offers, a parameterized rule, `if`, a checkpoint and asserts.
 fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
     let mut pick = |n: u64| random(n) as usize;
     let numbers = ["a", "b"];
-    let condition = |pick: &mut dyn FnMut(u64) -> usize, limited: &[String]| -> String {
+    let condition = |pick: &mut dyn FnMut(u64) -> usize| -> String {
         match pick(14) {
             0 | 1 => format!("{} < {}", numbers[pick(2)], pick(4) + 1),
             2 => format!("{} >= {}", numbers[pick(2)], pick(3) + 1),
             3 => "f".to_string(),
             4 => "!f".to_string(),
-            5 if !limited.is_empty() => format!("times({}) {} {}", limited[pick(limited.len() as u64)], ["==", "<", ">="][pick(3)], pick(2)),
             7 => format!("a * b {} {}", ["<", ">="][pick(2)], pick(6) + 1),
             8 => format!("a % {} == {}", pick(3) + 1, pick(2)),
             9 => format!("b != 0 && a / b == {}", pick(2)),
@@ -1952,7 +1960,6 @@ fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
     };
 
     let mut out = String::from("import math;\nenum 상점 { p, q, r }\nint[0, 4] a = 0;\nclamp int[0, 4] b = 0;\nbool f = false;\nint k(int n) { return n * 2 - b; }\nbool over(int n) { return n > a + 1; }\nint part(상점 x) { if (x == p || b == 0) { return a; } const int left = 6 / b; foreach (상점 y) { if (y != x && left > a) { return left - 1; } } return left * 2; }\nbool odd() { if (f) { return b >= 1; } else if (a % 2 == 1) { return true; } return part(q) > 3; }\nstart s0;\n");
-    let mut limited: Vec<String> = Vec::new();
     let mut names = Vec::new();
     for stage in 0..2 {
         out += &format!("stage s{stage} {{\n");
@@ -1972,7 +1979,7 @@ fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
             }
 
             if pick(3) > 0 {
-                head += &format!(" when {}", condition(&mut pick, &limited));
+                head += &format!(" when {}", condition(&mut pick));
             }
 
             let mut body = Vec::new();
@@ -1981,7 +1988,7 @@ fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
                     0 => format!("{} += 1;", numbers[pick(2)]),
                     1 => format!("{} -= 1;", numbers[pick(2)]),
                     2 => "f = !f;".to_string(),
-                    3 => format!("if ({}) {{ a += 1; }} else {{ b += 1; }}", condition(&mut pick, &limited)),
+                    3 => format!("if ({}) {{ a += 1; }} else {{ b += 1; }}", condition(&mut pick)),
                     4 => format!("{} {}= {};", numbers[pick(2)], ["*", "/", "%"][pick(3)], ["2", "3", "b"][pick(3)]),
                     5 => format!("if (a > 0) {{ const int c = a - {}; const bool d = c > b; b = math.max(c, 0); f = d; }}", pick(3)),
                     6 => format!("print($\"{{a}} {{f}} {{a {} b}}\");", ["+", "*", "/"][pick(3)]),
@@ -1994,10 +2001,6 @@ fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
             }
 
             out += &format!("{head} {{ {} }}\n", body.join(" "));
-            if limit && !parameter {
-                limited.push(name.clone());
-            }
-
             names.push(format!("s{stage}.{name}"));
         }
 
@@ -2009,13 +2012,13 @@ fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
         out += "checkpoint c { a = 2; stage = s1; }\n";
     }
 
-    out += &format!("ending e1 when {} {{ print($\"{{a}} {{f}}\"); if (f) {{ print($\"{{b * 2}}\"); }} }}\nending e2 when {};\n", condition(&mut pick, &[]), condition(&mut pick, &[]));
+    out += &format!("ending e1 when {} {{ print($\"{{a}} {{f}}\"); if (f) {{ print($\"{{b * 2}}\"); }} }}\nending e2 when {};\n", condition(&mut pick), condition(&mut pick));
     if pick(2) == 0 {
         out += "ending e3;\n";
     }
 
-    out += &format!("assert x1 always({});\n", condition(&mut pick, &limited));
-    out += &format!("assert x2 sometimes({});\n", condition(&mut pick, &limited));
+    out += &format!("assert x1 always({});\n", condition(&mut pick));
+    out += &format!("assert x2 sometimes({});\n", condition(&mut pick));
     out += &format!("assert x3 fires({}) || !reachable(e1);\n", names[pick(names.len() as u64)]);
     out
 }
@@ -2209,7 +2212,7 @@ fn the_costliest_of_many_counters_are_found() {
     let (_, result) = model(&source);
     let (diagnostics, _) = check::check(&result.unwrap(), 4, search::STATE_LIMIT, false);
     let hint = diagnostics.iter().find(|d| d.message.starts_with("rule counters multiply")).unwrap();
-    assert!(hint.notes[0].starts_with("`메가톤.큰_제안` alone: x243.0"), "{:?}", hint.notes);
+    assert!(hint.notes[0].starts_with("`메가톤.큰_제안` alone: x32.0"), "{:?}", hint.notes);
 }
 
 // Whether this condition holds in a story with 캡 = 7 and 빚 = -7.

@@ -169,7 +169,7 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 | | 출력 | `print` |
 | 표현식 | 값 | 정수, `true`, `false`, 이름 |
 | | 연산자 | 논리, 비교, 산술, 묶음 연산자 `all`, `any`, `count`, `sum`, `min`, `max` |
-| | 함수 | `math.min`, `math.max`, `math.clamp`, `times`, 직접 선언한 함수 |
+| | 함수 | `math.min`, `math.max`, `math.clamp`, 직접 선언한 함수 |
 | | 주장 | `always`, `sometimes`, `reachable`, `fires` |
 
 블록마다 넣을 수 있는 것이 다릅니다.
@@ -187,7 +187,7 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 
 키워드는 문법상 키워드가 와야 하는 자리에서만 키워드입니다. 그래서 이름으로도 쓸 수 있습니다.
 예외는 `stage` 하나입니다. 현재 스테이지를 뜻하는 내장 값이라서 이름으로 쓸 수 없습니다.
-enum 이름으로는 타입 자리에 오는 `bool`, `int`, `clamp`, `const`를 쓸 수 없고, 함수 이름으로는 `times`를 쓸 수 없습니다.
+enum 이름으로는 타입 자리에 오는 `bool`, `int`, `clamp`, `const`를 쓸 수 없습니다.
 
 | 키워드 | 위치 | 뜻 |
 | --- | --- | --- |
@@ -216,7 +216,6 @@ enum 이름으로는 타입 자리에 오는 `bool`, `int`, `clamp`, `const`를 
 | `sum`, `min`, `max` | 정수, `(T x)` 앞 | 모든 상수에 걸친 정수의 합, 최솟값, 최댓값 |
 | `math.min`, `math.max` | 정수, `(` 앞 | 두 정수 중 작은 값, 큰 값 |
 | `math.clamp` | 정수, `(` 앞 | `math.clamp(값, 하한, 상한)`: 두 경계 사이로 맞춘 값 |
-| `times` | 정수, `(` 앞 | `limit`가 있는 규칙이나 `offer`가 발동한 횟수 |
 | `stage` | 조건, `==`나 `!=`의 어느 쪽이든 | 현재 스테이지를 스테이지 이름과 비교합니다 |
 | `always` | assert, `(` 앞 | `start`에서 도달할 수 있는 모든 상태에서 조건이 참입니다 |
 | `sometimes` | assert, `(` 앞 | `start`에서 도달할 수 있는 어떤 상태에서 조건이 참입니다 |
@@ -274,7 +273,6 @@ operand     = integer
             | "stage"
             | reference
             | "(" expression ")"
-            | "times" "(" reference ")"
             | "math" "." ( "min" | "max" ) "(" expression "," expression ")"
             | "math" "." "clamp" "(" expression "," expression "," expression ")"
             | ( "always" | "sometimes" ) "(" expression ")"
@@ -357,7 +355,8 @@ ending `둘_다_완료` prints:
 
 - 상태는 현재 스테이지, 모든 변수, 규칙 카운터로 이루어집니다.
 - 문장은 적힌 순서대로 실행됩니다. `stage = ...;` 뒤의 문장도 실행됩니다.
-- `offer rule`은 받거나 거절하고, 한 번만 결정합니다. 거절은 `fires`와 `times`에서 발동으로 치지 않습니다.
+- `offer rule`은 받거나 거절하고, 한 번만 결정합니다. 거절은 `fires`에서 발동으로 치지 않습니다.
+- `limit`은 규칙을 막기만 합니다. 횟수를 세려면 규칙에서 변수를 바꿉니다: `int[0, 4] 상자_수 = 0;`과 `상자_수 += 1;`. 다섯 번째 발동이 가능하면 규칙이 조용히 멈추지 않고 재현 경로와 함께 오류가 납니다.
 - `int`가 범위를 벗어나면 오류입니다. `clamp`인 `int`는 경계에서 멈춥니다.
 
 assert의 주장과 "도달 불가", "발동하지 않음" 진단은 `start`에서 시작한 플레이만 봅니다.

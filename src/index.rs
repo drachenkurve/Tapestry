@@ -100,7 +100,7 @@ impl Index {
             }
         }
 
-        let symbol = self.names.find_rule(path, "").ok();
+        let symbol = self.names.find_rule(path).ok();
         self.found(&path.name, symbol);
         inside.extend(reference.arguments.iter().map(|&argument| Visit::Expression(argument)));
     }
@@ -193,7 +193,7 @@ impl Index {
                         inside.extend(parameters(std::slice::from_ref(parameter)).chain([Visit::Expression(*body), Visit::Leave(depth)]));
                     }
                     ExpressionKind::Reachable(reference) => self.mention(&reference.path, &[Space::Ending]),
-                    ExpressionKind::Times(reference) | ExpressionKind::Fires(reference) => self.rule(reference, &mut inside),
+                    ExpressionKind::Fires(reference) => self.rule(reference, &mut inside),
                 },
                 Visit::Statement(statement) => match &tree.statements[statement] {
                     Statement::Move(path) => self.mention(path, &[Space::Stage]),

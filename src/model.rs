@@ -289,6 +289,8 @@ pub struct Rule {
     pub weight: u32,
     // The choice that turns an offer down, which does not count as the offer firing.
     pub declines: bool,
+    // Its place in `Model::watched`, if an assert asks whether this instance fires.
+    pub watched: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -324,6 +326,8 @@ pub struct Model {
     // Conditions under `always(...)` and `sometimes(...)`, indexed by Check.
     pub always: Vec<Code>,
     pub sometimes: Vec<Code>,
+    // The rule instances that asserts name, indexed by Check.
+    pub watched: Vec<usize>,
     pub checkpoints: Vec<Checkpoint>,
 }
 
@@ -333,7 +337,9 @@ pub enum Check {
     Always(usize),
     Sometimes(usize),
     Reachable(usize),
+    // Some instance of a rule fires, or the one watched instance does.
     Fires(usize),
+    Instance(usize),
     Not,
     // This many claims before it.
     And(usize),

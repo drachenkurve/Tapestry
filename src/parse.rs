@@ -81,7 +81,6 @@ enum Function {
     Min,
     Max,
     Clamp,
-    Times,
     Always,
     Sometimes,
     Reachable,
@@ -185,7 +184,7 @@ impl Parser<'_> {
 
         match word {
             "all" | "any" | "count" | "sum" | "min" | "max" | "foreach" => self.is_binder_at(1),
-            "if" | "print" | "times" | "always" | "sometimes" | "reachable" | "fires" => self.is_symbol_at(1, "("),
+            "if" | "print" | "always" | "sometimes" | "reachable" | "fires" => self.is_symbol_at(1, "("),
             "default" | "offer" => self.is_word_at(1, "rule"),
             "return" => !self.is_symbol_at(1, "[") && !self.is_symbol_at(1, ".") && !ASSIGNMENTS.iter().any(|(symbol, _)| self.is_symbol_at(1, symbol)),
             "const" => self.is_name_at(1),
@@ -472,10 +471,6 @@ impl Parser<'_> {
     // `bool name(T x) { statements }`, after its type.
     fn function(&mut self, type_name: TypeName) -> Result<FunctionDeclaration, Diagnostic> {
         let name = self.name()?;
-        if name.text == "times" {
-            return Err(Diagnostic::error("a function cannot be called `times`", name.span, "built in").note("`times(rule)` is how often a rule fired"));
-        }
-
         self.expect_symbol("(")?;
         let parameters = if self.eat_symbol(")") { Vec::new() } else { self.list(")", Self::parameter)? };
         let (start, first) = (self.span().start, self.tree.statements.len());
@@ -881,10 +876,6 @@ impl Parser<'_> {
             return Err(self.unexpected("`min`, `max` or `clamp`").note("these are the functions of `math`"));
         }
 
-        if self.eat_keyword("times") {
-            return Ok(Some(Function::Times));
-        }
-
         Ok(CLAIMS.into_iter().find(|(word, _)| self.claims && self.eat_keyword(word)).map(|(_, function)| function))
     }
 
@@ -907,7 +898,7 @@ impl Parser<'_> {
         };
 
         let inside = &self.tree.expressions[argument];
-        if let (Function::Reachable | Function::Fires | Function::Times, ExpressionKind::Name(Reference { arguments, brackets: Brackets::Round, .. })) = (function, &inside.kind)
+        if let (Function::Reachable | Function::Fires, ExpressionKind::Name(Reference { arguments, brackets: Brackets::Round, .. })) = (function, &inside.kind)
             && arguments.is_empty()
         {
             return Err(Diagnostic::error("empty `( )` belongs to a function", inside.span.clone(), "drop the `( )`"));
@@ -918,7 +909,6 @@ impl Parser<'_> {
             (Function::Sometimes, _) => ExpressionKind::Sometimes(argument),
             (Function::Reachable, ExpressionKind::Name(reference)) => ExpressionKind::Reachable(reference.clone()),
             (Function::Fires, ExpressionKind::Name(reference)) => ExpressionKind::Fires(reference.clone()),
-            (Function::Times, ExpressionKind::Name(reference)) => ExpressionKind::Times(reference.clone()),
             _ => {
                 let wanted = if function == Function::Reachable { "an ending" } else { "a rule" };
                 return Err(Diagnostic::error(format!("expected the name of {wanted}"), inside.span.clone(), "not a name"));

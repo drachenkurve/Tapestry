@@ -155,6 +155,8 @@ struct Findings<'a> {
     sometimes_at: Vec<Option<usize>>,
     // First state from `start` where a rule schema fires, and the rule instance.
     fired: Vec<Option<(usize, usize)>>,
+    // First state from `start` where each watched rule instance fires.
+    fired_instance: Vec<Option<usize>>,
     faults: Vec<Option<(usize, Box<Fault>)>>,
     // The same for asserts and endings, by where it is written.
     judging_faults: BTreeMap<usize, (usize, Box<Fault>)>,
@@ -180,6 +182,7 @@ impl<'a> Findings<'a> {
             always_broken: vec![None; model.always.len()],
             sometimes_at: vec![None; model.sometimes.len()],
             fired: vec![None; model.schemas.len()],
+            fired_instance: vec![None; model.watched.len()],
             faults: vec![None; model.rules.len()],
             judging_faults: BTreeMap::new(),
             report: Report::default(),
@@ -225,6 +228,9 @@ impl Visit for Findings<'_> {
                 self.applied[schema].get_or_insert((at, *rule, next.is_ok()));
                 if next.is_ok() {
                     self.fired[schema].get_or_insert((at, *rule));
+                    if let Some(place) = model.rules[*rule].watched {
+                        self.fired_instance[place].get_or_insert(at);
+                    }
                 }
             }
 
@@ -294,6 +300,7 @@ impl Visit for Findings<'_> {
         firsts(&mut self.always_broken, later.always_broken);
         firsts(&mut self.sometimes_at, later.sometimes_at);
         firsts(&mut self.fired, later.fired);
+        firsts(&mut self.fired_instance, later.fired_instance);
         firsts(&mut self.faults, later.faults);
         later.judging_faults.into_iter().for_each(|(place, fault)| {
             self.judging_faults.entry(place).or_insert(fault);
@@ -480,14 +487,11 @@ fn later_first(next: &[Vec<usize>]) -> Vec<usize> {
     order
 }
 
-// For each variable, the rule whose `limit` is the only thing that reads it, if any.
+// For each variable, the rule whose `limit` counts with it, if any.
 fn counter_owners(model: &Model) -> Vec<Option<usize>> {
-    let read = reads(model, false);
     let mut owners = vec![None; model.variables.len()];
     for (index, rule) in model.rules.iter().enumerate() {
-        if let Some((counter, _)) = rule.limit
-            && !read.contains(counter)
-        {
+        if let Some((counter, _)) = rule.limit {
             owners[counter] = Some(index);
         }
     }
@@ -564,9 +568,11 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
 
     let applied = findings.applied.iter().flatten().map(|&(at, rule, in_range)| (at, rule, in_range));
     let fired = findings.fired.iter().flatten().map(|&(at, rule)| (at, rule, true));
+    let instances = findings.fired_instance.iter().zip(&model.watched).filter_map(|(at, &rule)| at.map(|at| (at, rule, true)));
     let faults = findings.faults.iter().enumerate().filter_map(|(rule, hit)| hit.as_ref().map(|(at, _)| (*at, rule, false)));
     let failed: Vec<Vec<usize>> = applied
         .chain(fired)
+        .chain(instances)
         .chain(faults)
         .filter_map(|(at, rule, in_range)| witness(model, &graph, mask, owners, at, rule, in_range).err())
         .collect();
@@ -619,6 +625,7 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
                 Check::Sometimes(i) => findings.sometimes_at[*i].is_some(),
                 Check::Reachable(e) => findings.ending_at[*e].is_some(),
                 Check::Fires(s) => findings.fired[*s].is_some(),
+                Check::Instance(place) => findings.fired_instance[*place].is_some(),
                 _ => unreachable!(),
             };
 
@@ -647,6 +654,13 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
                             .note(trace_and(model, &graph, at, Some(rule))),
                         None => diagnostic.note(format!("rule `{}` never fires in a play from `start`", model.schemas[*s].name)),
                     },
+                    Check::Instance(place) => {
+                        let rule = model.watched[*place];
+                        match findings.fired_instance[*place] {
+                            Some(at) => diagnostic.note(format!("rule `{}` fires", model.rule_label(rule))).note(trace_and(model, &graph, at, Some(rule))),
+                            None => diagnostic.note(format!("rule `{}` never fires in a play from `start`", model.rule_label(rule))),
+                        }
+                    }
                     _ => diagnostic,
                 };
             }
@@ -885,16 +899,10 @@ fn judging(model: &Model) -> impl Iterator<Item = &Code> {
     model.endings.iter().map(|e| &e.condition).chain(&model.always).chain(&model.sometimes).chain(reports)
 }
 
-// Which variables rules, endings and asserts read; a counter's own `limit` does not count.
-fn reads(model: &Model, prints: bool) -> Bits {
-    let mut read = Bits::new(model.variables.len());
-    mark(model, model.rules.iter().flat_map(|rule| rule_codes(rule, prints)).chain(judging(model)), &mut read);
-    read
-}
-
 // Variables that nothing reads: no condition, effect amount, ending, assert or `print` looks at them.
 fn unread(model: &Model) -> Vec<Diagnostic> {
-    let read = reads(model, true);
+    let mut read = Bits::new(model.variables.len());
+    mark(model, model.rules.iter().flat_map(|rule| rule_codes(rule, true)).chain(judging(model)), &mut read);
 
     // An indexed declaration counts as read if any of its instances is.
     let mut read_declarations = HashSet::new();

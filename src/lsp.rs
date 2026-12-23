@@ -24,9 +24,9 @@ use crate::names::SymbolKind;
 use crate::search;
 use crate::syntax::{STAGE, Span};
 
-pub const KEYWORDS: [&str; 37] = [
+pub const KEYWORDS: [&str; 36] = [
     "import", "export", "enum", "bool", "int", "const", "start", "stage", "rule", "default", "offer", "limit", "weight", "when", "clamp", "ending", "assert",
-    "checkpoint", "all", "any", "count", "sum", "min", "max", "math", "times", "if", "else", "foreach", "print", "return", "true", "false", "always", "sometimes",
+    "checkpoint", "all", "any", "count", "sum", "min", "max", "math", "if", "else", "foreach", "print", "return", "true", "false", "always", "sometimes",
     "reachable", "fires",
 ];
 

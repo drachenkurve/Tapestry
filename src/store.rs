@@ -41,10 +41,6 @@ impl Bits {
         self.0[number / 64] |= 1 << (number % 64);
     }
 
-    pub fn contains(&self, number: usize) -> bool {
-        self.0[number / 64] >> (number % 64) & 1 == 1
-    }
-
     // Adds every number of `other`; true if any of them is new.
     pub fn join(&mut self, other: &Bits) -> bool {
         let mut grown = 0;
