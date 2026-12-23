@@ -81,6 +81,9 @@ const BATCH_WORDS: usize = 1 << 27;
 pub const STATE_LIMIT: usize = i32::MAX as usize;
 // Below this many bytes a search does not look at how much memory is left.
 const SMALL: usize = 1 << 30;
+// Next states that are looked up together: the memory fetches for all of them at once, which a lookup alone waits for.
+// From 8 to 48 the time is the same; with 128 a story of many variables was 18% slower.
+const TOGETHER: usize = 16;
 // Fewer states than this are not worth a thread.
 const SHARE: usize = if cfg!(test) { 4 } else { 512 };
 
@@ -129,6 +132,10 @@ struct Share {
     // For each state, how many of `choices` are its own, and whether a real state behind it may stop while it cannot tell.
     states: Vec<(usize, bool)>,
     choices: Vec<(usize, bool, Result<Next, Box<Fault>>)>,
+    // The next states that wait to be looked up, packed, with their hashes, and what the lookups gave.
+    waiting: Vec<u32>,
+    waiting_hashes: Vec<u64>,
+    settled: Vec<Next>,
     // The states it met that had no number: packed, their hashes, and their places by shard.
     found: Vec<u32>,
     hashes: Vec<u64>,
@@ -329,13 +336,16 @@ fn stop(graph: &Graph, search: &Search, all_real: bool, edges: usize) -> Option<
 
 // Works out the choices of a share's states, and which of the states they lead to have no number yet.
 fn expand(model: &Model, search: &Search, known: &States, masked: &[usize], forget: &impl Fn(&mut State), effects: &[Option<u32>], share: &mut Share) {
-    let Share { range, states, choices, found, hashes, by_shard, first, state, last, packed, buffers, .. } = share;
+    let Share { range, states, choices, waiting, waiting_hashes, settled, found, hashes, by_shard, first, state, last, packed, buffers, .. } = share;
     states.clear();
     choices.clear();
     found.clear();
     hashes.clear();
     by_shard.resize_with(SHARDS, Vec::new);
     by_shard.iter_mut().for_each(Vec::clear);
+    let size = known.size();
+    // The first choice whose next state still waits.
+    let mut unsettled = 0;
     for at in range.clone() {
         known.read(at, state);
         let before = choices.len();
@@ -356,23 +366,45 @@ fn expand(model: &Model, search: &Search, known: &States, masked: &[usize], forg
 
                 last.clone_from(next);
                 known.pack(next, packed);
-                let hash = hash(packed);
-                let to = known.find(hash, packed).map_or_else(
-                    || {
-                        let place = hashes.len() as u32;
-                        found.extend_from_slice(packed);
-                        hashes.push(hash);
-                        by_shard[shard_of(hash)].push(place);
-                        Next::Found(place)
-                    },
-                    Next::Known,
-                );
+                // Until it is looked up, a choice holds the place of its next state among those that wait.
+                let to = Next::Found(waiting_hashes.len() as u32);
+                waiting.extend_from_slice(packed);
+                waiting_hashes.push(hash(packed));
                 led = Some(to);
                 to
             });
             choices.push((rule, sure, next));
         });
         states.push((choices.len() - before, maybe_stop));
+        if waiting_hashes.len() < TOGETHER && at + 1 != range.end {
+            continue;
+        }
+
+        waiting_hashes.iter().for_each(|&hash| known.expect(hash));
+        waiting_hashes.iter().for_each(|&hash| known.expect_state(hash));
+        settled.clear();
+        for (packed, &hash) in waiting.chunks_exact(size).zip(waiting_hashes.iter()) {
+            settled.push(known.find(hash, packed).map_or_else(
+                || {
+                    let place = hashes.len() as u32;
+                    found.extend_from_slice(packed);
+                    hashes.push(hash);
+                    by_shard[shard_of(hash)].push(place);
+                    Next::Found(place)
+                },
+                Next::Known,
+            ));
+        }
+
+        for (_, _, next) in &mut choices[unsettled..] {
+            if let Ok(Next::Found(waits)) = next {
+                *next = Ok(settled[*waits as usize]);
+            }
+        }
+
+        unsettled = choices.len();
+        waiting.clear();
+        waiting_hashes.clear();
     }
 
     first.resize_with(hashes.len(), AtomicU64::default);
@@ -388,7 +420,12 @@ fn claim(shard: &mut Shard, states: Reader, shares: &[Share], size: usize, numbe
     shard.make_room(states, finds);
     let packed = |(share, place): Find| &shares[share as usize].found[place as usize * size..(place as usize + 1) * size];
     for (i, share) in shares.iter().enumerate() {
-        for &place in &share.by_shard[number] {
+        let places = &share.by_shard[number];
+        for (j, &place) in places.iter().enumerate() {
+            if let Some(&later) = places.get(j + TOGETHER) {
+                shard.expect(share.hashes[later as usize]);
+            }
+
             let (by, at) = shard.claim(share.hashes[place as usize], (i as u32, place), packed);
             share.first[place as usize].store(u64::from(by) << 32 | u64::from(at), Ordering::Relaxed);
         }

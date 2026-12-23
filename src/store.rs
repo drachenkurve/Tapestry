@@ -170,6 +170,18 @@ impl Stored {
     }
 }
 
+// Asks for the memory at this place ahead of time, so that reading it later does not wait.
+pub fn expect<T>(place: &T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a prefetch reads nothing and cannot fail.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(std::ptr::from_ref(place).cast());
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = place;
+}
+
 pub fn hash(packed: &[u32]) -> u64 {
     let mut hasher = FxHasher::default();
     packed.iter().for_each(|&word| hasher.write_u64(u64::from(word)));
@@ -213,6 +225,13 @@ impl Shard {
                 number if stored.packed_at(number - 1) == packed => return Ok(number - 1),
                 _ => slot = (slot + 1) % self.table.len(),
             }
+        }
+    }
+
+    // Asks for the slot where a lookup of this hash starts.
+    pub fn expect(&self, hash: u64) {
+        if !self.table.is_empty() {
+            expect(&self.table[self.first_slot(hash)]);
         }
     }
 
@@ -349,6 +368,24 @@ impl States {
         }
 
         shard.slot(&self.stored, hash, packed).ok()
+    }
+
+    // Asks for the slot that `find` reads first for this hash.
+    pub fn expect(&self, hash: u64) {
+        self.shards[shard_of(hash)].expect(hash);
+    }
+
+    // Asks for the state that `find` compares with first; the slot should be there by now.
+    pub fn expect_state(&self, hash: u64) {
+        let shard = &self.shards[shard_of(hash)];
+        if shard.table.is_empty() {
+            return;
+        }
+
+        let number = shard.table[shard.first_slot(hash)];
+        if number != 0 && number & NEW == 0 {
+            expect(&self.stored.packed_at(number as usize - 1)[0]);
+        }
     }
 
     // Adds one packed state, unless it is there already.
