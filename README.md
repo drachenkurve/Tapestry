@@ -14,7 +14,7 @@ Each problem comes with a shortest trace that reproduces it.
 ## Commands
 
 ```
-tapestry [check] story.tap [--threads N]
+tapestry [check] story.tap [--threads N] [--profile]
 tapestry run story.tap [--runs N] [--seed SEED] [--checkpoint NAME]
 tapestry play story.tap [--checkpoint NAME]
 tapestry dot story.tap [--limit STATES] > graph.dot
@@ -30,6 +30,8 @@ tapestry lsp
 | `lsp` | the language server that the editor extension runs |
 
 `check` uses every processor. The result is the same for any number of threads.
+`--profile` also shows on stderr where the time went: each phase of the search, and the most costly rules and asserts.
+The phases are measured; what is inside them is estimated from a sample of the states after the search.
 
 `run` plays on until each play stops. A play counts as endless only when no ending or dead end can be reached any more.
 It reports a long play on stderr every second; Ctrl+C stops it.

@@ -14,7 +14,7 @@
 ## 명령
 
 ```
-tapestry [check] story.tap [--threads N]
+tapestry [check] story.tap [--threads N] [--profile]
 tapestry run story.tap [--runs N] [--seed SEED] [--checkpoint NAME]
 tapestry play story.tap [--checkpoint NAME]
 tapestry dot story.tap [--limit STATES] > graph.dot
@@ -30,6 +30,8 @@ tapestry lsp
 | `lsp` | 편집기 확장이 실행하는 언어 서버입니다 |
 
 `check`는 모든 코어를 씁니다. 스레드 수를 바꿔도 결과는 같습니다.
+`--profile`을 붙이면 탐색 단계별 시간과 가장 오래 걸리는 규칙, assert를 stderr에 함께 보여 줍니다.
+단계별 시간은 직접 잰 값이고, 그 안의 세부 시간은 탐색이 끝난 뒤 일부 상태로 추정한 값입니다.
 
 `run`은 플레이가 멈출 때까지 진행합니다. 엔딩에도 막다른 길에도 더는 도달할 수 없을 때만 끝나지 않는 플레이로 셉니다.
 오래 걸리는 플레이는 1초마다 stderr에 알리고, Ctrl+C로 멈출 수 있습니다.

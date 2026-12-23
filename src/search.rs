@@ -1,6 +1,7 @@
 use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::memory;
 use crate::model::{Fault, Model, State, StepBuffers};
@@ -24,6 +25,8 @@ pub struct Graph {
     real: Stored,
     // The abstract state where a step that found a new state could not be played for real; the search stops there.
     pub undecided: Option<usize>,
+    // How long trying rules, telling new states apart, collecting them and visiting took.
+    pub phases: [Duration; 4],
 }
 
 const ROOT: u32 = u32::MAX;
@@ -52,6 +55,8 @@ pub struct Search<'a> {
     pub forgotten: &'a [Bits],
     pub limit: usize,
     pub threads: usize,
+    // Whether to find out where the time went.
+    pub profile: bool,
     // Asked between batches: true once nobody wants the result any more. It may take its time, to let others go first.
     pub stop: &'a Stop<'a>,
 }
@@ -155,9 +160,9 @@ impl Share {
 pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V) -> (Graph, V) {
     let masked: Vec<usize> = (0..search.mask.len()).filter(|&v| search.mask[v]).collect();
     let real = Stored::new(masked.iter().map(|&v| (model.variables[v].min, model.variables[v].max)));
-    let mut graph = Graph { states: States::new(model, search.mask), steps: Vec::new(), truncated: None, real, undecided: None };
+    let mut graph = Graph { states: States::new(model, search.mask), steps: Vec::new(), truncated: None, real, undecided: None, phases: Default::default() };
     let mut visited = visitor();
-    let forget = |state: &mut State| search.forgotten[state[0] as usize].iter().for_each(|v| state[v + 1] = model.variables[v].initial);
+    let forget = |state: &mut State| forget(model, search, state);
     let most_rules = model.stages.iter().map(|s| s.rules.len() + s.fallback.len()).max().unwrap_or(0).max(1);
     let size = graph.states.size();
     let batch = (BATCH_RULES.min(BATCH_WORDS / size) / most_rules).clamp(1, BATCH * (search.threads / 4).max(1));
@@ -201,9 +206,12 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
             }
 
             head = end;
+            let started = Instant::now();
             on_threads(shares, |_, share| expand(model, search, &graph.states, &masked, &forget, share));
+            graph.phases[0] += started.elapsed();
 
             // Each shard settles on its own which finds are new; the first find in order wins.
+            let started = Instant::now();
             let per_group = SHARDS.div_ceil(used);
             let (shards, reader) = graph.states.split();
             let mut groups: Vec<&mut [Shard]> = shards.chunks_mut(per_group).collect();
@@ -213,6 +221,8 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
                 }
             });
 
+            graph.phases[1] += started.elapsed();
+            let started = Instant::now();
             on_threads(shares, |i, share| gather(model, &graph, &masked, &forget, i as u32, share));
             if let Some(at) = shares.iter().find_map(|share| share.undecided) {
                 graph.undecided = Some(at);
@@ -233,6 +243,8 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
                 graph.real.append(&share.real);
             }
 
+            graph.phases[2] += started.elapsed();
+            let started = Instant::now();
             let shares = &*shares;
             let number = |(share, place): Find| start[share as usize] + shares[share as usize].order[place as usize] as usize;
             let (shards, reader) = graph.states.split();
@@ -263,10 +275,17 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
             });
 
             later.into_iter().for_each(|later| visited.join(later));
+            graph.phases[3] += started.elapsed();
         }
     }
 
     (graph, visited)
+}
+
+// Puts the variables that nothing reads from this stage on back to their start value.
+#[inline]
+pub fn forget(model: &Model, search: &Search, state: &mut State) {
+    search.forgotten[state[0] as usize].iter().for_each(|v| state[v + 1] = model.variables[v].initial);
 }
 
 // Whether this many new states would be more than the limit.

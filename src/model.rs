@@ -390,7 +390,7 @@ impl Model {
 
     // The same without knowing the masked counters: None when it depends on one.
     // A masked counter is read by nothing but the `limit` of its rule.
-    fn applies_masked(&self, rule: usize, state: &[i64], mask: &[bool]) -> Option<bool> {
+    pub fn applies_masked(&self, rule: usize, state: &[i64], mask: &[bool]) -> Option<bool> {
         match self.rules[rule].limit {
             Some((counter, _)) if mask[counter] => if self.rules[rule].condition.holds(state).unwrap_or(true) { None } else { Some(false) },
             _ => Some(self.applies(rule, state)),
@@ -409,7 +409,7 @@ impl Model {
     }
 
     // Changes a state as a rule does that applies there.
-    fn take(&self, rule: usize, next: &mut State) -> Result<(), Box<Fault>> {
+    pub fn take(&self, rule: usize, next: &mut State) -> Result<(), Box<Fault>> {
         let rule = &self.rules[rule];
         if rule.condition.places.is_some() {
             rule.condition.holds(next)?;

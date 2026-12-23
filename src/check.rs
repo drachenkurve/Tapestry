@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::hash::Hasher;
+use std::time::{Duration, Instant};
 
 use crate::diagnostic::Diagnostic;
-use crate::model::{Change, Check, Code, Fault, Model, Part, Rule, State, StepBuffers, ValueKind};
+use crate::model::{Assert, Change, Check, Code, Fault, Model, Part, Rule, State, StepBuffers, ValueKind};
+use crate::profile::{self, Judged};
 use crate::report::Report;
 use crate::search::{Choices, Graph, Search, Stop, Visit, explore, on_threads, real_state};
 use crate::store::{Bits, FxHasher, SHARDS, States};
@@ -17,6 +19,8 @@ pub struct Summary {
     pub prints: Vec<Vec<String>>,
     // Whether the search saw every state.
     pub complete: bool,
+    // Where the time went, if that was asked for.
+    pub profile: Option<String>,
 }
 
 // The distinct edges of the search, grouped by the state they leave.
@@ -344,28 +348,36 @@ fn path(graph: &Graph, mut at: usize) -> (usize, Vec<usize>) {
 // CEGAR: search first without the rule counters that only their own `limit` reads.
 // Every finding the abstract search makes is replayed with real counters; a replay that fails brings the counters it needed back.
 // Once nothing is masked, the search is the plain one, so the answer is always the same as without abstraction.
-pub fn check(model: &Model, threads: usize, limit: usize) -> (Vec<Diagnostic>, Summary) {
-    check_until(model, threads, limit, &|| false).unwrap_or_else(|| unreachable!("nobody calls it off"))
+pub fn check(model: &Model, threads: usize, limit: usize, profile: bool) -> (Vec<Diagnostic>, Summary) {
+    check_until(model, threads, limit, profile, &|| false).unwrap_or_else(|| unreachable!("nobody calls it off"))
 }
 
 // After this many searches, each one brings back twice as many counters more, so there are never many.
 const PATIENCE: u32 = 8;
 
 // The same, or None if `stop` says so before it is done.
-pub fn check_until(model: &Model, threads: usize, limit: usize, stop: &Stop) -> Option<(Vec<Diagnostic>, Summary)> {
+pub fn check_until(model: &Model, threads: usize, limit: usize, profile: bool, stop: &Stop) -> Option<(Vec<Diagnostic>, Summary)> {
     let owners = counter_owners(model);
     let forgotten = forgotten_from(model);
     let mut mask: Vec<bool> = owners.iter().map(Option::is_some).collect();
     let mut searches = 0u32;
+    let mut earlier = Duration::ZERO;
     loop {
-        let search = Search { mask: &mask, forgotten: &forgotten, limit, threads, stop };
+        let search = Search { mask: &mask, forgotten: &forgotten, limit, threads, profile, stop };
+        let started = Instant::now();
         let result = check_masked(model, &search, &owners);
         if stop() {
             return None;
         }
 
         match result {
-            Ok(result) => return Some(result),
+            Ok((diagnostics, mut summary)) => {
+                if let Some(profile) = &mut summary.profile {
+                    *profile = format!("{:8.2} s  earlier searches ({searches})\n{profile}", earlier.as_secs_f64());
+                }
+
+                return Some((diagnostics, summary));
+            }
             Err(_) if !mask.contains(&true) => unreachable!("with nothing masked every choice is sure and every state is real"),
             Err(needed) => {
                 let before = mask.iter().filter(|&&m| m).count();
@@ -375,6 +387,7 @@ pub fn check_until(model: &Model, threads: usize, limit: usize, stop: &Stop) -> 
                 }
 
                 searches += 1;
+                earlier += started.elapsed();
                 let more = (1usize << searches.saturating_sub(PATIENCE).min(31)) - 1;
                 mask.iter_mut().filter(|m| **m).take(more).for_each(|m| *m = false);
             }
@@ -386,7 +399,7 @@ pub fn check_until(model: &Model, threads: usize, limit: usize, stop: &Stop) -> 
 #[cfg(test)]
 pub fn check_unmasked(model: &Model) -> (Vec<Diagnostic>, Summary) {
     let nothing = vec![false; model.variables.len()];
-    let search = Search { mask: &nothing, forgotten: &vec![Bits::default(); model.stages.len()], limit: crate::search::STATE_LIMIT, threads: 1, stop: &|| false };
+    let search = Search { mask: &nothing, forgotten: &vec![Bits::default(); model.stages.len()], limit: crate::search::STATE_LIMIT, threads: 1, profile: false, stop: &|| false };
     check_masked(model, &search, &vec![None; model.variables.len()]).unwrap_or_else(|_| unreachable!("nothing is masked"))
 }
 
@@ -684,9 +697,21 @@ fn check_masked(model: &Model, search: &Search, owners: &[Option<usize>]) -> Res
         // After a search that stopped early the ranges could still grow.
         prints: reached.iter().map(|&e| if graph.truncated.is_none() { findings.report.ranges(model, e) } else { Vec::new() }).collect(),
         complete: graph.truncated.is_none(),
+        profile: search.profile.then(|| profile::describe(model, search, &graph, &judged(model, &graph, &findings))),
     };
 
     Ok((diagnostics, summary))
+}
+
+// The conditions of the asserts, and how many states each was worked out for: up to the one that settled it.
+fn judged(model: &Model, graph: &Graph, findings: &Findings) -> Vec<Judged> {
+    let states = |settled: Option<usize>| settled.map_or(graph.states.len(), |at| at + 1);
+    let of = |assert: &Assert, check: &Check| match check {
+        Check::Always(i) => Some(Judged { name: assert.name.clone(), always: true, condition: *i, states: states(findings.always_broken[*i]) }),
+        Check::Sometimes(i) => Some(Judged { name: assert.name.clone(), always: false, condition: *i, states: states(findings.sometimes_at[*i]) }),
+        _ => None,
+    };
+    model.asserts.iter().flat_map(|assert| assert.checks.iter().filter_map(move |check| of(assert, check))).collect()
 }
 
 // Searching this many states takes about a second, so counters that add fewer are not worth a hint.

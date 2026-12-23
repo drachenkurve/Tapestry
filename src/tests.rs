@@ -44,7 +44,7 @@ fn model(source: &str) -> (SourceMap, Result<Model, Vec<Diagnostic>>) {
 fn run(source: &str) -> (Vec<Diagnostic>, Option<check::Summary>) {
     match model(source).1 {
         Ok(model) => {
-            let (diagnostics, summary) = check::check(&model, 4, search::STATE_LIMIT);
+            let (diagnostics, summary) = check::check(&model, 4, search::STATE_LIMIT, false);
 
             // Every test also checks that the abstraction changes nothing but the number of states searched.
             let (plain, plain_summary) = check::check_unmasked(&model);
@@ -55,6 +55,25 @@ fn run(source: &str) -> (Vec<Diagnostic>, Option<check::Summary>) {
         }
         Err(diagnostics) => (diagnostics, None),
     }
+}
+
+#[test]
+fn a_profile_names_rules_and_asserts_and_changes_nothing() {
+    let source = "int[0, 3] caps = 0;\nstart town;\nstage town {\n    rule work limit 3 { caps += 1; }\n    default rule rest { stage = end; }\n}\nstage end { }\nending done when stage == end;\nassert poor always(caps <= 3);";
+    let model = model(source).1.unwrap();
+    let (plain, plain_summary) = check::check(&model, 4, search::STATE_LIMIT, false);
+    let (profiled, summary) = check::check(&model, 4, search::STATE_LIMIT, true);
+    let messages = |list: &[Diagnostic]| list.iter().map(|d| d.message.clone()).collect::<Vec<_>>();
+    assert_eq!((messages(&plain), plain_summary.states), (messages(&profiled), summary.states));
+    assert!(plain_summary.profile.is_none());
+    let profile = summary.profile.unwrap();
+    for part in [&format!("{} states", summary.states), "rule `town.work`", "rule `town.rest`", "assert `poor`"] {
+        assert!(profile.contains(part), "{part} is not in\n{profile}");
+    }
+
+    let arguments = |words: &[&str]| parse_arguments(&words.iter().map(|word| word.to_string()).collect::<Vec<_>>());
+    let parsed = arguments(&["story.tap", "--profile", "--threads", "2"]).unwrap_or_else(|error| panic!("{error}"));
+    assert!(parsed.profile && parsed.threads == 2);
 }
 
 fn messages(source: &str) -> Vec<String> {
@@ -534,7 +553,7 @@ fn load_files(files: &[(&str, &str)]) -> (SourceMap, Result<Option<Model>, Vec<D
 
 fn file_messages(files: &[(&str, &str)]) -> Vec<String> {
     match load_files(files).1 {
-        Ok(Some(model)) => check::check(&model, 4, search::STATE_LIMIT).0.iter().map(|d| d.message.clone()).collect(),
+        Ok(Some(model)) => check::check(&model, 4, search::STATE_LIMIT, false).0.iter().map(|d| d.message.clone()).collect(),
         Ok(None) => vec!["no start".to_string()],
         Err(errors) => errors.iter().map(|d| d.message.clone()).collect(),
     }
@@ -593,7 +612,7 @@ fn stages_rules_and_endings_cross_modules() {
     let main = "import 볼트;\nstart 메가톤;\nstage 메가톤 { rule 떠나기 { stage = 볼트_안; } }\nending 여기 when stage == 볼트_안;\nassert 쉼 fires(볼트_안.쉬기) && fires(볼트.쉬기) && fires(쉬기) && !reachable(여기);";
     let vault = "export stage 볼트_안 { rule 쉬기 limit 1 { } }\nexport ending 먼저 when times(쉬기) == 1;";
     let (_, model) = load_files(&[("main.tap", main), ("볼트.tap", vault)]);
-    let (diagnostics, summary) = check::check(&model.unwrap().unwrap(), 4, search::STATE_LIMIT);
+    let (diagnostics, summary) = check::check(&model.unwrap().unwrap(), 4, search::STATE_LIMIT, false);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     // The endings of used modules are looked at first.
     assert_eq!(summary.reached, ["먼저"]);
@@ -1157,7 +1176,7 @@ fn counted_story(water: usize, caps: usize, limited: bool) -> String {
 #[test]
 fn counters_get_a_hint_for_the_states_they_add() {
     let messages = |source: &str| {
-        let (diagnostics, _) = check::check(&model(source).1.unwrap(), 4, search::STATE_LIMIT);
+        let (diagnostics, _) = check::check(&model(source).1.unwrap(), 4, search::STATE_LIMIT, false);
         diagnostics.into_iter().map(|d| d.message).collect::<Vec<_>>()
     };
     assert_eq!(messages(&counted_story(27, 37, true)), Vec::<String>::new());
@@ -1172,7 +1191,7 @@ fn counters_that_only_split_together_get_a_hint_too() {
     let rules = |i: usize| format!("rule 일{i} limit 1 when 합계 < 3 {{ 합계 += 1; }} rule 걷기{i} {{ stage = s{}; }} rule 떠나기{i} when 합계 == 3 {{ stage = 밖; }}", (i + 1) % stages);
     let source = (0..stages).fold("int[0, 3] 합계 = 0; start s0; stage 밖 { } ending 끝 when stage == 밖;".to_string(), |all, i| all + &format!(" stage s{i} {{ {} }}", rules(i)));
     let model = model(&source).1.unwrap();
-    let hints: Vec<_> = [1, 4].iter().map(|&threads| check::check(&model, threads, search::STATE_LIMIT).0).collect();
+    let hints: Vec<_> = [1, 4].iter().map(|&threads| check::check(&model, threads, search::STATE_LIMIT, false).0).collect();
     assert_eq!(hints[0].len(), 1, "{:?}", hints[0]);
     assert!(hints[0][0].message.contains("(41 declared states, "), "{}", hints[0][0].message);
     assert!(hints[0][0].notes[0].ends_with("alone: x1.0"), "{:?}", hints[0][0].notes);
@@ -1407,7 +1426,7 @@ fn broken_sources_never_crash() {
         }
 
         let text = words.join(" ");
-        match std::panic::catch_unwind(|| model(&text).1.map(|model| check::check(&model, 1, 5_000)).map(|_| ())) {
+        match std::panic::catch_unwind(|| model(&text).1.map(|model| check::check(&model, 1, 5_000, false)).map(|_| ())) {
             Ok(Ok(())) => valid += 1,
             Ok(Err(errors)) => {
                 assert!(!errors.is_empty(), "no reason given:\n{text}");
@@ -1633,7 +1652,7 @@ fn abstraction_matches_the_plain_search_on_random_stories() {
             continue;
         };
 
-        let (diagnostics, summary) = check::check(&model, 4, search::STATE_LIMIT);
+        let (diagnostics, summary) = check::check(&model, 4, search::STATE_LIMIT, false);
         let (plain, plain_summary) = check::check_unmasked(&model);
         // The state count hint differs by design: the abstraction searches fewer states.
         let headline = |list: &[Diagnostic]| list.iter().filter(|d| !d.message.starts_with("rule counters multiply")).map(|d| (d.level, d.message.clone())).collect::<Vec<_>>();
@@ -1741,14 +1760,14 @@ fn weights_may_add_up_to_more_than_32_bits() {
 #[test]
 fn a_search_stops_at_its_limit() {
     let source = "int[0, 1000] 캡 = 0; start 메가톤; stage 메가톤 { rule 줍기 when 캡 < 1000 { 캡 += 1; } } ending 끝 when 캡 == 1000;";
-    let (diagnostics, _) = check::check(&model(source).1.unwrap(), 4, 100);
+    let (diagnostics, _) = check::check(&model(source).1.unwrap(), 4, 100, false);
     assert_eq!(diagnostics.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["state space is larger than 100 states"]);
     // The limit itself still fits.
-    assert_eq!(check::check(&model(source).1.unwrap(), 4, 1001).0.len(), 0);
-    assert_eq!(check::check(&model(source).1.unwrap(), 4, 1000).0.len(), 1);
+    assert_eq!(check::check(&model(source).1.unwrap(), 4, 1001, false).0.len(), 0);
+    assert_eq!(check::check(&model(source).1.unwrap(), 4, 1000, false).0.len(), 1);
     let source = format!("{source} checkpoint 다른 {{ 캡 = 5; }}").replace("캡 += 1;", "캡 = 1000;");
-    assert_eq!(check::check(&model(&source).1.unwrap(), 4, 3).0.iter().filter(|d| d.message.starts_with("state space")).count(), 0);
-    assert_eq!(check::check(&model(&source).1.unwrap(), 4, 2).0[0].message, "state space is larger than 2 states");
+    assert_eq!(check::check(&model(&source).1.unwrap(), 4, 3, false).0.iter().filter(|d| d.message.starts_with("state space")).count(), 0);
+    assert_eq!(check::check(&model(&source).1.unwrap(), 4, 2, false).0[0].message, "state space is larger than 2 states");
 }
 
 #[test]
@@ -1801,7 +1820,7 @@ fn the_costliest_of_many_counters_are_found() {
         offer rule 큰_제안(상점 x) {{ }} rule 마시기 {{ 물 = 0; }} rule 뜨기 when 물 < 15 {{ 물 += 1; }} {offers}
         }} enum 상점 {{ {} }} ending 끝 when 물 == 0;", (0..5).map(|i| format!("상점{i}")).collect::<Vec<_>>().join(", "));
     let (_, result) = model(&source);
-    let (diagnostics, _) = check::check(&result.unwrap(), 4, search::STATE_LIMIT);
+    let (diagnostics, _) = check::check(&result.unwrap(), 4, search::STATE_LIMIT, false);
     let hint = diagnostics.iter().find(|d| d.message.starts_with("rule counters multiply")).unwrap();
     assert!(hint.notes[0].starts_with("`메가톤.큰_제안` alone: x243.0"), "{:?}", hint.notes);
 }

@@ -624,7 +624,7 @@ impl Server {
                     stop.load(Ordering::Relaxed)
                 };
                 turns.take();
-                let found = catch_unwind(AssertUnwindSafe(|| check::check_until(&model, search::default_threads(), search::STATE_LIMIT, &pass)));
+                let found = catch_unwind(AssertUnwindSafe(|| check::check_until(&model, search::default_threads(), search::STATE_LIMIT, false, &pass)));
                 turns.give();
                 drop(turns);
                 let found = found.map(|found| found.map(|(diagnostics, summary)| (diagnostics, summary.complete)));

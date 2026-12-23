@@ -296,7 +296,7 @@ impl Visit for Drawn {
 // The full state graph in GraphViz format; endings are double circles, dead ends red.
 pub fn dot(model: &Model, limit: usize) -> Result<String, String> {
     // Every state as it is: the graph is for reading.
-    let search = Search { mask: &vec![false; model.variables.len()], forgotten: &vec![Bits::default(); model.stages.len()], limit, threads: 1, stop: &|| false };
+    let search = Search { mask: &vec![false; model.variables.len()], forgotten: &vec![Bits::default(); model.stages.len()], limit, threads: 1, profile: false, stop: &|| false };
     let (graph, Drawn { terminal, edges }) = explore(model, &search, Drawn::default);
     if let Some(stopped) = graph.truncated {
         return Err(format!("{stopped}; narrow the model or raise --limit"));

@@ -1,0 +1,134 @@
+use std::hint::black_box;
+use std::time::{Duration, Instant};
+
+use crate::model::{Model, State};
+use crate::search::{Graph, Search, forget};
+use crate::store::hash;
+
+// States whose work is done again to see what it costs, taken evenly from the whole search.
+const SAMPLE: usize = 2048;
+// How many rules and asserts to list.
+const LISTED: usize = 10;
+
+// An assert condition: where it is among the `always` or `sometimes` ones, and how many states had it worked out.
+pub struct Judged {
+    pub name: String,
+    pub always: bool,
+    pub condition: usize,
+    pub states: usize,
+}
+
+struct Cost {
+    name: String,
+    time: Duration,
+    note: String,
+}
+
+// Where the time of a finished search went.
+// The search only times its phases; what is inside them is measured afterwards on a sample, so it does not slow the search down.
+pub fn describe(model: &Model, search: &Search, graph: &Graph, judged: &[Judged]) -> String {
+    let count = graph.states.len();
+    if count == 0 {
+        return String::new();
+    }
+
+    let sample = count.min(SAMPLE);
+    let started = Instant::now();
+    let states: Vec<State> = (0..sample).map(|i| graph.states.get(i * count / sample)).collect();
+    let reading = started.elapsed();
+    let masked: Vec<usize> = (0..search.mask.len()).filter(|&v| search.mask[v]).collect();
+    let (mut conditions, mut changes, mut lookups, mut choices) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, 0);
+    let mut costs: Vec<Cost> = Vec::new();
+    let mut main_applies = vec![false; sample];
+    for fallback in [false, true] {
+        // A fallback rule is only tried where no main rule surely applies.
+        let settled = if fallback { main_applies.clone() } else { vec![false; sample] };
+        let mut by_schema = vec![Vec::new(); model.schemas.len()];
+        for stage in &model.stages {
+            let rules = if fallback { &stage.fallback } else { &stage.rules };
+            rules.iter().for_each(|&rule| by_schema[model.rules[rule].schema].push(rule));
+        }
+
+        for (schema, rules) in by_schema.iter().enumerate().filter(|(_, rules)| !rules.is_empty()) {
+            let stage = model.rules[rules[0]].stage as i64;
+            let tried: Vec<usize> = (0..sample).filter(|&i| states[i][0] == stage && !settled[i]).collect();
+            let mut held = Vec::new();
+            let started = Instant::now();
+            for &i in &tried {
+                for &rule in rules {
+                    let holds = model.applies_masked(rule, &states[i], search.mask);
+                    if holds != Some(false) {
+                        held.push((i, rule));
+                        main_applies[i] |= holds == Some(true);
+                    }
+                }
+            }
+
+            let condition = started.elapsed();
+            let (mut next, mut packed) = (State::new(), Vec::new());
+            let take = |i: usize, rule: usize, next: &mut State| {
+                next.clone_from(&states[i]);
+                let done = model.take(rule, next).is_ok();
+                masked.iter().for_each(|v| next[v + 1] = states[i][v + 1]);
+                done
+            };
+
+            let started = Instant::now();
+            for &(i, rule) in &held {
+                black_box(take(i, rule, &mut next));
+            }
+
+            let change = started.elapsed();
+            let started = Instant::now();
+            for &(i, rule) in &held {
+                if take(i, rule, &mut next) {
+                    forget(model, search, &mut next);
+                    graph.states.pack(&next, &mut packed);
+                    black_box(graph.states.find(hash(&packed), &packed));
+                }
+            }
+
+            let lookup = started.elapsed().saturating_sub(change);
+            conditions += condition;
+            changes += change;
+            lookups += lookup;
+            choices += held.len();
+            costs.push(Cost {
+                name: format!("rule `{}`", model.schemas[schema].name),
+                time: condition + change + lookup,
+                note: format!("instances: {}, choices per state: {:.1}", rules.len(), held.len() as f64 / sample as f64),
+            });
+        }
+    }
+
+    for Judged { name, always, condition, states: seen } in judged {
+        let code = if *always { &model.always[*condition] } else { &model.sometimes[*condition] };
+        let started = Instant::now();
+        states.iter().for_each(|state| {
+            black_box(code.holds(state).is_ok());
+        });
+        let time = started.elapsed().mul_f64(*seen as f64 / count as f64);
+        costs.push(Cost { name: format!("assert `{name}`"), time, note: format!("steps: {}", code.steps.len()) });
+    }
+
+    // The sample says how trying rules divides; the search says how long it took, on all its threads.
+    let whole = (reading + conditions + changes + lookups).as_secs_f64().max(f64::MIN_POSITIVE);
+    let scale = graph.phases[0].as_secs_f64() / whole;
+    let line = |time: f64, name: &str| format!("{time:8.2} s  {name}\n");
+    let [trying, telling, collecting, judging] = graph.phases.map(|time| time.as_secs_f64());
+    let mut out = format!("{count} states, {} bytes each, choices per state: {:.1}\n", graph.states.size() * 4, choices as f64 / sample as f64);
+    out += &line(trying, "trying rules, of which about:");
+    let parts = [("reading states", reading), ("conditions", conditions), ("changes", changes), ("looking up next states", lookups)];
+    parts.iter().for_each(|(name, time)| out += &format!("  {}", line(time.as_secs_f64() * scale, name)));
+    out += &line(telling, "telling new states apart");
+    out += &line(collecting, "collecting new states");
+    out += &line(judging, "judging states");
+
+    costs.sort_by_key(|cost| std::cmp::Reverse(cost.time));
+    out += &format!("most costly, estimated from {sample} states:\n");
+    for Cost { name, time, note } in costs.iter().take(LISTED) {
+        out += &line(time.as_secs_f64() * scale, &format!("{name} ({note})"));
+    }
+
+    out
+}

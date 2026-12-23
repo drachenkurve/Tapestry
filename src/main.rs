@@ -9,6 +9,7 @@ mod memory;
 mod model;
 mod names;
 mod parse;
+mod profile;
 mod report;
 mod run;
 mod search;
@@ -21,12 +22,13 @@ use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 use diagnostic::{Diagnostic, SourceMap};
 use model::Model;
 
 const USAGE: &str = "usage:
-  tapestry [check] <file.tap> [--threads N]
+  tapestry [check] <file.tap> [--threads N] [--profile]
   tapestry run <file.tap> [--runs N] [--seed SEED] [--checkpoint NAME]
   tapestry play <file.tap> [--checkpoint NAME]
   tapestry dot <file.tap> [--limit STATES]
@@ -40,13 +42,14 @@ struct Arguments {
     checkpoint: Option<String>,
     limit: usize,
     threads: usize,
+    profile: bool,
 }
 
 fn parse_arguments(raw: &[String]) -> Result<Arguments, String> {
     let mut words = raw.iter();
     let first = words.next().ok_or(USAGE)?;
     if first == "lsp" {
-        return Ok(Arguments { command: first.clone(), file: String::new(), runs: 0, seed: None, checkpoint: None, limit: 0, threads: 0 });
+        return Ok(Arguments { command: first.clone(), file: String::new(), runs: 0, seed: None, checkpoint: None, limit: 0, threads: 0, profile: false });
     }
 
     let (command, file) = if ["check", "run", "play", "dot"].contains(&first.as_str()) {
@@ -55,8 +58,13 @@ fn parse_arguments(raw: &[String]) -> Result<Arguments, String> {
         ("check".to_string(), first.clone())
     };
 
-    let mut arguments = Arguments { command, file, runs: 1000, seed: None, checkpoint: None, limit: 5000, threads: search::default_threads() };
+    let mut arguments = Arguments { command, file, runs: 1000, seed: None, checkpoint: None, limit: 5000, threads: search::default_threads(), profile: false };
     while let Some(option) = words.next() {
+        if option == "--profile" {
+            arguments.profile = true;
+            continue;
+        }
+
         let value = words.next().ok_or_else(|| format!("`{option}` needs a value"))?;
         let number = || value.parse::<u64>().map_err(|_| format!("`{option}` needs a number, got `{value}`"));
         match option.as_str() {
@@ -94,6 +102,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let started = Instant::now();
     let mut map = SourceMap::default();
     let model = match load(Path::new(&arguments.file), &mut map) {
         Ok(Some(model)) => model,
@@ -109,8 +118,13 @@ fn main() -> ExitCode {
     };
 
     if arguments.command == "check" {
-        let (diagnostics, summary) = check::check(&model, arguments.threads, search::STATE_LIMIT);
+        let loaded = started.elapsed();
+        let (diagnostics, summary) = check::check(&model, arguments.threads, search::STATE_LIMIT, arguments.profile);
         report(&diagnostics, &map);
+        if let Some(profile) = &summary.profile {
+            complain(&format!("profile:\n{:8.2} s  reading the story\n{profile}", loaded.as_secs_f64()));
+        }
+
         let counted: Vec<String> = summary.reached.iter().zip(&summary.end_states).map(|(name, count)| format!("{name} ({count})")).collect();
         let reached = if counted.is_empty() { "none".to_string() } else { counted.join(", ") };
         let mut text = format!("{} states, endings reached: {reached}\n", summary.states);
