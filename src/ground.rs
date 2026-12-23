@@ -6,7 +6,7 @@ use crate::diagnostic::Diagnostic;
 use crate::index::Index;
 use crate::lexer::{INT, INT_NOTE};
 use crate::load::Loaded;
-use crate::model::{Assert, Change, Check, Checkpoint, Code, Ending, Model, Op, Part, Places, Reason, Rule, Schema, Stage, State, ValueKind, Variable, clamp, combine, run};
+use crate::model::{Assert, Change, Check, Checkpoint, Code, Ending, Goal, Model, Op, Part, Places, Reason, Rule, Schema, Stage, State, ValueKind, Variable, clamp, combine, run};
 use crate::names::{Names, Space, SymbolKind, duplicate};
 use crate::syntax::{
     Arithmetic, Brackets, ConstDeclaration, Entry, ExpressionKind, Fold, FunctionDeclaration, ItemKind, Name, Operator, Parameter, Path, Piece, Reference, Rule as WrittenRule, RuleKind, Span,
@@ -287,6 +287,9 @@ struct Grounder<'a> {
     bytes: usize,
     room: usize,
     stop: &'a AtomicBool,
+    // The place of each ending, by its symbol, and what conditions in asserts ask to be still ahead.
+    ending_index: HashMap<usize, usize>,
+    ahead: Vec<Goal>,
     // Set once there is no more room; from then on nothing more is grounded, and this is the one error reported.
     too_large: Option<Diagnostic>,
 }
@@ -329,6 +332,8 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
         bytes: 0,
         room,
         stop,
+        ending_index: HashMap::new(),
+        ahead: Vec::new(),
         too_large: None,
     };
 
@@ -384,14 +389,14 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
     let schemas = g.declare_schemas(loaded);
     g.check_definitions(loaded);
     let mut rules = g.ground_rules();
-    let (endings, ending_index) = g.endings(loaded);
+    let endings = g.endings(loaded);
     let mut assertions = Assertions::default();
     for item in loaded.items() {
         if let ItemKind::Assert(name, claim) = &item.kind
             && let Some(symbol) = names.declared(name)
         {
             g.at = name.span.clone();
-            let checks = g.checks(*claim, &ending_index, &mut assertions);
+            let checks = g.checks(*claim, &mut assertions);
             assertions.asserts.push(Assert { name: names.label(symbol), span: name.span.clone(), checks });
         }
     }
@@ -442,6 +447,7 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
         asserts: assertions.asserts,
         always: assertions.always,
         sometimes: assertions.sometimes,
+        ahead: g.ahead,
         watched: assertions.watched,
         checkpoints: vec![Checkpoint { name: "start".to_string(), state: state.clone(), printed: Vec::new() }],
     };
@@ -865,7 +871,8 @@ impl<'a> Grounder<'a> {
             let beside: Vec<&str> = bindings.iter().map(|binding| binding.name).collect();
             let error = self.names.unknown_beside(path, &spaces, "name", &beside);
             self.errors.push(match n {
-                "always" | "sometimes" | "reachable" | "fires" => error.note(format!("`{n}(...)` is a claim about the whole story; it stands only in an `assert`, not inside another claim")),
+                "reachable" | "fires" => error.note(format!("`{n}(...)` is a claim about the story; it stands only in an `assert`, alone or as a condition inside `always` and `sometimes`")),
+                "always" | "sometimes" => error.note(format!("`{n}(...)` is a claim about the whole story; it stands only in an `assert`, not inside another claim")),
                 "min" | "max" | "clamp" => error.note(format!("the function is `math.{n}(...)`")),
                 "all" | "any" | "count" | "sum" => error.note(format!("write `{n}(T x)` with an enum and a name, then what it applies to")),
                 _ => error,
@@ -1403,7 +1410,12 @@ impl<'a> Grounder<'a> {
                 let parts = self.each(parameter, &bindings).into_iter().map(|inner| Task::Condition(*body, inner, true)).collect();
                 join(*fold == Fold::All, parts);
             }
-            ExpressionKind::Always(_) | ExpressionKind::Sometimes(_) | ExpressionKind::Reachable(_) | ExpressionKind::Fires(_) => self.errors.push(not_a_claim(&tree.expressions[expression].span)),
+            claim @ (ExpressionKind::Reachable(_) | ExpressionKind::Fires(_)) => {
+                let goal = self.goal(claim, &bindings);
+                let place = self.variables.len() + place_of(&mut self.ahead, goal);
+                tasks.push(Task::Emit(Op::TestVariable(place as u32, Operator::Equal, 1)));
+            }
+            ExpressionKind::Always(_) | ExpressionKind::Sometimes(_) => self.errors.push(not_a_claim(&tree.expressions[expression].span)),
             _ => {
                 let error = self.wrong_type(ValueKind::Int, ValueKind::Bool, expression);
                 self.errors.push(if operand { binds_first(error) } else { error });
@@ -1551,7 +1563,7 @@ impl<'a> Grounder<'a> {
     }
 
     // An assertion as a row of claims, each `!`, `&&` and `||` after what it applies to.
-    fn checks(&mut self, claim: usize, endings: &HashMap<usize, usize>, out: &mut Assertions) -> Vec<Check> {
+    fn checks(&mut self, claim: usize, out: &mut Assertions) -> Vec<Check> {
         enum Task {
             Claim(usize),
             Done(Check),
@@ -1577,29 +1589,11 @@ impl<'a> Grounder<'a> {
                     out.sometimes.push(self.condition(*condition, &Bindings::default()));
                     (Check::Sometimes(out.sometimes.len() - 1), &[])
                 }
-                ExpressionKind::Reachable(reference) => {
-                    let symbol = self.known(self.names.find(&reference.path, &[Space::Ending], "ending"));
-                    if !reference.arguments.is_empty() {
-                        self.errors.push(Diagnostic::error("an ending takes no arguments", reference.span.clone(), "drop the arguments"));
-                    }
-
-                    (Check::Reachable(symbol.and_then(|symbol| endings.get(&symbol)).copied().unwrap_or(0)), &[])
-                }
-                ExpressionKind::Fires(reference) => {
-                    if reference.brackets == Brackets::Square {
-                        self.errors.push(Diagnostic::error("an instance of a rule is written with `( )`", reference.span.clone(), "not `[ ]`"));
-                    }
-
-                    let schema = self.schema(reference);
-                    // With arguments it is about that one instance.
-                    match schema.filter(|_| reference.brackets == Brackets::Round).and_then(|schema| self.instance(reference, schema)) {
-                        Some(rule) => {
-                            out.watched.push(rule);
-                            (Check::Instance(out.watched.len() - 1), &[])
-                        }
-                        None => (Check::Fires(schema.unwrap_or(0)), &[]),
-                    }
-                }
+                ExpressionKind::Reachable(_) | ExpressionKind::Fires(_) => match self.goal(&claim.kind, &Bindings::default()) {
+                    Goal::Ending(ending) => (Check::Reachable(ending), &[]),
+                    Goal::Fires(schema) => (Check::Fires(schema), &[]),
+                    Goal::Instance(rule) => (Check::Instance(place_of(&mut out.watched, rule)), &[]),
+                },
                 ExpressionKind::Not(inner) => (Check::Not, std::slice::from_ref(inner)),
                 ExpressionKind::And(parts) => (Check::And(parts.len()), parts),
                 ExpressionKind::Or(parts) => (Check::Or(parts.len()), parts),
@@ -1616,10 +1610,35 @@ impl<'a> Grounder<'a> {
         checks
     }
 
+    // What `reachable(ending)` or `fires(rule)` names.
+    fn goal(&mut self, claim: &'a ExpressionKind, bindings: &Bindings<'a>) -> Goal {
+        if let ExpressionKind::Reachable(reference) = claim {
+            let symbol = self.known(self.names.find(&reference.path, &[Space::Ending], "ending"));
+            if !reference.arguments.is_empty() {
+                self.errors.push(Diagnostic::error("an ending takes no arguments", reference.span.clone(), "drop the arguments"));
+            }
+
+            return Goal::Ending(symbol.and_then(|symbol| self.ending_index.get(&symbol)).copied().unwrap_or(0));
+        }
+
+        let ExpressionKind::Fires(reference) = claim else {
+            unreachable!("only these two name a goal");
+        };
+
+        if reference.brackets == Brackets::Square {
+            self.errors.push(Diagnostic::error("an instance of a rule is written with `( )`", reference.span.clone(), "not `[ ]`"));
+        }
+
+        let schema = self.schema(reference);
+        // With arguments it is about that one instance.
+        let instance = schema.filter(|_| reference.brackets == Brackets::Round).and_then(|schema| self.instance(reference, schema, bindings));
+        instance.map_or(Goal::Fires(schema.unwrap_or(0)), Goal::Instance)
+    }
+
     // The rule instance that a claim names. A claim is about the whole search, so every argument has to be a constant.
-    fn instance(&mut self, reference: &Reference, schema: usize) -> Option<usize> {
+    fn instance(&mut self, reference: &Reference, schema: usize, bindings: &Bindings<'a>) -> Option<usize> {
         let types = self.schemas[schema].types.clone();
-        let chosen = self.arguments(reference, &types, &Bindings::default())?;
+        let chosen = self.arguments(reference, &types, bindings)?;
         let constants: Option<Vec<usize>> = chosen.iter().map(|chosen| if let Chosen::Constant(constant) = chosen { Some(*constant) } else { None }).collect();
         if constants.is_none() {
             self.errors.push(Diagnostic::error("a claim names one instance of a rule, whatever the state is", reference.span.clone(), "follows the state").note("write the constants of the instance, as in `fires(rule(constant))`"));
@@ -1943,8 +1962,8 @@ impl<'a> Grounder<'a> {
     }
 
     // The endings, and the place of each by its symbol.
-    fn endings(&mut self, loaded: &'a Loaded) -> (Vec<Ending>, HashMap<usize, usize>) {
-        let (mut out, mut places) = (Vec::new(), HashMap::new());
+    fn endings(&mut self, loaded: &'a Loaded) -> Vec<Ending> {
+        let mut out = Vec::new();
         for item in loaded.items() {
             let ItemKind::Ending(name, expression, block) = &item.kind else {
                 continue;
@@ -1962,12 +1981,20 @@ impl<'a> Grounder<'a> {
                 _ => Vec::new(),
             };
             let report = self.statements(block, &nothing, true);
-            places.insert(symbol, out.len());
+            self.ending_index.insert(symbol, out.len());
             out.push(Ending { name: self.names.label(symbol), span: name.span.clone(), condition, parts, report });
         }
 
-        (out, places)
+        out
     }
+}
+
+// Where an item is in a list of different ones, after putting it there if it is new.
+fn place_of<T: PartialEq>(list: &mut Vec<T>, item: T) -> usize {
+    list.iter().position(|known| *known == item).unwrap_or_else(|| {
+        list.push(item);
+        list.len() - 1
+    })
 }
 
 // The one thing a name stands for, or a choice between several by what its arguments are in a state.

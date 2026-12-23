@@ -226,8 +226,8 @@ An enum cannot be called `bool`, `int`, `clamp` or `const`, which stand where a 
 | `stage` | condition, on either side of `==` or `!=` | compares the current stage with a stage name |
 | `always` | assert, before `(` | the condition holds in every state reached from `start` |
 | `sometimes` | assert, before `(` | some state reached from `start` satisfies the condition |
-| `reachable` | assert, before `(` | some play from `start` ends in the ending |
-| `fires` | assert, before `(` | some play from `start` fires the rule, or with arguments that one instance |
+| `reachable` | assert, before `(` | some play from `start` ends in the ending; inside `always` and `sometimes`, one that goes on from that state |
+| `fires` | assert, before `(` | some play from `start` fires the rule, or with arguments that one instance; inside `always` and `sometimes`, one that goes on from that state |
 | `stage` | statement, before `=` | goes on in another stage; the statements after it still run |
 | `if`, `else` | statement | runs one block or the other |
 | `foreach` | statement, before `(T x)` | runs a block once per constant |
@@ -372,6 +372,15 @@ A rule is not a function that something calls: it is a choice the player may tak
 - An `offer rule` is accepted or declined, once. Declining does not count as firing in `fires`.
 - `limit` only holds a rule back. To count, change a variable in the rule: `int[0, 4] boxes = 0;` and `boxes += 1;`. A fifth time is then an error with its trace, not a rule that silently stops.
 - An `int` outside its range is an error, unless it is `clamp`: then it stops at the bound.
+
+`reachable` and `fires` also ask what is still possible in the middle of a play:
+
+```
+assert only_shooting_ends_it always(tenpenny_dead || stage == finale || reachable(peace));    // nothing else closes the ending
+assert can_be_missed sometimes(!reachable(peace));                                           // it can close at all
+```
+
+If the first fails, the trace ends with the choice that closed the ending. Where a play has ended in another ending, `reachable(peace)` does not hold.
 
 The claims of an assert, and the "unreachable" and "never fires" diagnostics, look only at plays from `start`.
 

@@ -442,6 +442,52 @@ fn every_syntax_error_is_reported_at_once() {
 }
 
 #[test]
+fn a_condition_asks_what_is_still_ahead() {
+    let story = |claim: &str| {
+        format!(
+            "enum 동료 {{ 도그미트, 포크스 }} bool 텐페니_사망 = false; bool 떠남[동료] = false; int[0, 9] 캡 = 0;
+            start 텐페니_타워;
+            stage 텐페니_타워 {{
+                rule 처형 when !텐페니_사망 {{ 텐페니_사망 = true; }}
+                rule 약탈 limit 2 {{ 캡 += 1; }}
+                rule 이별(동료 x) limit 1 when x == 도그미트 || 떠남[도그미트] {{ 떠남[x] = true; }}
+                rule 협상 {{ stage = 결말; }}
+            }}
+            stage 결말 {{ }}
+            ending 평화 when stage == 결말 && !텐페니_사망;
+            ending 유혈 when stage == 결말 && 캡 >= 0 && !(떠남[도그미트] && 떠남[포크스] && 캡 > 9);
+            assert 확인 {claim};"
+        )
+    };
+    for claim in [
+        "reachable(평화) && sometimes(!reachable(평화))",
+        "always(텐페니_사망 || stage == 결말 || reachable(평화))",
+        "always(stage != 텐페니_타워 || reachable(유혈))",
+        "always(!텐페니_사망 || !reachable(평화) && !fires(처형))",
+        "always(stage != 텐페니_타워 || 캡 == 2 || fires(약탈)) && always(캡 < 2 || !fires(약탈))",
+        "always(all(동료 x) (stage == 결말 || 떠남[x] || fires(이별(x))))",
+        "sometimes(떠남[도그미트] && !fires(이별(도그미트)) && fires(이별(포크스)))",
+        "always(count(동료 x) fires(이별(x)) <= 2) && fires(이별(도그미트)) && !always(fires(이별(도그미트)))",
+        "always((reachable(평화) == true) == (!텐페니_사망 && (stage == 결말 || reachable(평화))))",
+    ] {
+        for threads in [1, 4] {
+            let model = model(&story(claim)).1.unwrap_or_else(|errors| panic!("{claim}: {errors:?}"));
+            let found = check::check(&model, threads, search::STATE_LIMIT, true).0;
+            assert!(found.is_empty(), "{claim}: {found:?}");
+            assert!(check::check_unmasked(&model).0.is_empty(), "{claim}");
+        }
+    }
+
+    let (diagnostics, _) = run(&story("always(stage == 결말 || reachable(평화))"));
+    assert_eq!(diagnostics[0].notes, ["`always` is broken", "trace: start `텐페니_타워` -> 텐페니_타워.처형", "state: stage `텐페니_타워`, 텐페니_사망 = true (the rest as at the start)"]);
+    assert_eq!(messages(&story("always(fires(이별(동행)))")), ["unknown name `동행`"]);
+    assert_eq!(messages(&story("always(reachable(없음))")), ["unknown ending `없음`"]);
+    assert_eq!(messages(&story("always(sometimes(캡 > 0))")), ["unknown name `sometimes`"]);
+    // Two claims about one instance both see it fire.
+    assert_eq!(messages(&(story("fires(이별(도그미트))") + " assert 또 fires(이별(도그미트));")), Vec::<String>::new());
+}
+
+#[test]
 fn a_repeated_or_late_limit_is_named() {
     let story = |head: &str| messages(&format!("bool 떠남 = false; start 메가톤; stage 메가톤 {{ rule 이별 {head} {{ 떠남 = true; }} }} ending 끝 when 떠남;"));
     assert_eq!(story("limit 1 limit 2"), ["`limit` is given twice"]);

@@ -3,7 +3,7 @@ use std::hash::Hasher;
 use std::time::{Duration, Instant};
 
 use crate::diagnostic::Diagnostic;
-use crate::model::{Assert, Change, Check, Code, Fault, Model, Part, Rule, State, StepBuffers, ValueKind};
+use crate::model::{Assert, Change, Check, Code, Fault, Goal, Model, Part, Rule, State, StepBuffers, ValueKind};
 use crate::profile::{self, Judged};
 use crate::report::Report;
 use crate::search::{Choices, Graph, Search, Stop, Visit, explore, on_threads, real_state};
@@ -166,6 +166,12 @@ struct Findings<'a> {
     terminal: Vec<bool>,
     // The rules left open where some real state behind an abstract one might stop while it cannot tell; the mask is too coarse there.
     unsure: HashSet<usize>,
+    // The `always` and `sometimes` conditions that ask what is still ahead; they are judged after the search.
+    later: [Vec<bool>; 2],
+    // How many states come from `start`, which have the first numbers.
+    from_start: usize,
+    // For each goal of `Model::ahead`, the states from `start` that are there, each with whether every real state behind it is.
+    goals: Vec<Vec<(usize, bool)>>,
     // States from `start` where the play is over, whatever ending they reach.
     ends_from_start: Vec<usize>,
 }
@@ -189,6 +195,9 @@ impl<'a> Findings<'a> {
             applied: vec![None; model.schemas.len()],
             terminal: Vec::new(),
             unsure: HashSet::new(),
+            later: [&model.always, &model.sometimes].map(|codes| codes.iter().map(|code| code.reads().any(|place| place >= model.variables.len())).collect()),
+            from_start: 0,
+            goals: vec![Vec::new(); model.ahead.len()],
             ends_from_start: Vec::new(),
         }
     }
@@ -210,18 +219,25 @@ impl Visit for Findings<'_> {
         }
 
         for (i, condition) in model.always.iter().enumerate() {
-            if from_start && self.always_broken[i].is_none() && self.judge(at, condition.holds(state)) == Some(false) {
+            if from_start && !self.later[0][i] && self.always_broken[i].is_none() && self.judge(at, condition.holds(state)) == Some(false) {
                 self.always_broken[i] = Some(at);
             }
         }
 
         for (i, condition) in model.sometimes.iter().enumerate() {
-            if from_start && self.sometimes_at[i].is_none() && self.judge(at, condition.holds(state)) == Some(true) {
+            if from_start && !self.later[1][i] && self.sometimes_at[i].is_none() && self.judge(at, condition.holds(state)) == Some(true) {
                 self.sometimes_at[i] = Some(at);
             }
         }
 
         self.edges.add(choices);
+        self.from_start += usize::from(from_start);
+        for (goal, there) in model.ahead.iter().zip(&mut self.goals).filter(|_| from_start) {
+            let fires = |rule: usize| !model.rules[rule].declines && matches!(*goal, Goal::Fires(schema) if schema == model.rules[rule].schema) || *goal == Goal::Instance(rule);
+            let sure = choices.iter().filter(|(rule, _, next)| next.is_ok() && fires(*rule)).map(|(_, sure, _)| *sure).reduce(|a, b| a || b);
+            there.extend(sure.map(|sure| (at, sure)));
+        }
+
         for (rule, _, next) in choices {
             let schema = model.rules[*rule].schema;
             if from_start && !model.rules[*rule].declines {
@@ -257,6 +273,10 @@ impl Visit for Findings<'_> {
                 let added = self.report.add(model, ending, state);
                 self.judge(at, added);
                 self.ending_at[ending].get_or_insert(at);
+                for (_, there) in model.ahead.iter().zip(&mut self.goals).filter(|(goal, _)| **goal == Goal::Ending(ending)) {
+                    there.push((at, true));
+                }
+
                 let shown = std::iter::once(state[0]).chain(self.told_apart.iter().map(|&v| state[v + 1])).collect();
                 let mut packed = Vec::new();
                 let states = self.end_states[ending].get_or_insert_with(|| States::of(model, self.told_apart.iter().copied()));
@@ -310,6 +330,8 @@ impl Visit for Findings<'_> {
         self.terminal.extend(later.terminal);
         self.unsure.extend(later.unsure);
         self.ends_from_start.extend(later.ends_from_start);
+        self.from_start += later.from_start;
+        self.goals.iter_mut().zip(later.goals).for_each(|(there, later)| there.extend(later));
     }
 }
 
@@ -532,6 +554,74 @@ fn undecided(model: &Model, mask: &[bool], owners: &[Option<usize>], state: &Sta
     counters_of(mask, owners, &stage.rules.iter().chain(&stage.fallback).copied().collect())
 }
 
+// Judges the conditions that ask whether a play can still get somewhere, in every state from `start`.
+// False if the abstract search cannot tell.
+fn look_ahead(model: &Model, graph: &Graph, findings: &mut Findings, threads: usize) -> bool {
+    let (count, states) = (findings.from_start, graph.states.len());
+    let abstracted = findings.edges.to.iter().any(|to| to & SURE == 0);
+    let mut ahead = Vec::with_capacity(model.ahead.len());
+    for there in &findings.goals {
+        let reaches = |only_sure: bool| {
+            let mut goal = vec![false; states];
+            there.iter().filter(|(_, sure)| *sure || !only_sure).for_each(|&(at, _)| goal[at] = true);
+            findings.edges.can_stop(&goal, only_sure)
+        };
+        let may = reaches(false);
+        if (abstracted || there.iter().any(|(_, sure)| !sure)) && may[..count] != reaches(true)[..count] {
+            return false;
+        }
+
+        ahead.push(may);
+    }
+
+    // The first state where each condition comes out so that it decides, and what failed on the way.
+    #[derive(Default)]
+    struct Share {
+        range: std::ops::Range<usize>,
+        hits: [Vec<Option<usize>>; 2],
+        faults: Vec<(usize, Box<Fault>)>,
+    }
+
+    let codes = [&model.always, &model.sometimes];
+    let each = count.div_ceil(threads.max(1)).max(1);
+    let mut shares: Vec<Share> = (0..count).step_by(each).map(|from| Share { range: from..(from + each).min(count), hits: codes.map(|codes| vec![None; codes.len()]), faults: Vec::new() }).collect();
+    let later = &findings.later;
+    on_threads(&mut shares, |_, share| {
+        let mut state = State::new();
+        for at in share.range.clone() {
+            graph.states.read(at, &mut state);
+            state.extend(ahead.iter().map(|ahead| i64::from(ahead[at])));
+            for (kind, codes) in codes.iter().enumerate() {
+                for (i, code) in codes.iter().enumerate().filter(|(i, _)| later[kind][*i]) {
+                    if share.hits[kind][i].is_some() {
+                        continue;
+                    }
+
+                    match code.holds(&state) {
+                        // `always` is decided by a state where it does not hold, `sometimes` by one where it does.
+                        Ok(holds) if holds == (kind == 1) => share.hits[kind][i] = Some(at),
+                        Ok(_) => {}
+                        Err(fault) if share.faults.iter().any(|(_, known)| known.span == fault.span) => {}
+                        Err(fault) => share.faults.push((at, fault)),
+                    }
+                }
+            }
+        }
+    });
+
+    for share in shares {
+        for (found, hits) in [&mut findings.always_broken, &mut findings.sometimes_at].into_iter().zip(share.hits) {
+            found.iter_mut().zip(hits).for_each(|(found, hit)| *found = found.or(hit));
+        }
+
+        for (at, fault) in share.faults {
+            findings.judging_faults.entry(fault.span.start).or_insert((at, fault));
+        }
+    }
+
+    true
+}
+
 // The state at the end of the search path to `at`, with the values the search forgot, for showing it.
 fn played(model: &Model, graph: &Graph, at: usize) -> State {
     let (root, rules) = path(graph, at);
@@ -557,7 +647,7 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
     let mut ending_reads = Bits::new(model.variables.len());
     mark(model, model.endings.iter().map(|e| &e.condition), &mut ending_reads);
     let told_apart: Vec<usize> = ending_reads.iter().collect();
-    let (graph, findings) = explore(model, search, || Findings::new(model, &told_apart));
+    let (graph, mut findings) = explore(model, search, || Findings::new(model, &told_apart));
     let complete = graph.truncated.is_none() && graph.undecided.is_none();
     let endless_at = if complete { endless(&findings.edges, &findings.terminal) } else { Ok(None) };
 
@@ -572,6 +662,10 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
     }
 
     if endless_at.is_err() {
+        return Err((0..mask.len()).filter(|&v| mask[v]).collect());
+    }
+
+    if complete && !model.ahead.is_empty() && !look_ahead(model, &graph, &mut findings, search.threads) {
         return Err((0..mask.len()).filter(|&v| mask[v]).collect());
     }
 

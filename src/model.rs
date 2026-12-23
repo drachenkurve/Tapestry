@@ -330,9 +330,20 @@ pub struct Model {
     // Conditions under `always(...)` and `sometimes(...)`, indexed by Check.
     pub always: Vec<Code>,
     pub sometimes: Vec<Code>,
+    // What `reachable` and `fires` inside those ask about.
+    // Whether a play can still get there from a state is known once the search is done, and then stands behind the variables of the state.
+    pub ahead: Vec<Goal>,
     // The rule instances that asserts name, indexed by Check.
     pub watched: Vec<usize>,
     pub checkpoints: Vec<Checkpoint>,
+}
+
+// What a play can get to: an ending, some instance of a rule, or one rule instance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Goal {
+    Ending(usize),
+    Fires(usize),
+    Instance(usize),
 }
 
 // One step of a grounded `assert`: a claim about the search results, or what joins the claims before it.

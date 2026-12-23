@@ -109,6 +109,9 @@ pub fn describe(model: &Model, search: &Search, graph: &Graph, judged: &[Judged]
         }
     }
 
+    // What a condition asks to be ahead stands behind the variables.
+    let mut states = states;
+    states.iter_mut().for_each(|state| state.resize(state.len() + model.ahead.len(), 0));
     for Judged { name, always, condition, states: seen } in judged {
         let code = if *always { &model.always[*condition] } else { &model.sometimes[*condition] };
         let started = Instant::now();

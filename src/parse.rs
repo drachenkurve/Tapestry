@@ -16,7 +16,7 @@ pub struct Parsed {
 
 pub fn parse(source: &str, base: usize, tree: &mut Tree) -> Parsed {
     let (tokens, mut errors) = tokenize(source, base);
-    let mut parser = Parser { tokens, position: 0, keywords: Vec::new(), claims: false, math: None, errors: Vec::new(), stopped: None, tree };
+    let mut parser = Parser { tokens, position: 0, keywords: Vec::new(), claims: Claims::None, math: None, errors: Vec::new(), stopped: None, tree };
     let items = parser.file();
     // What follows an unreadable character in its line may only be wrong because of it.
     let starts: Vec<usize> = errors.iter().map(|error| error.span.start).collect();
@@ -48,12 +48,20 @@ const ASSIGNMENTS: [(&str, Option<Arithmetic>); 6] = [
     ("%=", Some(Arithmetic::Remainder)),
 ];
 
+// Which claims can stand here.
+#[derive(Clone, Copy, PartialEq)]
+enum Claims {
+    None,
+    // Inside `always` and `sometimes`, about the state: `reachable` and `fires`.
+    Ahead,
+    All,
+}
+
 struct Parser<'t> {
     tokens: Vec<Token>,
     position: usize,
     keywords: Vec<Span>,
-    // Whether `always(...)` and the like can stand here.
-    claims: bool,
+    claims: Claims,
     // Where a function of `math` is called first.
     math: Option<Span>,
     errors: Vec<Diagnostic>,
@@ -111,8 +119,8 @@ enum Open {
     Group(usize),
     // The arguments of a name or of a function, which are the operands from this one on.
     Arguments { path: Path, brackets: Brackets, first: usize },
-    // With whether claims could stand where it was written.
-    Call { function: Function, start: usize, first: usize, claims: bool },
+    // With the claims that could stand where it was written.
+    Call { function: Function, start: usize, first: usize, claims: Claims },
 }
 
 // An operand that was read, and whether it is a row of `&&` or `||` that can still grow.
@@ -410,7 +418,7 @@ impl Parser<'_> {
                 Ok(item) => items.push(item),
                 Err(error) => {
                     self.report(error);
-                    self.claims = false;
+                    self.claims = Claims::None;
                     self.skip(start, true);
                 }
             }
@@ -550,9 +558,9 @@ impl Parser<'_> {
                 }
 
                 let name = self.name()?;
-                self.claims = true;
+                self.claims = Claims::All;
                 let claim = self.expression()?;
-                self.claims = false;
+                self.claims = Claims::None;
                 self.semicolon()?;
                 ItemKind::Assert(name, claim)
             }
@@ -997,7 +1005,10 @@ impl Parser<'_> {
             } else if let Some(function) = self.built_in()? {
                 self.expect_symbol("(")?;
                 let claims = self.claims;
-                self.claims &= !matches!(function, Function::Always | Function::Sometimes);
+                if matches!(function, Function::Always | Function::Sometimes) {
+                    self.claims = Claims::Ahead;
+                }
+
                 Some(Open::Call { function, start: span.start, first: operands.len(), claims })
             } else {
                 None
@@ -1047,7 +1058,12 @@ impl Parser<'_> {
             return Err(self.unexpected("`min`, `max` or `clamp`").note("these are the functions of `math`"));
         }
 
-        Ok(CLAIMS.into_iter().find(|(word, _)| self.claims && self.eat_keyword(word)).map(|(_, function)| function))
+        let stands = |claims: Claims, function: Function| match claims {
+            Claims::None => false,
+            Claims::Ahead => matches!(function, Function::Reachable | Function::Fires),
+            Claims::All => true,
+        };
+        Ok(CLAIMS.into_iter().find(|(word, function)| stands(self.claims, *function) && self.eat_keyword(word)).map(|(_, function)| function))
     }
 
     // A built-in function with its arguments.
