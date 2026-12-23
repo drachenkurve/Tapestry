@@ -127,7 +127,10 @@ pub fn tokenize(source: &str, base: usize) -> Result<Vec<Token>, Diagnostic> {
                 return Err(Diagnostic::error(format!("invalid number `{text}`"), at..at + length, "here").note("write a number in plain decimal digits, such as `1000`"));
             }
 
-            let Some(n) = text.parse::<i64>().ok().filter(|n| INT.contains(n)) else {
+            // The lowest `int` is a `-` and a number that is one too large on its own.
+            let negative = matches!(out.last(), Some(Token { kind: TokenKind::Symbol("-"), .. }));
+            let fits = |n: &i64| INT.contains(n) || (negative && -n == *INT.start());
+            let Some(n) = text.parse::<i64>().ok().filter(fits) else {
                 return Err(Diagnostic::error("number is too large", at..at + length, "here").note(INT_NOTE));
             };
 

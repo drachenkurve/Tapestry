@@ -12,6 +12,9 @@ pub fn parse(tokens: Vec<Token>, tree: &mut Tree) -> Result<(Vec<Item>, Vec<Span
     Ok((items, parser.keywords))
 }
 
+// The words that are part of a type, so no enum can have their name.
+const TYPE_WORDS: [&str; 4] = ["bool", "int", "clamp", "const"];
+
 const DECLARATION_WORDS: [&str; 11] = ["import", "enum", "bool", "int", "clamp", "const", "start", "stage", "ending", "assert", "checkpoint"];
 
 const DECLARATIONS: &str = "`import`, `export`, `enum`, `bool`, `int`, `clamp int`, an enum name, `const`, `start`, `stage`, `ending`, `assert` or `checkpoint`";
@@ -92,7 +95,8 @@ enum Open {
     Group(usize),
     // The arguments of a name or of a function, which are the operands from this one on.
     Arguments { path: Path, brackets: Brackets, first: usize },
-    Call { function: Function, start: usize, first: usize },
+    // With whether claims could stand where it was written.
+    Call { function: Function, start: usize, first: usize, claims: bool },
 }
 
 // An operand that was read, and whether it is a row of `&&` or `||` that can still grow.
@@ -311,6 +315,9 @@ impl Parser<'_> {
             }
 
             let word = if let TokenKind::Word(word) = self.peek() { word.clone() } else { String::new() };
+            // `start 방향 = 북쪽;`: an enum with the name of a declaration, in front of a variable.
+            let typed = !TYPE_WORDS.contains(&word.as_str()) && self.is_name_at(1) && (self.is_symbol_at(2, "=") || self.is_symbol_at(2, "["));
+            let word = if typed { String::new() } else { word };
             if let Some(span) = &specifier
                 && ["import", "start", "assert", "checkpoint"].contains(&word.as_str())
             {
@@ -350,6 +357,10 @@ impl Parser<'_> {
             }
             "enum" => {
                 let name = self.name()?;
+                if TYPE_WORDS.contains(&name.text.as_str()) {
+                    return Err(Diagnostic::error(format!("an enum cannot be called `{}`", name.text), name.span, "part of a type").note("`bool`, `int`, `clamp` and `const` stand where a type is written"));
+                }
+
                 self.expect_symbol("{")?;
                 let mut constants = vec![self.name()?];
                 while self.eat_symbol(",") && !self.is_symbol("}") {
@@ -451,6 +462,10 @@ impl Parser<'_> {
     // `bool name(T x) { statements }`, after its type.
     fn function(&mut self, is_bool: bool) -> Result<FunctionDeclaration, Diagnostic> {
         let name = self.name()?;
+        if name.text == "times" {
+            return Err(Diagnostic::error("a function cannot be called `times`", name.span, "built in").note("`times(rule)` is how often a rule fired"));
+        }
+
         self.expect_symbol("(")?;
         let parameters = if self.eat_symbol(")") { Vec::new() } else { self.list(")", Self::parameter)? };
         let (start, first) = (self.span().start, self.tree.statements.len());
@@ -509,6 +524,13 @@ impl Parser<'_> {
         }
 
         let condition = if self.eat_keyword("when") { Some(self.expression()?) } else { None };
+        for (word, given) in [("limit", limit.is_some()), ("weight", weight.is_some())] {
+            if self.is_word_at(0, word) {
+                let message = if given { format!("`{word}` is given twice") } else { format!("`{word}` stands before `when`") };
+                return Err(Diagnostic::error(message, self.span(), "here").note("write `rule name limit N weight N when condition { ... }`"));
+            }
+        }
+
         let statements = self.block()?;
         Ok(Rule { name, parameters, limit, weight, kind, condition, statements })
     }
@@ -683,7 +705,6 @@ impl Parser<'_> {
     // From loosest to tightest: `||`, `&&`, `==` and `!=`, the other comparisons, `+` and `-`, `*`, `/` and `%`, and what stands in front of an operand.
     // The parts around the one being read wait in a list, not in calls, so any depth fits.
     fn expression(&mut self) -> Result<usize, Diagnostic> {
-        let claims = self.claims;
         let (mut operands, mut open): (Vec<Operand>, Vec<Open>) = (Vec::new(), Vec::new());
         loop {
             self.operand(&mut operands, &mut open)?;
@@ -724,7 +745,7 @@ impl Parser<'_> {
                         let reference = Reference { path, arguments, brackets, span: span.clone() };
                         operands.push((self.add(ExpressionKind::Name(reference), span), false));
                     }
-                    Some(Open::Call { function, start, first }) => {
+                    Some(Open::Call { function, start, first, claims }) => {
                         self.expect_symbol(")")?;
                         self.claims = claims;
                         let arguments: Vec<usize> = operands.drain(first..).map(|(argument, _)| argument).collect();
@@ -758,8 +779,9 @@ impl Parser<'_> {
                 Some(Open::Prefix(Prefix::Fold(fold, self.binder()?), span.start))
             } else if let Some(function) = self.built_in()? {
                 self.expect_symbol("(")?;
+                let claims = self.claims;
                 self.claims &= !matches!(function, Function::Always | Function::Sometimes);
-                Some(Open::Call { function, start: span.start, first: operands.len() })
+                Some(Open::Call { function, start: span.start, first: operands.len(), claims })
             } else {
                 None
             };

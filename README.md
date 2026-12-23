@@ -187,6 +187,7 @@ What each block holds:
 
 A word is a keyword only where the grammar expects one, so it can also be a name.
 The one exception is `stage`: it is a built-in value, the stage the play is in, so nothing else can have that name.
+An enum cannot be called `bool`, `int`, `clamp` or `const`, which stand where a type is written, and a function cannot be called `times`.
 
 | Keyword | Where | Meaning |
 | --- | --- | --- |
@@ -248,7 +249,7 @@ indices     = "[" path { "," path } "]" ;
 parameters  = "(" parameter { "," parameter } ")" ;
 parameter   = ( path | "int" ) name ;
 rule        = [ "default" | "offer" ] "rule" name [ parameters ]
-              { "limit" expression | "weight" expression } [ "when" expression ] block ;
+              { "limit" expression | "weight" expression } [ "when" expression ] block ;    (* each at most once *)
 
 block       = "{" { statement } "}" ;
 statement   = "stage" "=" path ";"

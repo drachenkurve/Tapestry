@@ -919,7 +919,7 @@ fn unread(model: &Model) -> Vec<Diagnostic> {
         };
 
         out.push(Diagnostic::warning(format!("`{name}` is never read"), span, "no condition, ending or assert reads it")
-            .note(format!("read it in an `assert`, for example `assert {name}_can_change: sometimes({changed})`, or remove it")));
+            .note(format!("read it in an `assert`, for example `assert {name}_can_change sometimes({changed})`, or remove it")));
     }
 
     out

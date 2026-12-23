@@ -355,6 +355,67 @@ fn keywords_are_contextual() {
 }
 
 #[test]
+fn the_lowest_int_is_written_with_its_sign() {
+    let story = |range: &str| messages(&format!("int[{range}] 빚 = 0; start 메가톤; stage 메가톤 {{ }} ending 끝 when 빚 - 2147483648 < 0;"));
+    assert!(story("-2147483648, 0").is_empty(), "{:?}", story("-2147483648, 0"));
+    assert_eq!(story("0, 2147483648"), ["number is too large"]);
+}
+
+#[test]
+fn a_claim_inside_a_claim_is_named_after_a_call_too() {
+    let story = |claim: &str| messages(&format!("int[0, 3] 캡 = 0; start 메가톤; stage 메가톤 {{ rule 줍기 limit 2 {{ 캡 += 1; }} }} ending 끝; assert 확인 {claim};"));
+    for claim in ["always(캡 >= 0 && sometimes(캡 > 1))", "always(times(줍기) >= 0 && sometimes(캡 > 1))"] {
+        assert_eq!(story(claim), ["unknown name `sometimes`"], "{claim}");
+    }
+
+    assert!(story("always(times(줍기) >= 0) && sometimes(캡 > 1)").is_empty());
+}
+
+#[test]
+fn an_enum_named_like_a_declaration_types_a_variable() {
+    let source = "
+        enum start { 북쪽, 남쪽 }
+        enum ending { 좋음, 나쁨 }
+        start 방향 = 북쪽;
+        export ending 결말[start] = 나쁨;
+        start 메가톤;
+        stage 메가톤 {
+            rule 걷기 limit 1 { 방향 = 남쪽; 결말[남쪽] = 좋음; }
+        }
+
+        ending 끝 when 방향 == 남쪽 && 결말[남쪽] == 좋음;
+    ";
+    let (diagnostics, summary) = run(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(summary.unwrap().reached, ["끝"]);
+    for word in ["bool", "int", "clamp", "const"] {
+        assert_eq!(messages(&format!("enum {word} {{ 가 }} start 메가톤; stage 메가톤 {{ }} ending 끝;")), [format!("an enum cannot be called `{word}`")]);
+    }
+}
+
+#[test]
+fn a_function_cannot_be_called_times() {
+    assert_eq!(messages("int times(int n) { return n; } start 메가톤; stage 메가톤 { } ending 끝;"), ["a function cannot be called `times`"]);
+}
+
+#[test]
+fn a_repeated_or_late_limit_is_named() {
+    let story = |head: &str| messages(&format!("bool 떠남 = false; start 메가톤; stage 메가톤 {{ rule 이별 {head} {{ 떠남 = true; }} }} ending 끝 when 떠남;"));
+    assert_eq!(story("limit 1 limit 2"), ["`limit` is given twice"]);
+    assert_eq!(story("weight 1 limit 1 weight 2"), ["`weight` is given twice"]);
+    assert_eq!(story("when !떠남 limit 1"), ["`limit` stands before `when`"]);
+}
+
+#[test]
+fn the_hint_for_a_variable_nobody_reads_is_valid() {
+    let source = "bool 떠남 = false; start 메가톤; stage 메가톤 { rule 이별 limit 1 { 떠남 = true; } } ending 끝;";
+    let (diagnostics, _) = run(source);
+    let note = &diagnostics.iter().find(|d| d.message == "`떠남` is never read").expect("no warning").notes[0];
+    let example = note.split('`').nth(3).expect(note);
+    assert!(messages(&format!("{source} {example};")).is_empty(), "{example}");
+}
+
+#[test]
 fn stuck_on_range_is_not_an_endless_loop() {
     let source = "
         int[0, 3] 방사능 = 2;

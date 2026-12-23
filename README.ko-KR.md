@@ -187,6 +187,7 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 
 키워드는 문법상 키워드가 와야 하는 자리에서만 키워드입니다. 그래서 이름으로도 쓸 수 있습니다.
 예외는 `stage` 하나입니다. 현재 스테이지를 뜻하는 내장 값이라서 이름으로 쓸 수 없습니다.
+enum 이름으로는 타입 자리에 오는 `bool`, `int`, `clamp`, `const`를 쓸 수 없고, 함수 이름으로는 `times`를 쓸 수 없습니다.
 
 | 키워드 | 위치 | 뜻 |
 | --- | --- | --- |
@@ -248,7 +249,7 @@ indices     = "[" path { "," path } "]" ;
 parameters  = "(" parameter { "," parameter } ")" ;
 parameter   = ( path | "int" ) name ;
 rule        = [ "default" | "offer" ] "rule" name [ parameters ]
-              { "limit" expression | "weight" expression } [ "when" expression ] block ;
+              { "limit" expression | "weight" expression } [ "when" expression ] block ;    (* 각각 한 번까지 *)
 
 block       = "{" { statement } "}" ;
 statement   = "stage" "=" path ";"
