@@ -85,7 +85,16 @@ pub fn load(root: &Path, map: &mut SourceMap, files: &dyn Files) -> Result<Loade
             }
 
             if found.is_none() {
-                let raw = files.read(&path).map_err(|error| Diagnostic::error(format!("cannot read `{}`: {error}", path.display()), span, "here"))?;
+                let raw = files.read(&path).map_err(|error| {
+                    let unread = Diagnostic::error(format!("cannot read `{}`: {error}", path.display()), span.clone(), "here");
+                    // Only an `import` has a place in a file.
+                    if span.is_empty() {
+                        return unread;
+                    }
+
+                    let start = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+                    unread.note(format!("an `import` starts at the folder of the file that is checked, `{}`", start.display()))
+                })?;
                 known.insert(canonical, module);
                 let text = without_mark(&raw).to_string();
                 let base = map.add(&path, text.clone());

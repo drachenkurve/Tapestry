@@ -713,6 +713,15 @@ fn a_value_and_a_constant_share_no_name() {
 }
 
 #[test]
+fn a_missing_import_says_where_paths_start() {
+    let (_, loaded) = load_files(&[("이야기/main.tap", "import 상태;\nstart 메가톤;\nstage 메가톤 { }\nending 끝;")]);
+    let errors = loaded.unwrap_err();
+    assert!(errors[0].message.starts_with("cannot read"), "{errors:?}");
+    assert!(errors[0].notes[0].starts_with("an `import` starts at the folder of the file that is checked, `"), "{errors:?}");
+    assert!(errors[0].notes[0].ends_with("이야기`"), "{errors:?}");
+}
+
+#[test]
 fn stuck_on_range_is_not_an_endless_loop() {
     let source = "
         int[0, 3] 방사능 = 2;
