@@ -25,7 +25,7 @@ tapestry lsp
 | --- | --- |
 | `check` | 모든 플레이를 탐색합니다. 명령을 생략하면 실행됩니다 |
 | `run` | 규칙의 `weight`에 따라 무작위로 플레이하고 통계를 냅니다 |
-| `play` | 직접 한 단계씩 진행합니다. 번호로 고르고, `u`로 되돌리고, `0`으로 끝냅니다 |
+| `play` | 직접 한 단계씩 진행합니다. 번호로 고르고, `s`로 전체 상태를 보고, `u`로 되돌리고, `0`으로 끝냅니다 |
 | `dot` | 상태 그래프를 GraphViz 형식으로 출력합니다. 엔딩은 이중 원, 막다른 길은 빨간색입니다 |
 | `lsp` | 편집기 확장이 실행하는 언어 서버입니다 |
 
@@ -68,7 +68,7 @@ error: dead end: no rule applies and no ending matches
 7 | stage 텐페니_타워 {
   |       ^^^^^^^^^^^ play gets stuck in this stage
   = trace: start `텐페니_타워` -> 텐페니_타워.텐페니_처형
-  = state: stage `텐페니_타워`, 텐페니_사망 = true, 타워_완료 = false, 계약_완료 = true
+  = state: stage `텐페니_타워`, 텐페니_사망 = true, 계약_완료 = true (the rest as at the start)
 
 4 states, endings reached: 둘_다_완료 (1)
 ```

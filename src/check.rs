@@ -333,10 +333,18 @@ fn trace_and(model: &Model, graph: &Graph, at: usize, last: Option<usize>) -> St
     out += &quote(checkpoint.printed.clone());
     let prints = steps.iter().any(|&rule| model.rules[rule].changes.iter().any(|change| matches!(change, Change::Print(_))));
     let mut state = prints.then(|| checkpoint.state.clone());
+    let mut shown: Vec<String> = Vec::new();
     for rule in steps {
-        out += &format!(" -> {}", model.rule_label(rule));
-        out += &state.as_ref().map_or_else(String::new, |state| quote(model.printed(&model.rules[rule].changes, state)));
+        shown.push(model.rule_label(rule) + &state.as_ref().map_or_else(String::new, |state| quote(model.printed(&model.rules[rule].changes, state))));
         state = state.and_then(|state| model.step(&state, rule)?.ok());
+    }
+
+    // The same step many times in a row is written once.
+    for same in shown.chunk_by(|a, b| a == b) {
+        out += &format!(" -> {}", same[0]);
+        if same.len() > 1 {
+            out += &format!(" x{}", same.len());
+        }
     }
 
     out
@@ -587,7 +595,7 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
             .note("narrow int ranges or split the story into smaller files"));
     }
 
-    let describe = |at: usize| format!("state: {}", whole.describe_state(&played(whole, &graph, at)));
+    let describe = |at: usize| format!("state: {}", whole.describe_changed(&played(whole, &graph, at)));
     if let Some(at) = findings.dead_end {
         let stage = &model.stages[graph.states.get(at)[0] as usize];
         diagnostics.push(Diagnostic::error("dead end: no rule applies and no ending matches", stage.span.clone(), "play gets stuck in this stage")

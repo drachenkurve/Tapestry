@@ -207,12 +207,15 @@ pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random
 pub fn play(model: &Model, checkpoint: usize, input: &mut impl BufRead, output: &mut impl Write) -> std::io::Result<()> {
     let mut state = model.checkpoints[checkpoint].state.clone();
     let mut history: Vec<State> = Vec::new();
+    // The state shown last; what is shown next is how it differs.
+    let mut shown: Option<State> = None;
     for line in &model.checkpoints[checkpoint].printed {
         writeln!(output, "{line}")?;
     }
 
     loop {
-        writeln!(output, "\n{}", model.describe_state(&state))?;
+        writeln!(output, "\n{}", shown.as_ref().map_or_else(|| model.describe_state(&state), |shown| model.describe_step(shown, &state)))?;
+        shown = Some(state.clone());
         let choices = model.steps(&state);
         if choices.is_empty() {
             match model.ending(&state) {
@@ -236,7 +239,7 @@ pub fn play(model: &Model, checkpoint: usize, input: &mut impl BufRead, output: 
         }
 
         let undo = if history.is_empty() { "" } else { ", u: undo" };
-        write!(output, "choice (0: quit{undo})> ")?;
+        write!(output, "choice (0: quit, s: whole state{undo})> ")?;
         output.flush()?;
 
         let mut line = String::new();
@@ -250,6 +253,11 @@ pub fn play(model: &Model, checkpoint: usize, input: &mut impl BufRead, output: 
                 state = previous;
             }
 
+            continue;
+        }
+
+        if line == "s" {
+            shown = None;
             continue;
         }
 

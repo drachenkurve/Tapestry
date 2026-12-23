@@ -141,8 +141,7 @@ fn what_is_settled_is_left_out_of_the_search_only() {
     let (diagnostics, _) = run(source);
     let messages: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
     assert_eq!(messages, ["assert `가난` failed", "rule `메가톤.끊기` never fires", "rule `메가톤.닫기` never fires"]);
-    // The state is shown with the variables the search left out.
-    assert!(diagnostics[0].notes.iter().any(|note| note.contains("물값") && note.contains("캡")), "{:?}", diagnostics[0].notes);
+    assert_eq!(diagnostics[0].notes.last().unwrap(), "state: stage `메가톤`, 소문 = true, 캡 = 4 (the rest as at the start)");
 }
 
 #[test]
@@ -1159,6 +1158,15 @@ fn random_runs_are_reproducible() {
 }
 
 #[test]
+fn a_failure_shows_only_what_changed() {
+    let source = "enum 동료 { 도그미트, 포크스, 카론 } bool 떠남[동료] = false; int[0, 9] 캡 = 0; int[0, 9] 물 = 3; start 메가톤;
+        stage 메가톤 { rule 줍기 when 캡 < 3 { 캡 += 1; } default rule 이별 when !떠남[카론] { 떠남[도그미트] = true; 떠남[카론] = true; } }
+        ending 끝 when 물 > 3;";
+    let (diagnostics, _) = run(source);
+    assert_eq!(diagnostics[0].notes, ["trace: start `메가톤` -> 메가톤.줍기 x3 -> 메가톤.이별", "state: stage `메가톤`, 떠남[{도그미트, 카론}] = true, 캡 = 3 (the rest as at the start)"]);
+}
+
+#[test]
 fn play_follows_typed_choices() {
     let source = "
         int[0, 2] 캡 = 0;
@@ -1171,8 +1179,10 @@ fn play_follows_typed_choices() {
     ";
     let model = model(source).1.unwrap();
     let mut out = Vec::new();
-    run::play(&model, 0, &mut "1\nu\n1\n1\n".as_bytes(), &mut out).unwrap();
+    run::play(&model, 0, &mut "1\nu\n1\ns\n1\n".as_bytes(), &mut out).unwrap();
     let text = String::from_utf8(out).unwrap();
+    let states: Vec<&str> = text.lines().filter(|line| line.starts_with("stage ")).collect();
+    assert_eq!(states, ["stage `메가톤`, 캡 = 0", "stage `메가톤`, 캡: 0 -> 1", "stage `메가톤`, 캡: 1 -> 0", "stage `메가톤`, 캡: 0 -> 1", "stage `메가톤`, 캡 = 1", "stage `메가톤`, 캡: 1 -> 2"]);
     assert!(text.contains("ending `끝`"), "{text}");
 }
 
@@ -1987,7 +1997,7 @@ fn what_nothing_reads_any_more_is_forgotten() {
     let (diagnostics, _) = run(&source("assert 안_들름 always(!들름);"));
     let source = source("assert 안_들름 always(!들름);").replace("rule 떠나기 {", "rule 떠나기 when 캡 >= 2 {");
     let state = |list: &[Diagnostic]| list.iter().flat_map(|d| d.notes.clone()).find(|n| n.starts_with("state:")).unwrap();
-    assert!(state(&diagnostics).contains("캡 = 0"));
+    assert!(!state(&diagnostics).contains("캡"));
     assert!(state(&run(&source).0).contains("캡 = 2"), "{}", state(&run(&source).0));
 }
 
@@ -2255,7 +2265,7 @@ fn every_mistake_in_a_sum_is_reported() {
 fn a_long_trace_is_shown_whole() {
     let source = "int[0, 500] 걸음 = 0; start 황무지; stage 황무지 { rule 걷기 when 걸음 < 500 { 걸음 += 1; } }";
     let trace = dead_end_trace(source);
-    assert_eq!(trace.matches("걷기").count(), 500);
+    assert_eq!(trace, "trace: start `황무지` -> 황무지.걷기 x500");
 }
 
 // Each stage needs its own counter back.
@@ -2340,7 +2350,7 @@ fn what_can_fail_in_play_is_found_with_a_trace() {
     let source = |body: &str| format!("int[0, 3] 사람 = 2; int[0, 100] 몫 = 0; start 메가톤; stage 메가톤 {{ rule 떠나기 when 사람 > 0 {{ 사람 -= 1; }} {body} }} ending 끝 when 몫 >= 0;");
     let (diagnostics, _) = run(&source("rule 나누기 limit 1 { 몫 = 100 / 사람; }"));
     assert_eq!(diagnostics.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["division by zero"]);
-    assert_eq!(diagnostics[0].notes[0], "trace: start `메가톤` -> 메가톤.떠나기 -> 메가톤.떠나기 -> 메가톤.나누기");
+    assert_eq!(diagnostics[0].notes[0], "trace: start `메가톤` -> 메가톤.떠나기 x2 -> 메가톤.나누기");
 
     // A condition fails as a statement does.
     assert_eq!(messages(&source("rule 나누기 limit 1 when 100 / 사람 > 60 { 몫 = 1; }")), ["division by zero"]);

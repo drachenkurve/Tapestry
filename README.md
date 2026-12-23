@@ -25,7 +25,7 @@ tapestry lsp
 | --- | --- |
 | `check` | explores every play; the default command |
 | `run` | plays at random by rule `weight` and prints statistics |
-| `play` | steps through by hand: a number to choose, `u` to undo, `0` to quit |
+| `play` | steps through by hand: a number to choose, `s` for the whole state, `u` to undo, `0` to quit |
 | `dot` | prints the state graph for GraphViz; endings are double circles, dead ends red |
 | `lsp` | the language server that the editor extension runs |
 
@@ -68,7 +68,7 @@ error: dead end: no rule applies and no ending matches
 7 | stage tenpenny_tower {
   |       ^^^^^^^^^^^^^^ play gets stuck in this stage
   = trace: start `tenpenny_tower` -> tenpenny_tower.shoot_tenpenny
-  = state: stage `tenpenny_tower`, tenpenny_dead = true, tower_done = false, contract_done = true
+  = state: stage `tenpenny_tower`, tenpenny_dead = true, contract_done = true (the rest as at the start)
 
 4 states, endings reached: both_done (1)
 ```

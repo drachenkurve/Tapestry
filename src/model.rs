@@ -624,4 +624,46 @@ impl Model {
 
         out
     }
+
+    // The stage and what differs from the start values, for a report.
+    pub fn describe_changed(&self, state: &State) -> String {
+        let (changed, all) = self.differing(state, &self.checkpoints[0].state, |now, _| format!(" = {now}"));
+        let rest = if all { "" } else { " (the rest as at the start)" };
+        format!("stage `{}`{changed}{rest}", self.stages[state[0] as usize].name)
+    }
+
+    // What a choice did to the state it was made in.
+    pub fn describe_step(&self, before: &State, after: &State) -> String {
+        let stages = [before, after].map(|state| &self.stages[state[0] as usize].name);
+        let stage = if stages[0] == stages[1] { format!("stage `{}`", stages[1]) } else { format!("stage `{}` -> `{}`", stages[0], stages[1]) };
+        stage + &self.differing(after, before, |now, before| format!(": {before} -> {now}")).0
+    }
+
+    // The shown variables that differ, and whether all of them do.
+    // Instances of one index that `text` shows alike are put together: `gone[{dogmeat, fawkes}] = true`.
+    fn differing(&self, state: &State, from: &State, text: impl Fn(&str, &str) -> String) -> (String, bool) {
+        let mut groups: Vec<(&Variable, Vec<&str>, String)> = Vec::new();
+        let mut all = true;
+        for (i, variable) in self.variables.iter().enumerate().filter(|(_, variable)| !variable.hidden) {
+            let (now, before) = (state[i + 1], from[i + 1]);
+            if now == before {
+                all = false;
+                continue;
+            }
+
+            let shown = text(&self.format(variable.kind, now), &self.format(variable.kind, before));
+            let index = variable.name.split_once('[').map(|(_, index)| index.trim_end_matches(']')).filter(|index| !index.contains(','));
+            let alike = groups.iter_mut().rev().take_while(|(first, ..)| first.declaration == variable.declaration).find(|(_, _, text)| *text == shown);
+            match (index, alike) {
+                (Some(index), Some((_, indices, _))) => indices.push(index),
+                _ => groups.push((variable, index.into_iter().collect(), shown)),
+            }
+        }
+
+        let one = |(variable, indices, shown): &(&Variable, Vec<&str>, String)| match (indices.len(), variable.name.split_once('[')) {
+            (2.., Some((name, _))) => format!(", {name}[{{{}}}]{shown}", indices.join(", ")),
+            _ => format!(", {}{shown}", variable.name),
+        };
+        (groups.iter().map(one).collect(), all)
+    }
 }
