@@ -77,7 +77,7 @@ fn endless_from(model: &Model, from: &State, limit: usize) -> Result<Option<Stat
     Ok(Some(states))
 }
 
-// Plays `runs` games picking among valid choices by rule weight and reports how they end.
+// Plays `runs` games picking among valid choices, each as likely as the others, and reports how they end.
 // A play is endless only once a search from where it stands finds no way to stop.
 // It searches each time the play doubles in length, for no more states than steps, so searching costs about as much as playing.
 pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random) -> Result<String, String> {
@@ -105,7 +105,7 @@ pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random
                 };
             }
 
-            let valid: Vec<(u32, State)> = choices.into_iter().filter_map(|choice| choice.next.ok().map(|next| (model.rules[choice.rule].weight, next))).collect();
+            let mut valid: Vec<State> = choices.into_iter().filter_map(|choice| choice.next.ok()).collect();
             if valid.is_empty() {
                 break Outcome::Stuck;
             }
@@ -133,16 +133,7 @@ pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random
                 told = Instant::now();
             }
 
-            // Weighted pick: a rule with `weight 3` is three times as likely as one with the default 1.
-            let total: u64 = valid.iter().map(|(weight, _)| u64::from(*weight)).sum();
-            let mut pick = random.below(total);
-            let chosen = valid.iter().find(|(weight, _)| {
-                let hit = pick < u64::from(*weight);
-                pick = pick.saturating_sub(u64::from(*weight));
-                hit
-            });
-
-            state = chosen.map_or_else(|| valid[0].1.clone(), |(_, next)| next.clone());
+            state = valid.swap_remove(random.below(valid.len() as u64) as usize);
             steps += 1;
         };
 

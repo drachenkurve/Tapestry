@@ -138,7 +138,7 @@ impl Index {
             ItemKind::Start(path) => self.mention(path, &[Space::Stage]),
             ItemKind::Stage(_, rules) => {
                 for rule in rules {
-                    self.visit(tree, expressions(rule.limit.iter().chain(&rule.weight)));
+                    self.visit(tree, expressions(rule.limit.iter()));
                     self.visit(tree, parameters(&rule.parameters).chain(expressions(&rule.condition)).chain(statements(&rule.statements)));
                 }
             }

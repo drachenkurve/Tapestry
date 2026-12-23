@@ -24,7 +24,7 @@ tapestry lsp
 | Command | What it does |
 | --- | --- |
 | `check` | explores every play; the default command |
-| `run` | plays at random by rule `weight` and prints statistics |
+| `run` | plays at random, every choice as likely as the others, and prints statistics |
 | `play` | steps through by hand: a number to choose, `s` for the whole state, `u` to undo, `0` to quit |
 | `dot` | prints the state graph for GraphViz; endings are double circles, dead ends red |
 | `lsp` | the language server that the editor extension runs |
@@ -109,7 +109,7 @@ companion follower = dogmeat;               // holds one constant of the enum
 start megaton;                              // first stage of the main play
 
 stage megaton {
-    rule scavenge limit 3 weight 2 { caps += 3; }    // at most 3 times; twice as likely in `run`
+    rule scavenge limit 3 { caps += 3; }    // at most 3 times
     rule help(companion x) when !left[x] && affinity[x] < 2 { affinity[x] += 1; }
 
     rule send_away(companion x, companion y) limit 1 when x != y && friendly(y) && !left[x] {
@@ -169,7 +169,7 @@ ending other;                               // no condition: always matches
 | | in a stage | `rule` |
 | | check | `assert` |
 | Specifiers | in front of a declaration | `export`, `const`, `clamp`, `fallback`, `optional` |
-| Clauses | after a rule or ending name | `when`, `limit`, `weight` |
+| Clauses | after a rule or ending name | `when`, `limit` |
 | Statements | change | `x = ...;`, `x += ...;` and the like, `stage = ...;` |
 | | flow | `if`, `else`, `foreach`, `return` |
 | | declaration in a block | `const` |
@@ -215,7 +215,6 @@ An enum cannot be called `bool`, `int`, `clamp` or `const`, which stand where a 
 | `fallback` | before `rule` | fires only when no ordinary rule of the stage applies |
 | `optional` | before `rule` | a choice the player can accept or decline, decided once |
 | `limit` | rule head | fires at most N times |
-| `weight` | rule head | how likely `run` picks the rule (default 1) |
 | `when` | rule head, ending | the condition under which the rule fires or the ending matches |
 | `clamp` | declaration, before `int` | out-of-range results stop at the bound instead of failing |
 | `true`, `false` | `bool` value | the two bool values |
@@ -258,7 +257,7 @@ entry       = "[" path { "," path } "]" "=" expression ;
 parameters  = "(" parameter { "," parameter } ")" ;
 parameter   = type name ;    (* only a function takes "bool" or "int" *)
 rule        = [ "fallback" | "optional" ] "rule" name [ parameters ]
-              { "limit" expression | "weight" expression } [ "when" expression ] block ;    (* each at most once *)
+              [ "limit" expression ] [ "when" expression ] block ;
 
 block       = "{" { statement } "}" ;
 statement   = "stage" "=" path ";"
@@ -302,7 +301,7 @@ path        = name { "." name } ;
 - There is no `float`, `++`, `--`, `?:` or `switch`. Write a ratio as `int[0, 100] chance = 50;`.
 - Names can be any Unicode identifier.
 
-Range bounds, `limit`, `weight`, start values and a `const` outside a block are set before the play, so they cannot read a variable.
+Range bounds, `limit`, start values and a `const` outside a block are set before the play, so they cannot read a variable.
 
 ### Operators
 

@@ -491,7 +491,6 @@ fn a_condition_asks_what_is_still_ahead() {
 fn a_repeated_or_late_limit_is_named() {
     let story = |head: &str| messages(&format!("bool 떠남 = false; start 메가톤; stage 메가톤 {{ rule 이별 {head} {{ 떠남 = true; }} }} ending 끝 when 떠남;"));
     assert_eq!(story("limit 1 limit 2"), ["`limit` is given twice"]);
-    assert_eq!(story("weight 1 limit 1 weight 2"), ["`weight` is given twice"]);
     assert_eq!(story("when !떠남 limit 1"), ["`limit` stands before `when`"]);
 }
 
@@ -1439,12 +1438,12 @@ fn offers_can_be_accepted_or_declined_once() {
 }
 
 #[test]
-fn weights_bias_random_plays() {
+fn random_plays_pick_every_choice_equally_often() {
     let source = "
         bool 결정함 = false;
         start 메가톤;
         stage 메가톤 {
-            rule 폭탄_해체 weight 3 when !결정함 {
+            rule 폭탄_해체 when !결정함 {
                 결정함 = true;
                 stage = 메가톤_보존;
             }
@@ -1471,7 +1470,7 @@ fn weights_bias_random_plays() {
         line.trim().split('%').next().unwrap().trim().parse().unwrap()
     };
 
-    assert!((share("보존") - 75.0).abs() < 3.0, "{report}");
+    assert!((share("보존") - 50.0).abs() < 3.0, "{report}");
 }
 
 #[test]
@@ -1891,7 +1890,7 @@ fn constants_are_accepted_wherever_a_constant_is() {
         bool 열림 = 항상;
         int[0, 9] 캡 = 0;
         start 메가톤;
-        stage 메가톤 { rule 약탈 limit 두_번 + 1 weight 두_번 when 열림 { 캡 += 1; } }
+        stage 메가톤 { rule 약탈 limit 두_번 + 1 when 열림 { 캡 += 1; } }
         ending 셋 when 캡 == 3;
     ";
     let (diagnostics, summary) = run(source);
@@ -1905,7 +1904,7 @@ fn constants_are_accepted_wherever_a_constant_is() {
     assert_eq!(first(around("const bool 고리 = 고리; bool 열림 = 고리;", "limit 1")), "const `고리` refers to itself");
     assert_eq!(first(around("", "limit 캡")), "expected a constant number");
     assert_eq!(first(around("", "limit -1")), "`limit` must be at least 0");
-    assert_eq!(first(around("", "limit 1 weight 0")), "`weight` must be at least 1");
+    assert_eq!(first(around("", "limit -1")), "`limit` must be at least 0");
 }
 
 #[test]
@@ -2328,13 +2327,6 @@ fn a_long_chain_of_modules_works() {
     std::fs::write(directory.join("m0.tap"), "import m1; start 메가톤; stage 메가톤 { }").unwrap();
     let model = load(&directory.join("m0.tap"), &mut SourceMap::default());
     assert_eq!(model.unwrap().unwrap().endings.len(), 1);
-}
-
-#[test]
-fn weights_may_add_up_to_more_than_32_bits() {
-    let source = "start 메가톤; stage 메가톤 { rule 가 limit 1 weight 2147483647 { } rule 나 limit 1 weight 2147483647 { } rule 다 limit 1 weight 2 { } } ending 끝;";
-    let report = run::random(&model(source).1.unwrap(), 0, 100, &mut run::Random::new(1)).unwrap();
-    assert!(report.contains("ending `끝` (100)"), "{report}");
 }
 
 #[test]

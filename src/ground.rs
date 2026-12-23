@@ -253,7 +253,6 @@ struct SchemaEntry<'a> {
     decided: HashMap<Vec<usize>, usize>,
     // The grounded rule of each instance.
     instances: HashMap<Vec<usize>, usize>,
-    weight: u32,
 }
 
 // Everything declared is found by its symbol.
@@ -1682,15 +1681,15 @@ impl<'a> Grounder<'a> {
         self.checking = false;
     }
 
-    // The constant after `limit` or `weight`; one below `least` is reported and raised to it.
-    fn rule_number(&mut self, written: Option<usize>, word: &str, least: u32) -> Option<u32> {
+    // The constant after `limit`; one below 0 is reported and raised to it.
+    fn limit(&mut self, written: Option<usize>) -> Option<u32> {
         let written = written?;
         let value = self.constant(written, ValueKind::Int)?;
-        if value < i64::from(least) {
-            self.errors.push(Diagnostic::error(format!("`{word}` must be at least {least}"), self.tree.expressions[written].span.clone(), format!("this is {value}")));
+        if value < 0 {
+            self.errors.push(Diagnostic::error("`limit` must be at least 0", self.tree.expressions[written].span.clone(), format!("this is {value}")));
         }
 
-        Some(value.clamp(i64::from(least), i64::from(u32::MAX)) as u32)
+        Some(value.clamp(0, i64::from(u32::MAX)) as u32)
     }
 
     fn declare_schemas(&mut self, loaded: &'a Loaded) -> Vec<Schema> {
@@ -1716,8 +1715,7 @@ impl<'a> Grounder<'a> {
                     self.errors.push(Diagnostic::error("an `optional rule` is decided once and takes no `limit`", written.name.span.clone(), "optional"));
                 }
 
-                let weight = self.rule_number(written.weight, "weight", 1).unwrap_or(1);
-                let limit = self.rule_number(written.limit, "limit", 0);
+                let limit = self.limit(written.limit);
                 let types = self.enum_types(&written.parameters).unwrap_or_default();
                 let (mut counters, mut decided) = (HashMap::new(), HashMap::new());
                 for arguments in self.combinations(&types) {
@@ -1733,7 +1731,7 @@ impl<'a> Grounder<'a> {
 
                 schemas.push(Schema { name: format!("{stage_label}.{}", written.name.text), span: written.name.span.clone() });
                 self.schema_index.insert(symbol, self.schemas.len());
-                self.schemas.push(SchemaEntry { stage, written, types, counters, decided, instances: HashMap::new(), weight });
+                self.schemas.push(SchemaEntry { stage, written, types, counters, decided, instances: HashMap::new() });
             }
         }
 
@@ -1749,7 +1747,6 @@ impl<'a> Grounder<'a> {
                 continue;
             }
 
-            let weight = self.schemas[schema].weight;
             self.at = written.name.span.clone();
             for arguments in self.combinations(&types) {
                 let bindings = Bindings::constants(&written.parameters, &arguments);
@@ -1781,7 +1778,7 @@ impl<'a> Grounder<'a> {
                     changes.push(decide.clone());
 
                     // Declining has the same condition and only marks the rule as decided.
-                    let declined = Rule { name: format!("{name}, declined"), schema, stage, condition: condition.clone(), limit: None, changes: vec![decide], weight, declines: true, watched: None };
+                    let declined = Rule { name: format!("{name}, declined"), schema, stage, condition: condition.clone(), limit: None, changes: vec![decide], declines: true, watched: None };
                     self.stages[stage].rules.push(rules.len());
                     rules.push(declined);
                 }
@@ -1794,7 +1791,7 @@ impl<'a> Grounder<'a> {
                 }
 
                 self.schemas[schema].instances.insert(arguments, index);
-                rules.push(Rule { name, schema, stage, condition, limit, changes, weight, declines: false, watched: None });
+                rules.push(Rule { name, schema, stage, condition, limit, changes, declines: false, watched: None });
             }
         }
 

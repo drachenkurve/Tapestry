@@ -215,7 +215,7 @@ impl Parser<'_> {
             "fallback" | "optional" => self.is_word_at(1, "rule"),
             "return" => !self.is_symbol_at(1, "[") && !self.is_symbol_at(1, ".") && !ASSIGNMENTS.iter().any(|(symbol, _)| self.is_symbol_at(1, symbol)),
             "const" => self.is_name_at(1),
-            // The rest only appear where no name could: `rule`, `limit`, `weight`, `when` and `else`.
+            // The rest only appear where no name could: `rule`, `limit`, `when` and `else`.
             _ => true,
         }
     }
@@ -668,7 +668,7 @@ impl Parser<'_> {
         Ok(entries)
     }
 
-    // `rule name(T x) limit N weight N when condition { statements }`, with `fallback` or `optional` in front.
+    // `rule name(T x) limit N when condition { statements }`, with `fallback` or `optional` in front.
     fn rule(&mut self) -> Result<Rule, Diagnostic> {
         let mut kind = RuleKind::Normal;
         for (word, k) in [("fallback", RuleKind::Fallback), ("optional", RuleKind::Optional)] {
@@ -683,7 +683,7 @@ impl Parser<'_> {
 
         let name = self.name()?;
         let parameters = self.optional_parameters()?;
-        let mut rule = Rule { name, parameters, limit: None, weight: None, kind, condition: None, statements: Vec::new() };
+        let mut rule = Rule { name, parameters, limit: None, kind, condition: None, statements: Vec::new() };
         if let Err(error) = self.clauses(&mut rule) {
             self.report(error);
             // The block is read all the same.
@@ -703,25 +703,17 @@ impl Parser<'_> {
 
     // What stands between the name of a rule and its block.
     fn clauses(&mut self, rule: &mut Rule) -> Result<(), Diagnostic> {
-        loop {
-            if rule.limit.is_none() && self.eat_keyword("limit") {
-                rule.limit = Some(self.expression()?);
-            } else if rule.weight.is_none() && self.eat_keyword("weight") {
-                rule.weight = Some(self.expression()?);
-            } else {
-                break;
-            }
+        if self.eat_keyword("limit") {
+            rule.limit = Some(self.expression()?);
         }
 
         if self.eat_keyword("when") {
             rule.condition = Some(self.expression()?);
         }
 
-        for (word, given) in [("limit", rule.limit.is_some()), ("weight", rule.weight.is_some())] {
-            if self.is_word_at(0, word) {
-                let message = if given { format!("`{word}` is given twice") } else { format!("`{word}` stands before `when`") };
-                return Err(Diagnostic::error(message, self.span(), "here").note("write `rule name limit N weight N when condition { ... }`"));
-            }
+        if self.is_word_at(0, "limit") {
+            let message = if rule.limit.is_some() { "`limit` is given twice" } else { "`limit` stands before `when`" };
+            return Err(Diagnostic::error(message, self.span(), "here").note("write `rule name limit N when condition { ... }`"));
         }
 
         if self.is_symbol("{") { Ok(()) } else { Err(self.unexpected("`{`")) }

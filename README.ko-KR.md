@@ -24,7 +24,7 @@ tapestry lsp
 | 명령 | 하는 일 |
 | --- | --- |
 | `check` | 모든 플레이를 탐색합니다. 명령을 생략하면 실행됩니다 |
-| `run` | 규칙의 `weight`에 따라 무작위로 플레이하고 통계를 냅니다 |
+| `run` | 무작위로 플레이하고 통계를 냅니다. 모든 선택지를 같은 확률로 고릅니다 |
 | `play` | 직접 한 단계씩 진행합니다. 번호로 고르고, `s`로 전체 상태를 보고, `u`로 되돌리고, `0`으로 끝냅니다 |
 | `dot` | 상태 그래프를 GraphViz 형식으로 출력합니다. 엔딩은 이중 원, 막다른 길은 빨간색입니다 |
 | `lsp` | 편집기 확장이 실행하는 언어 서버입니다 |
@@ -109,7 +109,7 @@ bool 떠남[동료] = false;                      // 상수마다 bool 하나, [
 start 메가톤;                                 // 메인 플레이의 첫 스테이지
 
 stage 메가톤 {
-    rule 약탈 limit 3 weight 2 { 캡 += 3; }     // 최대 3번, `run`에서 두 배로 자주 고름
+    rule 약탈 limit 3 { 캡 += 3; }              // 최대 3번
     rule 돕기(동료 x) when !떠남[x] && 호감[x] < 2 { 호감[x] += 1; }
 
     rule 내보내기(동료 x, 동료 y) limit 1 when x != y && 친함(y) && !떠남[x] {
@@ -169,7 +169,7 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 | | 스테이지 안 | `rule` |
 | | 검사 | `assert` |
 | 한정자 | 선언 앞 | `export`, `const`, `clamp`, `fallback`, `optional` |
-| 절 | 규칙이나 엔딩의 이름 뒤 | `when`, `limit`, `weight` |
+| 절 | 규칙이나 엔딩의 이름 뒤 | `when`, `limit` |
 | 문장 | 변경 | `x = ...;`, `x += ...;` 등, `stage = ...;` |
 | | 흐름 | `if`, `else`, `foreach`, `return` |
 | | 블록 안의 선언 | `const` |
@@ -215,7 +215,6 @@ enum 이름으로는 타입 자리에 오는 `bool`, `int`, `clamp`, `const`를 
 | `fallback` | `rule` 앞 | 같은 스테이지의 일반 규칙이 하나도 적용되지 않을 때만 발동합니다 |
 | `optional` | `rule` 앞 | 받거나 거절할 수 있는 선택지. 한 번만 결정합니다 |
 | `limit` | 규칙 머리 | 최대 N번까지만 발동합니다 |
-| `weight` | 규칙 머리 | `run`이 이 규칙을 고를 가능성 (기본 1) |
 | `when` | 규칙 머리, 엔딩 | 규칙이 발동하거나 엔딩이 맞는 조건 |
 | `clamp` | 선언, `int` 앞 | 범위를 넘으면 오류 대신 경계에서 멈춥니다 |
 | `true`, `false` | `bool` 값 | bool의 두 값 |
@@ -258,7 +257,7 @@ entry       = "[" path { "," path } "]" "=" expression ;
 parameters  = "(" parameter { "," parameter } ")" ;
 parameter   = type name ;    (* "bool"과 "int"는 함수에만 *)
 rule        = [ "fallback" | "optional" ] "rule" name [ parameters ]
-              { "limit" expression | "weight" expression } [ "when" expression ] block ;    (* 각각 한 번까지 *)
+              [ "limit" expression ] [ "when" expression ] block ;
 
 block       = "{" { statement } "}" ;
 statement   = "stage" "=" path ";"
@@ -302,7 +301,7 @@ path        = name { "." name } ;
 - `float`, `++`, `--`, `?:`, `switch`는 없습니다. 비율은 `int[0, 100] 확률 = 50;`처럼 씁니다.
 - 이름에는 한글을 포함한 유니코드 식별자를 쓸 수 있습니다.
 
-범위의 경계, `limit`, `weight`, 시작값, 블록 밖의 `const`는 플레이 전에 정해지므로 변수를 읽을 수 없습니다.
+범위의 경계, `limit`, 시작값, 블록 밖의 `const`는 플레이 전에 정해지므로 변수를 읽을 수 없습니다.
 
 ### 연산자
 

@@ -213,7 +213,6 @@ pub struct Rule {
     pub parameters: Vec<Parameter>,
     // Fires at most this many times.
     pub limit: Option<usize>,
-    pub weight: Option<usize>,
     pub kind: RuleKind,
     pub condition: Option<usize>,
     pub statements: Vec<usize>,

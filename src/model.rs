@@ -290,7 +290,6 @@ pub struct Rule {
     // The counter of its `limit` and the most it may reach; the rule applies only below that.
     pub limit: Option<(usize, i64)>,
     pub changes: Vec<Change>,
-    pub weight: u32,
     // The choice that turns an optional rule down, which does not count as firing.
     pub declines: bool,
     // Its place in `Model::watched`, if an assert asks whether this instance fires.
