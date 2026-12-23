@@ -387,6 +387,7 @@ Plays from a checkpoint are searched for dead ends, loops and range errors. Thei
 
 - It starts without the counters of `limit`, and brings back the ones that matter (counterexample-guided abstraction refinement).
 - It forgets a variable once nothing later can read it.
+- It settles beforehand what never changes: such conditions and variables, and rules that can never apply.
 
 ## Performance
 
@@ -394,11 +395,11 @@ Times of `tapestry check` for stories of 10^5, 10^6 and 10^7 states.
 
 | Threads \ states | 100,000 | 1,000,000 | 10,000,000 |
 | ---: | ---: | ---: | ---: |
-| 1 | 0.05 s | 0.75 s | 10.78 s |
-| 2 | 0.06 s | 0.51 s | 6.71 s |
-| 4 | 0.06 s | 0.40 s | 4.60 s |
-| 8 | 0.07 s | 0.31 s | 3.22 s |
-| 16 | 0.07 s | 0.33 s | 2.83 s |
+| 1 | 0.06 s | 0.77 s | 11.05 s |
+| 2 | 0.05 s | 0.48 s | 6.97 s |
+| 4 | 0.05 s | 0.37 s | 4.52 s |
+| 8 | 0.06 s | 0.34 s | 3.72 s |
+| 16 | 0.07 s | 0.33 s | 3.06 s |
 | Peak memory, any number of threads | 15 MB | 91 MB | 569 MB |
 
 - PC: Windows 11, Ryzen 7 5800H (8 cores, 16 threads), 32 GB of memory
