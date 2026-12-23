@@ -571,6 +571,88 @@ fn what_a_const_or_a_function_gives_is_an_argument_too() {
 }
 
 #[test]
+fn single_instances_start_with_a_value_of_their_own() {
+    let story = |declarations: &str| {
+        format!(
+            "enum 동료 {{ 도그미트, 포크스, 카론 }}
+            enum 장소 {{ 메가톤, 리벳_시티 }}
+            {declarations}
+            start 황무지;
+            stage 황무지 {{ rule 돕기(동료 x) when 호감[x] < 3 {{ 호감[x] += 1; }} }}
+            ending 끝 when all(동료 x) (호감[x] == 3);"
+        )
+    };
+    let plain = "int[0, 3] 호감[동료] = { [포크스] = 3, [도그미트] = 1, [카론] = 0, };
+        bool 들름[동료, 장소] = { [도그미트, 메가톤] = false, [도그미트, 리벳_시티] = true, [포크스, 메가톤] = false, [포크스, 리벳_시티] = false, [카론, 메가톤] = false, [카론, 리벳_시티] = false };
+        동료 짝[동료] = { [도그미트] = 포크스, [포크스] = 도그미트, [카론] = 도그미트 };
+        assert 시작 sometimes(호감[도그미트] == 1 && 호감[포크스] == 3 && 호감[카론] == 0 && 들름[도그미트, 리벳_시티] && !들름[포크스, 리벳_시티] && 짝[도그미트] == 포크스 && 짝[카론] == 도그미트);";
+    let (diagnostics, summary) = run(&story(plain));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    // 도그미트 goes from 1 to 3 and 카론 from 0 to 3.
+    assert_eq!(summary.unwrap().states, 12);
+    for (declarations, wanted) in [
+        ("int[0, 3] 호감[동료] = { [도그미트] = 0, [포크스] = 4, [카론] = 0 };", "start value of `호감` is outside [0, 3]"),
+        ("int[0, 3] 호감[동료] = { [메가톤] = 1 };", "`메가톤` is not a `동료`"),
+        ("int[0, 3] 호감[동료] = { [없음] = 1 };", "unknown constant `없음`"),
+        ("int[0, 3] 호감[동료] = { [포크스, 메가톤] = 1 };", "an entry of `호감` takes 1 constant(s), got 2"),
+        ("int[0, 3] 호감[동료] = { [포크스] = 1, [포크스] = 2 };", "an entry of `호감` is given twice"),
+        ("int[0, 3] 호감[동료] = { [도그미트] = 0, [포크스] = true, [카론] = 0 };", "`true` is a bool, not an int"),
+        ("int[0, 3] 호감[동료] = 0; int[0, 3] 캡 = { [포크스] = 1 };", "`캡` has no index, so it takes one value"),
+        ("int[0, 3] 호감[동료] = { [포크스] = 1 };", "`호감` has no value for `[도그미트]`, `[카론]`"),
+        ("int[0, 3] 호감[동료] = 0; bool 들름[동료, 동료] = { [도그미트, 카론] = true };", "`들름` has no value for `[도그미트, 도그미트]`, `[도그미트, 포크스]`, `[포크스, 도그미트]`, `[포크스, 포크스]`, `[포크스, 카론]`, 3 more"),
+        ("int[0, 3] 호감[동료] = 0; int[0, 3] 캡[동료] = { };", "expected `[`, found `}`"),
+    ] {
+        assert_eq!(messages(&story(declarations)), [wanted], "{declarations}");
+    }
+}
+
+#[test]
+fn a_const_with_an_index_is_a_table() {
+    let story = |more: &str| {
+        format!(
+            "enum 상점 {{ 고물상, 술집, 병원 }}
+            enum 등급 {{ 싼, 비싼 }}
+            const int 기본 = 3;
+            const int 술값 = 기본 + 2;
+            const int 값[상점] = {{ [고물상] = 기본, [술집] = 술값, [병원] = 술값 * 2 }};
+            const bool 밤에_엶[상점] = {{ [고물상] = false, [술집] = true, [병원] = false }};
+            const 등급 가격대[상점] = {{ [고물상] = 싼, [술집] = 싼, [병원] = 비싼 }};
+            상점 여기 = 고물상;
+            int[0, 20] 캡 = 20;
+            {more}
+            start 메가톤;
+            stage 메가톤 {{
+                rule 이동(상점 x) limit 1 when 여기 != x {{ 여기 = x; }}
+                rule 사기 limit 1 when 캡 >= 값[여기] {{ 캡 -= 값[여기]; }}
+            }}
+            ending 끝 when 밤에_엶[여기] || 가격대[여기] == 비싼 {{ print($\"{{값[여기]}} {{가격대[여기]}}\"); }}
+            ending 그_외;
+            assert 표 always(값[고물상] == 3 && 값[술집] == 5 && 값[병원] == 10 && 밤에_엶[술집] && !밤에_엶[병원] && 가격대[고물상] == 싼);
+            assert 남는_돈 always(캡 == 20 || 캡 == 17 || 캡 == 15 || 캡 == 10);"
+        )
+    };
+    let (diagnostics, summary) = run(&story(""));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let summary = summary.unwrap();
+    assert_eq!(summary.reached, ["끝", "그_외"]);
+    assert_eq!(summary.prints[0], ["[5, 10] {싼, 비싼}"]);
+    for (more, wanted) in [
+        ("bool 틀림() { return 값 > 1; }", "`값` is a const; index it with `[ ]`"),
+        ("bool 틀림() { return 기본[술집] > 1; }", "`기본` is a const; write it without brackets"),
+        ("bool 틀림() { return 값[싼] > 1; }", "`싼` is not a `상점`"),
+        ("const int 틀림[상점] = 캡;", "expected a constant number"),
+        ("const int 틀림[상점] = { [고물상] = 0, [술집] = 캡, [병원] = 0 };", "expected a constant number"),
+        ("const int 틀림[상점] = { [고물상] = 0, [술집] = 틀림[병원], [병원] = 틀림[술집] };", "const `틀림` refers to itself"),
+        ("const int 틀림[없는] = 0;", "unknown enum `없는`"),
+    ] {
+        assert_eq!(messages(&story(more)), [wanted], "{more}");
+    }
+
+    let block = story("").replace("{ 캡 -= 값[여기]; }", "{ const int 틀림[상점] = 1; 캡 -= 값[여기]; }");
+    assert_eq!(messages(&block), ["a `const` in a block takes no index"]);
+}
+
+#[test]
 fn stuck_on_range_is_not_an_endless_loop() {
     let source = "
         int[0, 3] 방사능 = 2;

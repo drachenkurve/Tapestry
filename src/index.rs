@@ -1,6 +1,6 @@
 use crate::load::Loaded;
 use crate::names::{Names, Space, Symbol, SymbolKind};
-use crate::syntax::{ExpressionKind, ItemKind, Name, Parameter, Path, Piece, Reference, Span, Statement, Tree, TypeName, VariableKind};
+use crate::syntax::{Entry, ExpressionKind, ItemKind, Name, Parameter, Path, Piece, Reference, Span, Statement, Tree, TypeName, VariableKind, values_of};
 
 #[derive(Debug)]
 pub struct Occurrence {
@@ -67,6 +67,13 @@ impl Index {
         self.found(&path.name, symbol);
     }
 
+    // The constants that the entries of an indexed declaration name.
+    fn entries(&mut self, entries: &[Entry]) {
+        for constant in entries.iter().flat_map(|entry| &entry.indices) {
+            self.mention(constant, &[Space::Constant]);
+        }
+    }
+
     fn found_module(&mut self, around: &[Name]) {
         if let Some(last) = around.last() {
             let symbol = self.names.module_symbol(around);
@@ -115,9 +122,18 @@ impl Index {
                     VariableKind::Bool => {}
                 }
 
-                self.visit(tree, [Visit::Expression(declaration.initial)]);
+                self.entries(&declaration.entries);
+                self.visit(tree, values_of(declaration.initial, &declaration.entries).map(Visit::Expression));
             }
-            ItemKind::Const(declaration) => self.visit(tree, type_of(&declaration.type_name).chain([Visit::Expression(declaration.body)])),
+            ItemKind::Const(declaration) => {
+                for index in &declaration.indices {
+                    self.mention(index, &[Space::Type]);
+                }
+
+                self.entries(&declaration.entries);
+                let values = values_of(declaration.body, &declaration.entries).map(Visit::Expression);
+                self.visit(tree, type_of(&declaration.type_name).chain(values));
+            }
             ItemKind::Function(declaration) => self.visit(tree, type_of(&declaration.type_name).chain(parameters(&declaration.parameters)).chain(statements(&declaration.statements))),
             ItemKind::Start(path) => self.mention(path, &[Space::Stage]),
             ItemKind::Stage(_, rules) => {

@@ -9,8 +9,8 @@ use crate::load::Loaded;
 use crate::model::{Assert, Change, Check, Checkpoint, Code, Ending, Model, Op, Part, Places, Reason, Rule, Schema, Stage, State, ValueKind, Variable, clamp, combine, run};
 use crate::names::{Names, Space, SymbolKind, duplicate};
 use crate::syntax::{
-    Arithmetic, Brackets, ConstDeclaration, ExpressionKind, Fold, FunctionDeclaration, ItemKind, Name, Operator, Parameter, Path, Piece, Reference, Rule as WrittenRule, RuleKind, Span,
-    Statement, Tree, TypeName, VariableDeclaration, VariableKind,
+    Arithmetic, Brackets, ConstDeclaration, Entry, ExpressionKind, Fold, FunctionDeclaration, ItemKind, Name, Operator, Parameter, Path, Piece, Reference, Rule as WrittenRule, RuleKind, Span,
+    Statement, Tree, TypeName, VariableDeclaration, VariableKind, values_of,
 };
 
 // About how many bytes a step of an expression, and a rule instance or variable with its names and lists, take.
@@ -18,6 +18,9 @@ const STEP: usize = 32;
 const INSTANCE: usize = 512;
 // Stands for a value that is only known where a function is called, while the function is looked through on its own.
 const UNKNOWN: u32 = u32::MAX;
+
+// How many instances without a value an error names.
+const MISSING_SHOWN: usize = 5;
 
 // Grounded asserts plus the state conditions their `always` and `sometimes` refer to.
 #[derive(Default)]
@@ -147,9 +150,9 @@ impl<'a> Definition<'a> {
         }
     }
 
-    fn body(self, tree: &'a Tree) -> &'a Span {
+    fn body(self) -> &'a Span {
         match self {
-            Definition::Const(declaration) => &tree.expressions[declaration.body].span,
+            Definition::Const(declaration) => &declaration.whole,
             Definition::Function(declaration) => &declaration.block,
         }
     }
@@ -231,6 +234,12 @@ struct Declaration {
     kind: ValueKind,
 }
 
+// A const with a value for each constant: the enums of its indices, and the instances whose value is written on its own.
+struct Table {
+    indices: Vec<usize>,
+    entries: HashMap<Vec<usize>, usize>,
+}
+
 struct SchemaEntry<'a> {
     stage: usize,
     written: &'a WrittenRule,
@@ -252,6 +261,7 @@ struct Grounder<'a> {
     constant_index: HashMap<usize, usize>,
     declarations: HashMap<usize, Declaration>,
     definitions: HashMap<usize, Definition<'a>>,
+    tables: HashMap<usize, Table>,
     // Those without parameters that came out as one constant, a bool as 0 or 1.
     constant_values: HashMap<(usize, Vec<usize>), i64>,
     variables: Vec<Variable>,
@@ -299,6 +309,7 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
         constant_index: HashMap::new(),
         declarations: HashMap::new(),
         definitions: HashMap::new(),
+        tables: HashMap::new(),
         constant_values: HashMap::new(),
         variables: Vec::new(),
         locals: Vec::new(),
@@ -327,6 +338,14 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
             && let Some(symbol) = names.declared(definition.name())
         {
             g.definitions.insert(symbol, definition);
+        }
+    }
+
+    for item in loaded.items() {
+        if let ItemKind::Const(declaration) = &item.kind
+            && !declaration.indices.is_empty()
+        {
+            g.declare_table(declaration);
         }
     }
 
@@ -480,7 +499,7 @@ impl<'a> Grounder<'a> {
 
     // Reports each const or function that needs its own value, and forgets it, so that nothing goes around in a circle.
     fn drop_circles(&mut self, loaded: &'a Loaded, index: &Index) {
-        let uses = |definition: Definition<'a>| index.within(definition.body(self.tree)).iter().filter(|o| self.definitions.contains_key(&o.symbol));
+        let uses = |definition: Definition<'a>| index.within(definition.body()).iter().filter(|o| self.definitions.contains_key(&o.symbol));
         // Whether each one met so far is still on the way from the first one.
         let mut open: HashMap<usize, bool> = HashMap::new();
         let mut circles = Vec::new();
@@ -551,18 +570,89 @@ impl<'a> Grounder<'a> {
             }
         };
 
-        let initial = self.constant(declaration.initial, kind).unwrap_or(min);
-        if (initial < min || initial > max) && min <= max {
-            let span = self.tree.expressions[declaration.initial].span.clone();
-            self.errors.push(Diagnostic::error(format!("start value of `{}` is outside [{min}, {max}]", name.text), span, "out of range"));
-        }
+        let start = |g: &mut Self, value: usize| {
+            let initial = g.constant(value, kind).unwrap_or(min);
+            if (initial < min || initial > max) && min <= max {
+                let span = g.tree.expressions[value].span.clone();
+                g.errors.push(Diagnostic::error(format!("start value of `{}` is outside [{min}, {max}]", name.text), span, "out of range"));
+            }
 
+            initial
+        };
+        let initial = if declaration.entries.is_empty() { start(self, declaration.initial) } else { min };
+        // An index of an unknown enum was reported, and its entries mean nothing.
+        let written = if indices.len() == declaration.indices.len() { self.entries(&declaration.entries, &indices, name) } else { HashMap::new() };
+        let own: HashMap<Vec<usize>, i64> = written.into_iter().map(|(constants, value)| (constants, start(self, value))).collect();
         self.declarations.insert(symbol, Declaration { base: self.variables.len(), indices: indices.clone(), kind });
         let label = self.names.label(symbol);
         for arguments in self.combinations(&indices) {
             let instance = self.instance_name(&label, &arguments, "[]");
+            let initial = own.get(&arguments).copied().unwrap_or(initial);
             self.variables.push(Variable { name: instance, kind, hidden: false, min, max, initial, clamp, declaration: name.span.clone() });
         }
+    }
+
+    // The entries of a const with an index, by the constants they name.
+    fn declare_table(&mut self, declaration: &'a ConstDeclaration) {
+        let name = &declaration.name;
+        self.at = name.span.clone();
+        let Some(symbol) = self.names.declared(name) else {
+            return;
+        };
+
+        let indices: Vec<usize> = declaration.indices.iter().filter_map(|path| self.enumeration_of(path)).collect();
+        if indices.len() == declaration.indices.len() {
+            let entries = self.entries(&declaration.entries, &indices, name);
+            self.tables.insert(symbol, Table { indices, entries });
+        }
+    }
+
+    // The constants each entry names, with its value; a mistake in an entry is reported and the entry left out.
+    // Entries have to name every instance.
+    fn entries(&mut self, written: &[Entry], indices: &[usize], name: &Name) -> HashMap<Vec<usize>, usize> {
+        let (mistakes, declared) = (self.errors.len(), name);
+        let name = &declared.text;
+        let mut entries = HashMap::new();
+        for entry in written {
+            if entry.indices.len() != indices.len() {
+                let message = format!("an entry of `{name}` takes {} constant(s), got {}", indices.len(), entry.indices.len());
+                self.errors.push(Diagnostic::error(message, entry.span.clone(), "wrong number of constants"));
+                continue;
+            }
+
+            let constants: Option<Vec<usize>> = entry.indices.iter().zip(indices).map(|(path, &enumeration)| self.constant_of(path, enumeration)).collect();
+            if let Some(constants) = constants
+                && entries.insert(constants, entry.value).is_some()
+            {
+                self.errors.push(Diagnostic::error(format!("an entry of `{name}` is given twice"), entry.span.clone(), "second entry"));
+            }
+        }
+
+        let all = indices.iter().fold(1usize, |all, &e| all.saturating_mul(self.enumerations[e].constants.len()));
+        if !written.is_empty() && self.errors.len() == mistakes && entries.len() < all {
+            let missing: Vec<Vec<usize>> = self.combinations(indices).into_iter().filter(|constants| !entries.contains_key(constants)).collect();
+            let mut shown: Vec<String> = missing.iter().take(MISSING_SHOWN).map(|constants| format!("`{}`", self.instance_name("", constants, "[]"))).collect();
+            if missing.len() > MISSING_SHOWN {
+                shown.push(format!("{} more", missing.len() - MISSING_SHOWN));
+            }
+
+            let message = format!("`{name}` has no value for {}", shown.join(", "));
+            self.errors.push(Diagnostic::error(message, declared.span.clone(), "not every constant has a value").note("`{ }` gives each constant a value; one value for all of them is written without it, as in `= 0`"));
+        }
+
+        entries
+    }
+
+    // The constant of this enum that a path names.
+    fn constant_of(&mut self, path: &Path, enumeration: usize) -> Option<usize> {
+        let symbol = self.known(self.names.find(path, &[Space::Constant], "constant"))?;
+        let constant = *self.constant_index.get(&symbol)?;
+        if self.constants[constant].enumeration != enumeration {
+            self.errors.push(self.not_a(&path.name.text, &path.name.span, enumeration));
+            return None;
+        }
+
+        Some(constant)
     }
 
     fn enumeration_of(&mut self, path: &Path) -> Option<usize> {
@@ -773,15 +863,30 @@ impl<'a> Grounder<'a> {
 
         match self.names.symbols[symbol].kind {
             kind @ (SymbolKind::Const | SymbolKind::Function) => {
-                let (what, wanted, how) = if kind == SymbolKind::Function { ("function", Brackets::Round, "call it with `( )`") } else { ("const", Brackets::None, "write it without brackets") };
+                // One that refers to itself was reported.
+                let definition = *self.definitions.get(&symbol)?;
+                let table = if let Definition::Const(declaration) = definition { Some(declaration).filter(|declaration| !declaration.indices.is_empty()) } else { None };
+                let (what, wanted, how) = match (kind, table) {
+                    (SymbolKind::Function, _) => ("function", Brackets::Round, "call it with `( )`"),
+                    (_, Some(_)) => ("const", Brackets::Square, "index it with `[ ]`"),
+                    _ => ("const", Brackets::None, "write it without brackets"),
+                };
                 if reference.brackets != wanted {
                     self.errors.push(Diagnostic::error(format!("`{n}` is a {what}; {how}"), span.clone(), what));
                     return None;
                 }
 
-                // One that refers to itself was reported.
-                let definition = *self.definitions.get(&symbol)?;
                 let gives = self.result_kind(definition.type_name())?;
+                if let Some(declaration) = table {
+                    // The value that is written for these constants, or the one for all of them.
+                    let indices = self.tables.get(&symbol)?.indices.clone();
+                    let chosen = self.arguments(reference, &indices, bindings)?;
+                    let ways = self.ways(&chosen, &indices);
+                    let entries = &self.tables.get(&symbol)?.entries;
+                    let alternatives = ways.into_iter().map(|(constants, guards)| (guards, Found::Written(entries.get(&constants).copied().unwrap_or(declaration.body), gives, Bindings::default())));
+                    return one_of(alternatives.collect(), bindings);
+                }
+
                 let types = self.parameter_types(definition.parameters())?;
                 if !self.count_arguments(reference, types.len()) {
                     return None;
@@ -1533,9 +1638,11 @@ impl<'a> Grounder<'a> {
             self.at = definition.name().span.clone();
             let Definition::Function(declaration) = definition else {
                 if let (Definition::Const(declaration), Some(kind)) = (definition, self.result_kind(definition.type_name())) {
-                    self.fixed = Some(self.span(declaration.body).clone());
-                    self.typed(declaration.body, kind, &Bindings::default());
-                    self.fixed = None;
+                    for value in values_of(declaration.body, &declaration.entries) {
+                        self.fixed = Some(self.span(value).clone());
+                        self.typed(value, kind, &Bindings::default());
+                        self.fixed = None;
+                    }
                 }
 
                 continue;

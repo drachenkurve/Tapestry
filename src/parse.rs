@@ -1,7 +1,7 @@
 use crate::diagnostic::Diagnostic;
 use crate::lexer::{CLOSE_TEXT, OPEN_TEXT, Token, TokenKind, describe};
 use crate::syntax::{
-    Arithmetic, Brackets, ConstDeclaration, Expression, ExpressionKind, Fold, FunctionDeclaration, Item, ItemKind, MATH, Name, Operator, Parameter, Path, Piece,
+    Arithmetic, Brackets, ConstDeclaration, Entry, Expression, ExpressionKind, Fold, FunctionDeclaration, Item, ItemKind, MATH, Name, Operator, Parameter, Path, Piece,
     Reference, Rule, RuleKind, STAGE, Span, Statement, Tree, TypeName, VariableDeclaration, VariableKind,
 };
 
@@ -296,10 +296,15 @@ impl Parser<'_> {
         self.expect_symbol(";")
     }
 
-    // `= value`, required on every variable and const.
-    fn initializer(&mut self, name: &Name, example: &str) -> Result<usize, Diagnostic> {
+    // `= value` or `= { [constant] = value, ... }`, required on every variable and const: the first value, and the entries.
+    fn initializer(&mut self, name: &Name, indexed: bool, example: &str) -> Result<(usize, Vec<Entry>), Diagnostic> {
         if self.eat_symbol("=") {
-            return self.expression();
+            if !self.is_symbol("{") {
+                return Ok((self.expression()?, Vec::new()));
+            }
+
+            let entries = self.entries(name, indexed)?;
+            return Ok((entries[0].value, entries));
         }
 
         Err(Diagnostic::error(format!("start value of `{}` is required", name.text), self.span(), "expected `=` here").note(format!("for example `{example}`")))
@@ -459,9 +464,9 @@ impl Parser<'_> {
             VariableKind::Enum(type_name) => format!("{} {} = <constant>;", type_name.name.text, name.text),
         };
 
-        let initial = self.initializer(&name, &example)?;
+        let (initial, entries) = self.initializer(&name, !indices.is_empty(), &example)?;
         self.semicolon()?;
-        Ok(ItemKind::Variable(VariableDeclaration { name, indices, kind, initial }))
+        Ok(ItemKind::Variable(VariableDeclaration { name, indices, kind, initial, entries }))
     }
 
     // `bool name(T x) { statements }`, after its type.
@@ -517,10 +522,36 @@ impl Parser<'_> {
             return Err(Diagnostic::error("a `const` takes no parameters", self.span(), "here").note(format!("write a function outside the stages: `{word} {}(...) {{ return ...; }}`", name.text)));
         }
 
+        let indices = if self.eat_symbol("[") { self.list("]", Self::path)? } else { Vec::new() };
         let example = format!("const {word} {} = {value};", name.text);
-        let body = self.initializer(&name, &example)?;
+        let (body, entries) = self.initializer(&name, !indices.is_empty(), &example)?;
+        let whole = self.tree.expressions[body].span.start..self.previous_end();
         self.semicolon()?;
-        Ok(ConstDeclaration { name, type_name, body })
+        Ok(ConstDeclaration { name, type_name, indices, body, entries, whole })
+    }
+
+    // `{ [도그미트] = 2, [포크스] = 0 }`: a value for each instance, at least one.
+    fn entries(&mut self, name: &Name, indexed: bool) -> Result<Vec<Entry>, Diagnostic> {
+        if !indexed {
+            return Err(Diagnostic::error(format!("`{}` has no index, so it takes one value", name.text), self.span(), "here").note(format!("declare one value for each constant of an enum: `{}[<enum>]`", name.text)));
+        }
+
+        self.expect_symbol("{")?;
+        let mut entries = Vec::new();
+        while entries.is_empty() || !self.eat_symbol("}") {
+            let start = self.span().start;
+            self.expect_symbol("[")?;
+            let indices = self.list("]", Self::path)?;
+            self.expect_symbol("=")?;
+            let value = self.expression()?;
+            entries.push(Entry { indices, value, span: start..self.previous_end() });
+            if !self.eat_symbol(",") {
+                self.expect_symbol("}")?;
+                break;
+            }
+        }
+
+        Ok(entries)
     }
 
     // `rule name(T x) limit N weight N when condition { statements }`.
@@ -639,7 +670,12 @@ impl Parser<'_> {
         }
 
         if self.eat_keyword("const") {
-            return Ok(Statement::Local(self.constant()?));
+            let declaration = self.constant()?;
+            if !declaration.indices.is_empty() {
+                return Err(Diagnostic::error("a `const` in a block takes no index", declaration.name.span, "here").note("declare the table outside the stages"));
+            }
+
+            return Ok(Statement::Local(declaration));
         }
 
         if self.eat_keyword("return") {

@@ -228,13 +228,31 @@ pub enum VariableKind {
     Enum(Path),
 }
 
+// `[도그미트] = 2`: the value of one instance of an indexed declaration, in `{ }`.
+#[derive(Debug, Clone)]
+pub struct Entry {
+    // The constant for each index.
+    pub indices: Vec<Path>,
+    pub value: usize,
+    pub span: Span,
+}
+
+// Every value of a declaration: the one it has, or those of its entries.
+pub fn values_of(one: usize, entries: &[Entry]) -> impl Iterator<Item = usize> {
+    let one = entries.is_empty().then_some(one);
+    one.into_iter().chain(entries.iter().map(|entry| entry.value))
+}
+
 // `bool 떠남[동료] = false;`, `clamp int[0, 30] 캡 = 5;` or `동료 동행 = 도그미트;`.
 #[derive(Debug, Clone)]
 pub struct VariableDeclaration {
     pub name: Name,
     pub indices: Vec<Path>,
     pub kind: VariableKind,
+    // The one start value, or the first of the entries.
     pub initial: usize,
+    // A value for each instance, if they are written one by one.
+    pub entries: Vec<Entry>,
 }
 
 // The type that a const or a function is declared with.
@@ -245,12 +263,17 @@ pub enum TypeName {
     Enum(Path),
 }
 
-// `const int 월세 = 3;`.
+// `const int 월세 = 3;`, or with an index a table: `const int 값[상점] = { [고물상] = 3, [술집] = 5 };`.
 #[derive(Debug, Clone)]
 pub struct ConstDeclaration {
     pub name: Name,
     pub type_name: TypeName,
+    pub indices: Vec<Path>,
+    // The one value, or the first of the entries.
     pub body: usize,
+    pub entries: Vec<Entry>,
+    // From its first value to the end of the last.
+    pub whole: Span,
 }
 
 // `bool 친함(동료 x) { return 호감[x] >= 2; }`: worked out at every call.
