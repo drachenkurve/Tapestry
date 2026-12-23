@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use crate::memory;
@@ -86,36 +88,177 @@ const SMALL: usize = 1 << 30;
 const TOGETHER: usize = 16;
 // Fewer states than this are not worth a thread.
 const SHARE: usize = if cfg!(test) { 4 } else { 512 };
+// How many pieces of a batch there are for each thread: with 4 a search took 3 to 18% less time than with 1, and 8 was no better.
+const PIECES: usize = 4;
 
 pub fn default_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
+// Items that threads take one by one, each by the next number, with no lock between them.
+struct Taken<'a, T, W> {
+    next: AtomicUsize,
+    first: *mut T,
+    count: usize,
+    work: &'a W,
+}
+
+// SAFETY: every number is given out once, so no two threads have the same item.
+unsafe impl<T: Send, W: Sync> Sync for Taken<'_, T, W> {}
+
+impl<'a, T: Send, W: Fn(usize, &mut T) + Sync> Taken<'a, T, W> {
+    fn new(items: &'a mut [T], work: &'a W) -> Self {
+        Taken { next: AtomicUsize::new(0), first: items.as_mut_ptr(), count: items.len(), work }
+    }
+
+    // Works on the items that are left, until none is.
+    fn run(&self) {
+        loop {
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            if i >= self.count {
+                break;
+            }
+
+            // SAFETY: `i` is below the length, and only this thread got it.
+            (self.work)(i, unsafe { &mut *self.first.add(i) });
+        }
+    }
+}
+
 // Runs `work` on every item, on as many threads as there are items; if the system gives fewer, those do the rest too.
 pub fn on_threads<T: Send>(items: &mut [T], work: impl Fn(usize, &mut T) + Sync) {
     let threads = items.len();
-    let queue = Mutex::new(items.iter_mut().enumerate());
-    let run = || {
-        loop {
-            // Taken in a statement of its own, so the lock is free again before the work starts.
-            let next = queue.lock().expect("nothing panics while it holds the queue").next();
-            let Some((i, item)) = next else {
-                break;
-            };
-
-            work(i, item);
-        }
-    };
-
+    let taken = Taken::new(items, &work);
     std::thread::scope(|scope| {
         for _ in 1..threads {
-            if std::thread::Builder::new().spawn_scoped(scope, run).is_err() {
+            if std::thread::Builder::new().spawn_scoped(scope, || taken.run()).is_err() {
                 break;
             }
         }
 
-        run();
+        taken.run();
     });
+}
+
+type Job<'a> = &'a (dyn Fn() + Sync);
+
+// Threads that stay for a whole search and do one job after another, with no lock between them.
+// Making threads for every step of a batch would take as long as a small batch itself.
+struct Crew {
+    // The job of the round, as a pointer of one word.
+    job: AtomicPtr<Job<'static>>,
+    // The number of the round, and in its low bits how many of the workers it is for.
+    round: AtomicU64,
+    // The workers that are not done with the round.
+    left: AtomicUsize,
+    quit: AtomicBool,
+    // Whether a worker panicked in a job.
+    failed: AtomicBool,
+    caller: Thread,
+    workers: OnceLock<Vec<Thread>>,
+}
+
+// A waiting thread looks this many times before it sleeps: the steps of a batch follow each other at once.
+// With 20,000 a search on every processor took 6% longer, and with 200,000 up to twice as long.
+const LOOKS: u32 = 2_000;
+// The low bits of a round hold a number of workers.
+const WORKERS: u64 = 1 << 16;
+
+// Stops the workers when the search ends, also by a panic.
+struct Dismiss<'a>(&'a Crew);
+
+impl Drop for Dismiss<'_> {
+    fn drop(&mut self) {
+        self.0.quit.store(true, Ordering::Release);
+        self.0.workers().iter().for_each(Thread::unpark);
+    }
+}
+
+impl Crew {
+    fn new() -> Self {
+        Crew {
+            job: AtomicPtr::new(std::ptr::null_mut()),
+            round: AtomicU64::new(0),
+            left: AtomicUsize::new(0),
+            quit: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            caller: std::thread::current(),
+            workers: OnceLock::new(),
+        }
+    }
+
+    fn workers(&self) -> &[Thread] {
+        self.workers.get().map_or(&[], Vec::as_slice)
+    }
+
+    // Waits until `done` holds: looking first, because the wait is mostly short, then asleep until another thread wakes it.
+    fn wait(done: impl Fn() -> bool) {
+        let mut looks = 0;
+        while !done() {
+            if looks < LOOKS {
+                looks += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::park();
+            }
+        }
+    }
+
+    // What the worker with this number does until the search ends.
+    fn work(&self, number: u64) {
+        let mut seen = 0;
+        loop {
+            Self::wait(|| self.round.load(Ordering::Acquire) != seen || self.quit.load(Ordering::Acquire));
+            let round = self.round.load(Ordering::Acquire);
+            if round == seen {
+                return;
+            }
+
+            seen = round;
+            if number >= round % WORKERS {
+                continue;
+            }
+
+            // SAFETY: `run` keeps the job alive until every worker of the round is done with it.
+            let job: Job = unsafe { *self.job.load(Ordering::Acquire) };
+            if catch_unwind(AssertUnwindSafe(job)).is_err() {
+                self.failed.store(true, Ordering::Release);
+            }
+
+            if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.caller.unpark();
+            }
+        }
+    }
+
+    // Runs `job` on this thread and on that many workers, and comes back when all are done.
+    fn run(&self, workers: usize, job: Job) {
+        let woken = &self.workers()[..workers];
+        // SAFETY: only the lifetime changes, and no worker has the job any more when this returns.
+        let kept = unsafe { std::mem::transmute::<Job<'_>, Job<'static>>(job) };
+        self.left.store(woken.len(), Ordering::Release);
+        self.job.store(std::ptr::from_ref(&kept).cast_mut(), Ordering::Release);
+        self.round.store((self.round.load(Ordering::Relaxed) / WORKERS + 1) * WORKERS + woken.len() as u64, Ordering::Release);
+        woken.iter().for_each(Thread::unpark);
+        let own = catch_unwind(AssertUnwindSafe(job));
+        Self::wait(|| self.left.load(Ordering::Acquire) == 0);
+        if let Err(panic) = own {
+            resume_unwind(panic);
+        }
+
+        assert!(!self.failed.load(Ordering::Acquire), "a search thread panicked");
+    }
+
+    // Runs `work` on every item; each thread takes the next one that is left, so none waits for a slower one.
+    fn each<T: Send>(&self, items: &mut [T], work: impl Fn(usize, &mut T) + Sync) {
+        let workers = self.workers().len().min(items.len().saturating_sub(1));
+        let taken = Taken::new(items, &work);
+        if workers == 0 {
+            return taken.run();
+        }
+
+        self.run(workers, &|| taken.run());
+    }
 }
 
 // Where a choice leads: to a state that had a number, or to one of the thread's finds.
@@ -168,6 +311,19 @@ impl Share {
 // States are taken in batches, and every step of a batch is shared between threads.
 // New states get their numbers in the order one thread would find them in, so the result does not depend on the threads.
 pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V) -> (Graph, V) {
+    let crew = Crew::new();
+    std::thread::scope(|scope| {
+        let crew = &crew;
+        let spawned = (0..(search.threads.max(1) as u64 - 1).min(WORKERS - 1)).filter_map(|number| std::thread::Builder::new().spawn_scoped(scope, move || crew.work(number)).ok());
+        crew.workers.get_or_init(|| spawned.map(|handle| handle.thread().clone()).collect());
+        let _dismiss = Dismiss(crew);
+        explore_with(model, search, visitor, crew)
+    })
+}
+
+fn explore_with<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V, crew: &Crew) -> (Graph, V) {
+    // More pieces than threads, so that a thread that is done takes another piece.
+    let pieces = if crew.workers().is_empty() { 1 } else { ((crew.workers().len() + 1) * PIECES).min(SHARDS) };
     let masked: Vec<usize> = (0..search.mask.len()).filter(|&v| search.mask[v]).collect();
     let real = Stored::new(masked.iter().map(|&v| (model.variables[v].min, model.variables[v].max)));
     let mut graph = Graph { states: States::new(model, search.mask), steps: Vec::new(), truncated: None, real, undecided: None, phases: Default::default() };
@@ -205,7 +361,7 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
             }
 
             let end = graph.states.len().min(head + batch);
-            let used = search.threads.max(1).min((end - head).div_ceil(SHARE));
+            let used = pieces.min((end - head).div_ceil(SHARE));
             let each = (end - head).div_ceil(used);
             if all_shares.len() < used {
                 all_shares.resize_with(used, Share::default);
@@ -218,7 +374,7 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
 
             head = end;
             let started = Instant::now();
-            on_threads(shares, |_, share| expand(model, search, &graph.states, &masked, &forget, &effects, share));
+            crew.each(shares, |_, share| expand(model, search, &graph.states, &masked, &forget, &effects, share));
             graph.phases[0] += started.elapsed();
 
             // Each shard settles on its own which finds are new; the first find in order wins.
@@ -226,7 +382,7 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
             let per_group = SHARDS.div_ceil(used);
             let (shards, reader) = graph.states.split();
             let mut groups: Vec<&mut [Shard]> = shards.chunks_mut(per_group).collect();
-            on_threads(&mut groups, |group, shards| {
+            crew.each(&mut groups, |group, shards| {
                 for (i, shard) in shards.iter_mut().enumerate() {
                     claim(shard, reader, shares, size, group * per_group + i);
                 }
@@ -234,7 +390,7 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
 
             graph.phases[1] += started.elapsed();
             let started = Instant::now();
-            on_threads(shares, |i, share| gather(model, &graph, &masked, &forget, i as u32, share));
+            crew.each(shares, |i, share| gather(model, &graph, &masked, &forget, i as u32, share));
             if let Some(at) = shares.iter().find_map(|share| share.undecided) {
                 graph.undecided = Some(at);
                 return (graph, visited);
@@ -264,7 +420,7 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
             let mut later: Vec<V> = (1..used).map(|_| visitor()).collect();
             let visitors = std::iter::once(&mut visited).chain(&mut later);
             let mut visits: Vec<(&mut [Shard], &mut V)> = visitors.map(|visitor| (groups.next().unwrap_or_default(), visitor)).collect();
-            on_threads(&mut visits, |i, (shards, visited)| {
+            crew.each(&mut visits, |i, (shards, visited)| {
                 shards.iter_mut().for_each(|shard| shard.number(number));
                 let share = &shares[i];
                 let (mut state, mut choices, mut from) = (State::new(), Vec::new(), 0);

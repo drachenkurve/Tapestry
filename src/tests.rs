@@ -415,6 +415,36 @@ fn the_hint_for_a_variable_nobody_reads_is_valid() {
     assert!(messages(&format!("{source} {example};")).is_empty(), "{example}");
 }
 
+// Whichever thread a visit panics on, the search ends with a panic and no thread is left waiting.
+#[test]
+fn a_panic_on_a_search_thread_ends_the_search() {
+    struct Fails(usize);
+
+    impl search::Visit for Fails {
+        fn visit(&mut self, at: usize, _: &model::State, _: &search::Choices, _: bool, _: bool) {
+            assert!(at != self.0, "as the test wants");
+        }
+
+        fn join(&mut self, _: Self) {}
+
+        fn edges(&self) -> usize {
+            0
+        }
+    }
+
+    let source = "int[0, 9] 캡 = 0; int[0, 9] 물 = 0; int[0, 9] 약 = 0; start 메가톤; stage 메가톤 { rule 줍기 when 캡 < 9 { 캡 += 1; } rule 긷기 when 물 < 9 { 물 += 1; } rule 사기 when 약 < 9 { 약 += 1; } } ending 끝;";
+    let model = model(source).1.unwrap();
+    let (mask, forgotten) = (vec![false; model.variables.len()], vec![store::Bits::default(); model.stages.len()]);
+    for at in [0, 1, 500, 999] {
+        let search = search::Search { mask: &mask, forgotten: &forgotten, limit: search::STATE_LIMIT, threads: 4, profile: false, stop: &|| false };
+        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| search::explore(&model, &search, || Fails(at)).0.states.len()));
+        assert!(found.is_err(), "state {at}: {found:?}");
+    }
+
+    let search = search::Search { mask: &mask, forgotten: &forgotten, limit: search::STATE_LIMIT, threads: 4, profile: false, stop: &|| false };
+    assert_eq!(search::explore(&model, &search, || Fails(usize::MAX)).0.states.len(), 1000);
+}
+
 #[test]
 fn stuck_on_range_is_not_an_endless_loop() {
     let source = "
