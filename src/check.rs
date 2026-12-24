@@ -3,6 +3,7 @@ use std::hash::Hasher;
 use std::time::{Duration, Instant};
 
 use crate::diagnostic::Diagnostic;
+use crate::memory;
 use crate::model::{Assert, Change, Check, Code, Fault, Goal, Model, Part, Rule, State, StepBuffers, ValueKind};
 use crate::profile::{self, Judged};
 use crate::report::Report;
@@ -595,11 +596,17 @@ fn undecided(model: &Model, mask: &[bool], owners: &[Option<usize>], state: &Sta
 
 // Judges the conditions that ask whether a play can still get somewhere, in every state from `start`.
 // False if the abstract search cannot tell.
-fn look_ahead(model: &Model, graph: &Graph, findings: &mut Findings, threads: usize) -> bool {
+// Also false once the search is called off.
+fn look_ahead(model: &Model, graph: &Graph, findings: &mut Findings, search: &Search) -> bool {
+    let threads = search.threads;
     let (count, states) = (findings.from_start, graph.states.len());
     let abstracted = findings.edges.to.iter().any(|to| to & SURE == 0);
     let mut ahead = Vec::with_capacity(model.ahead.len());
     for there in &findings.goals {
+        if (search.stop)(0) {
+            return false;
+        }
+
         let reaches = |only_sure: bool| {
             let mut goal = vec![false; states];
             there.iter().filter(|(_, sure)| *sure || !only_sure).for_each(|&(at, _)| goal[at] = true);
@@ -695,7 +702,21 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
     let mut ending_reads = Bits::new(model.variables.len());
     mark(model, model.endings.iter().map(|e| &e.condition), &mut ending_reads);
     let told_apart: Vec<usize> = ending_reads.iter().collect();
-    let (graph, mut findings) = explore(model, search, || Findings::new(model, &told_apart));
+    let (mut graph, mut findings) = explore(model, search, || Findings::new(model, &told_apart));
+    // What comes after the search takes long in a large one too, so it asks between its parts whether to go on.
+    // Whatever it gives back then is dropped: the caller asks too.
+    let called_off = || (search.stop)(0);
+    if called_off() {
+        return Err(Vec::new());
+    }
+
+    // Judging what is still reachable needs, for each goal, two flags per state, and the edges turned around.
+    let goals = model.ahead.len();
+    let after = graph.states.len() * (2 * goals + 24) + findings.edges.to.len() * 4;
+    if goals > 0 && graph.truncated.is_none() && memory::available() < after {
+        graph.truncated = Some(format!("memory ran short after {} states, before judging what is still reachable", graph.states.len()));
+    }
+
     let complete = graph.truncated.is_none() && graph.undecided.is_none();
     let endless_at = if complete { endless(&findings.edges, &findings.terminal) } else { Ok(None) };
 
@@ -713,7 +734,11 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
         return Err((0..mask.len()).filter(|&v| mask[v]).collect());
     }
 
-    if complete && !model.ahead.is_empty() && !look_ahead(model, &graph, &mut findings, search.threads) {
+    if called_off() {
+        return Err(Vec::new());
+    }
+
+    if complete && !model.ahead.is_empty() && !look_ahead(model, &graph, &mut findings, search) {
         return Err((0..mask.len()).filter(|&v| mask[v]).collect());
     }
 

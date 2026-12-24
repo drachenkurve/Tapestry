@@ -500,10 +500,10 @@ fn stop(graph: &Graph, search: &Search, all_real: bool, edges: usize) -> Option<
     }
 
     let states = graph.states.len();
-    // The packed state, its place in a table, the step to it, its masked counters and its edges.
+    // The packed state, its place in a table, the step to it, its masked counters and its edges, and the work of a batch.
     // Arrays double as they grow, so half as much again has to stay free.
     let real = if all_real { 0 } else { graph.real.size() };
-    let used = states * ((graph.states.size() + real) * 4 + 24) + edges * 4;
+    let used = states * ((graph.states.size() + real) * 4 + 24) + edges * 4 + graph.buffers;
     (used > SMALL && memory::available() < used / 2).then(|| format!("memory ran short after {states} states"))
 }
 
