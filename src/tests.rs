@@ -2627,6 +2627,8 @@ fn arguments_keep_their_failures_and_nest_deeply() {
 fn an_unread_argument_is_checked() {
     let source = "int 답(int 무시) { return 42; } start 메가톤; stage 메가톤 {} ending 끝 when 답(true) == 42;";
     assert_eq!(messages(source), ["`true` is a bool, not an int"]);
+    let inside = source.replace("답(true)", "답(true + 1)");
+    assert_eq!(messages(&inside), ["`true` is a bool, not an int"]);
 }
 
 // An ending that loses to different endings in different plays is not said to lose to one of them always.

@@ -1018,13 +1018,10 @@ impl<'a> Grounder<'a> {
                     return None;
                 }
 
-                // An argument for a parameter that the function never reads is checked here too.
+                // An argument for a parameter that the function never reads is checked here too, all through.
                 for (&argument, &wanted) in reference.arguments.iter().zip(&types) {
-                    if !matches!(wanted, ValueKind::Enum(_))
-                        && let Some(found) = self.kind(argument, bindings)
-                        && found != wanted
-                    {
-                        self.mismatch(found, wanted, argument);
+                    if !matches!(wanted, ValueKind::Enum(_)) {
+                        self.check_types(argument, wanted, bindings);
                     }
                 }
 
@@ -1183,6 +1180,72 @@ impl<'a> Grounder<'a> {
     }
 
     // Reports an expression of another type than the one that is wanted.
+    // Checks the types all through an expression without compiling it, so a nested call is not compiled again for each level.
+    // The parts wait in a list, not in calls, so any depth fits.
+    fn check_types(&mut self, expression: usize, wanted: ValueKind, bindings: &Bindings<'a>) {
+        let tree = self.tree;
+        let mut left = vec![(expression, Some(wanted), bindings.clone())];
+        while let Some((expression, wanted, bindings)) = left.pop() {
+            let found = match &tree.expressions[expression].kind {
+                ExpressionKind::Integer(_) => ValueKind::Int,
+                ExpressionKind::Name(_) => match self.kind(expression, &bindings) {
+                    Some(found) => found,
+                    None => continue,
+                },
+                ExpressionKind::Negate(inner) => {
+                    left.push((*inner, Some(ValueKind::Int), bindings.clone()));
+                    ValueKind::Int
+                }
+                ExpressionKind::Arithmetic(_, a, b) => {
+                    left.extend([(*a, Some(ValueKind::Int), bindings.clone()), (*b, Some(ValueKind::Int), bindings.clone())]);
+                    ValueKind::Int
+                }
+                ExpressionKind::Clamp(parts) => {
+                    left.extend(parts.iter().map(|&part| (part, Some(ValueKind::Int), bindings.clone())));
+                    ValueKind::Int
+                }
+                ExpressionKind::Not(inner) => {
+                    left.push((*inner, Some(ValueKind::Bool), bindings.clone()));
+                    ValueKind::Bool
+                }
+                ExpressionKind::And(parts) | ExpressionKind::Or(parts) => {
+                    left.extend(parts.iter().map(|&part| (part, Some(ValueKind::Bool), bindings.clone())));
+                    ValueKind::Bool
+                }
+                ExpressionKind::Compare(operator, a, b) => {
+                    // Both sides have the type of the left one; `stage == <name>` is checked where it is compiled.
+                    if tree.stage_test(*operator, *a, *b).is_none()
+                        && let Some(side) = self.kind(*a, &bindings)
+                    {
+                        left.extend([(*a, None, bindings.clone()), (*b, Some(side), bindings.clone())]);
+                    }
+
+                    ValueKind::Bool
+                }
+                ExpressionKind::Fold(fold, parameter, body) => {
+                    let (gives, body_kind) = match fold {
+                        Fold::All | Fold::Any => (ValueKind::Bool, ValueKind::Bool),
+                        Fold::Count => (ValueKind::Int, ValueKind::Bool),
+                        Fold::Sum | Fold::Min | Fold::Max => (ValueKind::Int, ValueKind::Int),
+                    };
+                    // The body is the same for each constant, so the first one stands for all.
+                    if let Some(inner) = self.each(parameter, &bindings).into_iter().next() {
+                        left.push((*body, Some(body_kind), inner));
+                    }
+
+                    gives
+                }
+                ExpressionKind::Always(_) | ExpressionKind::Sometimes(_) | ExpressionKind::Reaches(_) | ExpressionKind::Fires(_) => ValueKind::Bool,
+            };
+
+            if let Some(wanted) = wanted
+                && found != wanted
+            {
+                self.mismatch(found, wanted, expression);
+            }
+        }
+    }
+
     fn mismatch(&mut self, found: ValueKind, wanted: ValueKind, expression: usize) {
         let error = match (found, wanted, self.name_of(expression)) {
             (ValueKind::Enum(_), ValueKind::Enum(enumeration), Some(name)) => self.not_a(&name.path.name.text, &name.span, enumeration),
