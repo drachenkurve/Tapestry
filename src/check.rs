@@ -8,7 +8,7 @@ use crate::profile::{self, Judged};
 use crate::report::Report;
 use crate::search::{Choices, Graph, Search, Stop, Visit, explore, on_threads, real_state};
 use crate::slim::slim;
-use crate::store::{Bits, FxHasher, SHARDS, States};
+use crate::store::{Bits, FxHasher, SHARDS, States, held};
 use crate::syntax::{Arithmetic, Span};
 
 pub struct Summary {
@@ -177,6 +177,14 @@ struct Findings<'a> {
 }
 
 impl<'a> Findings<'a> {
+    // The bytes of what grows with the states: the edges and what is known of each state.
+    fn bytes(&self) -> (usize, usize) {
+        let edges = held(&self.edges.start) + held(&self.edges.count) + held(&self.edges.to);
+        let goals = held(&self.goals) + self.goals.iter().map(held).sum::<usize>();
+        let ends = self.end_states.iter().flatten().map(|states| states.bytes().0 + states.bytes().1).sum::<usize>();
+        (edges, held(&self.terminal) + goals + held(&self.ends_from_start) + ends)
+    }
+
     fn new(model: &'a Model, told_apart: &'a [usize]) -> Self {
         Findings {
             model,
@@ -818,7 +826,7 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
         // After a search that stopped early the ranges could still grow.
         prints: reached.iter().map(|&e| if graph.truncated.is_none() { findings.report.ranges(model, e) } else { Vec::new() }).collect(),
         complete: graph.truncated.is_none(),
-        profile: search.profile.then(|| profile::describe(model, search, &graph, &judged(model, &graph, &findings))),
+        profile: search.profile.then(|| profile::describe(model, search, &graph, findings.bytes(), &judged(model, &graph, &findings))),
     };
 
     Ok((diagnostics, summary))

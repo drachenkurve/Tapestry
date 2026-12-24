@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::memory;
 use crate::model::{Change, Fault, Model, State, StepBuffers};
-use crate::store::{Bits, Find, Reader, SHARDS, Shard, States, Stored, hash, shard_of};
+use crate::store::{Bits, Find, Reader, SHARDS, Shard, States, Stored, hash, held, shard_of};
 
 // What one visited state offers: the rule, whether it surely applies, and either the next state's index or what goes wrong.
 // Without masked counters every choice is sure.
@@ -30,6 +30,8 @@ pub struct Graph {
     pub undecided: Option<usize>,
     // How long trying rules, telling new states apart, collecting them and visiting took.
     pub phases: [Duration; 4],
+    // The most bytes the work of one batch held.
+    pub buffers: usize,
 }
 
 const ROOT: u32 = u32::MAX;
@@ -39,6 +41,11 @@ impl Graph {
     pub fn parent(&self, at: usize) -> Option<(usize, usize)> {
         let (previous, rule) = self.steps[at];
         (previous != ROOT).then_some((previous as usize, rule as usize))
+    }
+
+    // The bytes of the search paths: the step before each state, and the masked counters behind it.
+    pub fn path_bytes(&self) -> usize {
+        held(&self.steps) + self.real.bytes()
     }
 
     // The checkpoint of a state that has no parent.
@@ -300,6 +307,14 @@ struct Share {
 }
 
 impl Share {
+    fn bytes(&self) -> usize {
+        let lists = held(&self.states) + held(&self.choices) + held(&self.waiting) + held(&self.waiting_hashes) + held(&self.settled);
+        let finds = held(&self.found) + held(&self.hashes) + held(&self.by_shard) + self.by_shard.iter().map(held).sum::<usize>();
+        lists + finds + held(&self.first) + held(&self.order) + held(&self.new) + held(&self.steps) + held(&self.real)
+    }
+}
+
+impl Share {
     fn first(&self, place: u32) -> Find {
         let first = self.first[place as usize].load(Ordering::Relaxed);
         ((first >> 32) as u32, first as u32)
@@ -326,7 +341,7 @@ fn explore_with<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> 
     let pieces = if crew.workers().is_empty() { 1 } else { ((crew.workers().len() + 1) * PIECES).min(SHARDS) };
     let masked: Vec<usize> = (0..search.mask.len()).filter(|&v| search.mask[v]).collect();
     let real = Stored::new(masked.iter().map(|&v| (model.variables[v].min, model.variables[v].max)));
-    let mut graph = Graph { states: States::new(model, search.mask), steps: Vec::new(), truncated: None, real, undecided: None, phases: Default::default() };
+    let mut graph = Graph { states: States::new(model, search.mask), steps: Vec::new(), truncated: None, real, undecided: None, phases: Default::default(), buffers: 0 };
     let mut visited = visitor();
     let effects = same_effects(model, search.mask);
     let forget = |state: &mut State| forget(model, search, state);
@@ -391,6 +406,7 @@ fn explore_with<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> 
             graph.phases[1] += started.elapsed();
             let started = Instant::now();
             crew.each(shares, |i, share| gather(model, &graph, &masked, &forget, i as u32, share));
+            graph.buffers = graph.buffers.max(shares.iter().map(Share::bytes).sum());
             if let Some(at) = shares.iter().find_map(|share| share.undecided) {
                 graph.undecided = Some(at);
                 return (graph, visited);

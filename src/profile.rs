@@ -1,6 +1,7 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
+use crate::memory::{self, megabytes};
 use crate::model::{Model, State};
 use crate::search::{Graph, Search, forget};
 use crate::store::hash;
@@ -26,7 +27,8 @@ struct Cost {
 
 // Where the time of a finished search went.
 // The search only times its phases; what is inside them is measured afterwards on a sample, so it does not slow the search down.
-pub fn describe(model: &Model, search: &Search, graph: &Graph, judged: &[Judged]) -> String {
+// `kept` is the bytes of the edges, and of what the checks keep for each state.
+pub fn describe(model: &Model, search: &Search, graph: &Graph, kept: (usize, usize), judged: &[Judged]) -> String {
     let count = graph.states.len();
     if count == 0 {
         return String::new();
@@ -128,6 +130,13 @@ pub fn describe(model: &Model, search: &Search, graph: &Graph, judged: &[Judged]
     let line = |time: f64, name: &str| format!("{time:8.2} s  {name}\n");
     let [trying, telling, collecting, judging] = graph.phases.map(|time| time.as_secs_f64());
     let mut out = format!("{count} states, {} bytes each, choices per state: {:.1}\n", graph.states.size() * 4, choices as f64 / sample as f64);
+    // What the last search holds at its end, as allocated; the work of a batch comes and goes beside it, so the parts do not add up to the peak.
+    let (stored, tables) = graph.states.bytes();
+    let parts = [("stored states", stored), ("lookup tables", tables), ("search paths", graph.path_bytes()), ("edges", kept.0), ("what the checks keep per state", kept.1)];
+    out += &format!("memory: {} at most\n  held at the end of the search:\n", megabytes(memory::peak()));
+    parts.iter().for_each(|(name, bytes)| out += &format!("  {:>9}  {name}\n", megabytes(Some(*bytes))));
+    out += &format!("  the work of one batch: {} at most\n", megabytes(Some(graph.buffers)));
+
     out += &line(trying, "trying rules, of which about:");
     let parts = [("reading states", reading), ("conditions", conditions), ("changes", changes), ("looking up next states", lookups)];
     parts.iter().for_each(|(name, time)| out += &format!("  {}", line(time.as_secs_f64() * scale, name)));

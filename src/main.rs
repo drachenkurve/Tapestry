@@ -137,6 +137,7 @@ fn main() -> ExitCode {
 
     if arguments.command == "check" {
         let loaded = started.elapsed();
+        let loaded_peak = if arguments.profile { memory::peak() } else { None };
         // The second in which whoever watches was last told how far a long search is.
         let (watched, told) = (std::io::stderr().is_terminal(), AtomicU64::new(0));
         let tell = |states: usize| {
@@ -155,7 +156,7 @@ fn main() -> ExitCode {
 
         report(&diagnostics, &map);
         if let Some(profile) = &summary.profile {
-            complain(&format!("profile:\n{:8.2} s  reading the story\n{profile}", loaded.as_secs_f64()));
+            complain(&format!("profile:\n{:8.2} s  reading the story, memory {} at most\n{profile}", loaded.as_secs_f64(), memory::megabytes(loaded_peak)));
         }
 
         let counted: Vec<String> = summary.reached.iter().zip(&summary.end_states).map(|(name, count)| format!("{name} ({count})")).collect();

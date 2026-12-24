@@ -92,6 +92,11 @@ impl Field {
     }
 }
 
+// The bytes a vector holds, used or not.
+pub fn held<T>(vector: &Vec<T>) -> usize {
+    vector.capacity() * std::mem::size_of::<T>()
+}
+
 // Rows of values, by number, each taking only the bits its values need, with no gaps between them.
 pub struct Stored {
     fields: Vec<Field>,
@@ -122,6 +127,10 @@ impl Stored {
     // Words per row.
     pub fn size(&self) -> usize {
         self.size
+    }
+
+    pub fn bytes(&self) -> usize {
+        held(&self.blocks) + self.blocks.iter().map(held).sum::<usize>()
     }
 
     pub fn read(&self, at: usize, values: &mut Vec<i64>) {
@@ -324,6 +333,11 @@ impl States {
 
     pub fn len(&self) -> usize {
         self.stored.count
+    }
+
+    // The bytes of the stored states, and of the tables that look them up.
+    pub fn bytes(&self) -> (usize, usize) {
+        (self.stored.bytes(), self.shards.iter().map(|shard| held(&shard.table) + held(&shard.new)).sum())
     }
 
     pub fn get(&self, at: usize) -> State {
