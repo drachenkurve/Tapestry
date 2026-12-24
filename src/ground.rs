@@ -1037,7 +1037,14 @@ impl<'a> Grounder<'a> {
                     }
                 }
 
-                let alternatives = self.ways(&chosen, &enumerations).into_iter().map(|(constants, guards)| {
+                // Each way also binds every parameter, and what is remembered keeps a copy of it.
+                let ways = self.ways(&chosen, &enumerations);
+                let bound = ways.len().saturating_mul(definition.parameters().len()).saturating_mul(2 * std::mem::size_of::<Binding>());
+                if ways.len() > 1 && !self.grow(bound) {
+                    return None;
+                }
+
+                let alternatives = ways.into_iter().map(|(constants, guards)| {
                     let mut constants = constants.into_iter();
                     let bounds: Vec<Bound> = reference
                         .arguments
