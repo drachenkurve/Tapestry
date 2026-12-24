@@ -38,6 +38,8 @@ struct Edges {
 }
 
 const SURE: u32 = 1 << 31;
+// States gone through between two questions whether to go on.
+const BLOCK: usize = 1 << 16;
 // States that share one place in `Edges::start`; the counts before a state in its group are added up to find its own.
 const GROUP: usize = 16;
 // From here on, sorting the edges of a state is faster than comparing each with the others.
@@ -99,11 +101,16 @@ impl Edges {
     }
 
     // Which states can reach a terminal one, by any edge or only by sure ones.
-    fn can_stop(&self, terminal: &[bool], only_sure: bool) -> Vec<bool> {
+    // What it gives once `stop` calls it off means nothing; the caller asks too.
+    fn can_stop(&self, terminal: &[bool], only_sure: bool, stop: &Stop) -> Vec<bool> {
         let follows = |to: u32| !only_sure || to & SURE != 0;
         let mut can_stop = terminal.to_vec();
         // Most edges lead to a state found later, so one pass from the back settles nearly every story.
         for state in (0..terminal.len()).rev() {
+            if state.is_multiple_of(BLOCK) && stop(0) {
+                return can_stop;
+            }
+
             can_stop[state] = can_stop[state] || self.of(state).iter().any(|&to| follows(to) && can_stop[(to & !SURE) as usize]);
         }
 
@@ -121,6 +128,10 @@ impl Edges {
 
         let mut back = vec![0u32; start[terminal.len()]];
         for from in 0..terminal.len() {
+            if from.is_multiple_of(BLOCK) && stop(0) {
+                return can_stop;
+            }
+
             for to in self.of(from).iter().filter(|to| follows(**to)) {
                 let place = &mut start[(to & !SURE) as usize];
                 *place -= 1;
@@ -129,7 +140,13 @@ impl Edges {
         }
 
         let mut queue: Vec<usize> = (0..terminal.len()).filter(|&i| can_stop[i]).collect();
+        let mut done = 0usize;
         while let Some(state) = queue.pop() {
+            done += 1;
+            if done.is_multiple_of(BLOCK) && stop(0) {
+                return can_stop;
+            }
+
             for &previous in &back[start[state]..start[state + 1]] {
                 if !can_stop[previous as usize] {
                     can_stop[previous as usize] = true;
@@ -613,7 +630,7 @@ fn look_ahead(model: &Model, graph: &Graph, findings: &mut Findings, search: &Se
         let reaches = |only_sure: bool| {
             let mut goal = vec![false; states];
             there.iter().filter(|(_, sure)| *sure || !only_sure).for_each(|&(at, _)| goal[at] = true);
-            findings.edges.can_stop(&goal, only_sure)
+            findings.edges.can_stop(&goal, only_sure, search.stop)
         };
         let may = reaches(false);
         if (abstracted || there.iter().any(|(_, sure)| !sure)) && may[..count] != reaches(true)[..count] {
@@ -623,19 +640,52 @@ fn look_ahead(model: &Model, graph: &Graph, findings: &mut Findings, search: &Se
         ahead.push(may);
     }
 
-    // The first state where each condition comes out so that it decides, and what failed on the way.
-    #[derive(Default)]
-    struct Share {
-        range: std::ops::Range<usize>,
-        hits: [Vec<Option<usize>>; 2],
-        faults: Vec<(usize, usize, usize, Box<Fault>)>,
+    // The states go by in blocks, each shared out among the threads, and between blocks it asks whether to go on.
+    let codes = [&model.always, &model.sometimes];
+    let mut shares: Vec<Share> = (0..threads.max(1)).map(|_| Share { range: 0..0, hits: codes.map(|codes| vec![None; codes.len()]), faults: Vec::new() }).collect();
+    let later = &findings.later;
+    for block in (0..count).step_by(BLOCK * shares.len()) {
+        if (search.stop)(0) {
+            return false;
+        }
+
+        let end = (block + BLOCK * shares.len()).min(count);
+        let each = (end - block).div_ceil(shares.len()).max(1);
+        for (i, share) in shares.iter_mut().enumerate() {
+            share.range = (block + i * each).min(end)..(block + (i + 1) * each).min(end);
+        }
+
+        look_ahead_block(&mut shares, graph, &ahead, codes, later);
     }
 
-    let codes = [&model.always, &model.sometimes];
-    let each = count.div_ceil(threads.max(1)).max(1);
-    let mut shares: Vec<Share> = (0..count).step_by(each).map(|from| Share { range: from..(from + each).min(count), hits: codes.map(|codes| vec![None; codes.len()]), faults: Vec::new() }).collect();
-    let later = &findings.later;
-    on_threads(&mut shares, |_, share| {
+    // Each share has the first state of its own; the first of all is the least.
+    for share in shares {
+        for (found, hits) in [&mut findings.always_broken, &mut findings.sometimes_at].into_iter().zip(share.hits) {
+            found.iter_mut().zip(hits).for_each(|(found, hit)| *found = match (*found, hit) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            });
+        }
+
+        for (kind, i, at, fault) in share.faults {
+            keep_fault(&mut findings.condition_faults[kind][i], at, fault);
+        }
+    }
+
+    true
+}
+
+// The first state where each condition comes out so that it decides, and what failed on the way.
+#[derive(Default)]
+struct Share {
+    range: std::ops::Range<usize>,
+    hits: [Vec<Option<usize>>; 2],
+    faults: Vec<(usize, usize, usize, Box<Fault>)>,
+}
+
+// Judges one block of states, each share on a thread of its own.
+fn look_ahead_block(shares: &mut [Share], graph: &Graph, ahead: &[Vec<bool>], codes: [&Vec<Code>; 2], later: &[Vec<bool>; 2]) {
+    on_threads(shares, |_, share| {
         let mut state = State::new();
         for at in share.range.clone() {
             graph.states.read(at, &mut state);
@@ -657,18 +707,6 @@ fn look_ahead(model: &Model, graph: &Graph, findings: &mut Findings, search: &Se
             }
         }
     });
-
-    for share in shares {
-        for (found, hits) in [&mut findings.always_broken, &mut findings.sometimes_at].into_iter().zip(share.hits) {
-            found.iter_mut().zip(hits).for_each(|(found, hit)| *found = found.or(hit));
-        }
-
-        for (kind, i, at, fault) in share.faults {
-            keep_fault(&mut findings.condition_faults[kind][i], at, fault);
-        }
-    }
-
-    true
 }
 
 // Keeps the first fault of each place.
@@ -716,12 +754,13 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
     // Judging what is still reachable needs, for each goal, two flags per state, and the edges turned around.
     let goals = model.ahead.len();
     let after = graph.states.len() * (2 * goals + 24) + findings.edges.to.len() * 4;
-    if goals > 0 && graph.truncated.is_none() && memory::available() < after {
+    // Finding endless loops turns the edges around as well, so this is needed without goals too.
+    if graph.truncated.is_none() && memory::available() < after {
         graph.truncated = Some(format!("memory ran short after {} states, before judging what is still reachable", graph.states.len()));
     }
 
     let complete = graph.truncated.is_none() && graph.undecided.is_none();
-    let endless_at = if complete { endless(&findings.edges, &findings.terminal) } else { Ok(None) };
+    let endless_at = if complete { endless(&findings.edges, &findings.terminal, search.stop) } else { Ok(None) };
 
     // The abstract search over-approximates: what it rules out is ruled out.
     // What it finds is real: every abstract state has a real one behind it, and a rule that fires is checked there.
@@ -753,6 +792,7 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
         .chain(fired)
         .chain(instances)
         .chain(faults)
+        .filter(|_| !called_off())
         .filter_map(|(at, rule, in_range)| witness(model, &graph, mask, owners, at, rule, in_range).err())
         .collect();
     if !failed.is_empty() {
@@ -891,7 +931,7 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
 
     diagnostics.extend(unread(whole));
     if graph.truncated.is_none() {
-        diagnostics.extend(counter_cost(model, &graph, search.threads));
+        diagnostics.extend(counter_cost(model, &graph, search.threads, search.stop));
     }
 
     let reached: Vec<usize> = (0..model.endings.len()).filter(|&e| findings.ending_at[e].is_some()).collect();
@@ -952,7 +992,8 @@ impl Sketch {
 
 // Rule counters (`limit`, `optional`) that split one declared state into many.
 // Worth knowing, because a model that does not need how often a rule fired can drop the `limit` and check far faster.
-fn counter_cost(model: &Model, graph: &Graph, threads: usize) -> Option<Diagnostic> {
+// None too once `stop` calls it off, which it asks before each round over the states.
+fn counter_cost(model: &Model, graph: &Graph, threads: usize, stop: &Stop) -> Option<Diagnostic> {
     let states = graph.states.len();
     if states < COSTLY_STATES || !model.variables.iter().any(|v| v.hidden) {
         return None;
@@ -981,6 +1022,10 @@ fn counter_cost(model: &Model, graph: &Graph, threads: usize) -> Option<Diagnost
     let varying: Vec<usize> = varying.iter().collect();
 
     let distinct_without = |skip: &(dyn Fn(usize) -> bool + Sync)| {
+        if stop(0) {
+            return None;
+        }
+
         let kept: Vec<usize> = varying.iter().copied().filter(|&v| !skip(v)).collect();
         // Each thread hashes some of the states and deals the hashes out; then each counts the different ones it was dealt.
         // Sorted instead of put in a set, which would take several times the memory.
@@ -1003,10 +1048,10 @@ fn counter_cost(model: &Model, graph: &Graph, threads: usize) -> Option<Diagnost
             *different = seen.len();
         });
 
-        different.iter().sum::<usize>()
+        Some(different.iter().sum::<usize>())
     };
 
-    let visible = distinct_without(&|v| model.variables[v].hidden);
+    let visible = distinct_without(&|v| model.variables[v].hidden)?;
     if states - visible < COSTLY_STATES {
         return None;
     }
@@ -1040,8 +1085,8 @@ fn counter_cost(model: &Model, graph: &Graph, threads: usize) -> Option<Diagnost
     // Counters that follow from each other split nothing alone, but still do together.
     let mut costs: Vec<(f64, &Span)> = rules
         .into_iter()
-        .map(|rule| (states as f64 / distinct_without(&|v| rule.contains(&v)) as f64, &model.variables[rule[0]].declaration))
-        .collect();
+        .map(|rule| distinct_without(&|v| rule.contains(&v)).map(|distinct| (states as f64 / distinct as f64, &model.variables[rule[0]].declaration)))
+        .collect::<Option<_>>()?;
     costs.sort_by(|a, b| b.0.total_cmp(&a.0));
     let (_, worst) = *costs.first()?;
 
@@ -1173,9 +1218,9 @@ fn explain_unreachable(model: &Model, graph: &Graph, ends: &[usize], ending: usi
 // Dead ends are reported on their own, so a state that can still fall into one is not counted here.
 // Over abstract states an edge that is not sure may not exist for every real state behind it:
 // a state that can stop only through such edges is undecided, and that is an error the caller resolves by masking less.
-fn endless(edges: &Edges, terminal: &[bool]) -> Result<Option<usize>, ()> {
-    let may = edges.can_stop(terminal, false);
-    if edges.to.iter().any(|to| to & SURE == 0) && may != edges.can_stop(terminal, true) {
+fn endless(edges: &Edges, terminal: &[bool], stop: &Stop) -> Result<Option<usize>, ()> {
+    let may = edges.can_stop(terminal, false, stop);
+    if edges.to.iter().any(|to| to & SURE == 0) && may != edges.can_stop(terminal, true, stop) {
         return Err(());
     }
 
