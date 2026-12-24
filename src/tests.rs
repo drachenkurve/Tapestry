@@ -2590,3 +2590,10 @@ fn an_ending_named_inside_a_condition_is_left_to_the_assert() {
     let found = messages(source);
     assert!(found.iter().all(|message| !message.contains("unreachable")), "{found:?}");
 }
+
+// An int or an enum compared with 1 inside `count` counts 1 only where it is 1; only a bool counts for its own value.
+#[test]
+fn a_count_of_an_int_comparison_is_not_the_int() {
+    let source = "enum 동료 { 도그미트 } int[0, 2] 캡 = 2; start 메가톤; stage 메가톤 {} ending 끝; assert 맞음 always(count(동료 x) (캡 == 1) == 0);";
+    assert_eq!(messages(source), Vec::<String>::new());
+}

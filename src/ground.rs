@@ -291,6 +291,8 @@ struct Grounder<'a> {
     ahead: Vec<Goal>,
     // Set once there is no more room; from then on nothing more is grounded, and this is the one error reported.
     too_large: Option<Diagnostic>,
+    // Whether each variable can only be 0 or 1, made again when variables are added.
+    binary: Rc<Vec<bool>>,
 }
 
 // None for a file without `start`: its names and types are checked, but there is no story to search.
@@ -334,6 +336,7 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
         ending_index: HashMap::new(),
         ahead: Vec::new(),
         too_large: None,
+        binary: Rc::default(),
     };
 
     for item in loaded.items() {
@@ -1120,7 +1123,11 @@ impl<'a> Grounder<'a> {
 
     // Grounds one expression, written there. After a mistake the steps mean nothing, but going on finds the mistakes in the rest too.
     fn code(&mut self, whole: &Span, first: Vec<Task<'a>>) -> Code {
-        let mut out = Steps::default();
+        if self.binary.len() != self.variables.len() {
+            self.binary = Rc::new(self.variables.iter().map(|v| v.min >= 0 && v.max <= 1).collect());
+        }
+
+        let mut out = Steps { binary: self.binary.clone(), ..Steps::default() };
         // The skips that wait for each landing place.
         let mut skips: Vec<Vec<usize>> = Vec::new();
         let mut inside = first;
@@ -2054,6 +2061,8 @@ struct Steps {
     places: Vec<(usize, Span)>,
     // Where each number starts that is not finished; one after `begin` starts with a `Save`.
     starts: Vec<usize>,
+    // Whether each variable can only be 0 or 1, so that it counts for its own value.
+    binary: Rc<Vec<bool>>,
 }
 
 impl Steps {
@@ -2062,8 +2071,8 @@ impl Steps {
         let out = &mut self.steps;
         match (op, out.as_mut_slice()) {
             (Op::AddConstant(more), [.., Op::AddConstant(n)]) if n.checked_add(more).is_some() => *n += more,
-            // A bool counts for its own value, 0 or 1.
-            (Op::Count(times), [.., Op::Save, Op::TestVariable(variable, Operator::Equal, 1)]) => {
+            // A variable that is only ever 0 or 1 counts for its own value; an int or an enum does not.
+            (Op::Count(times), [.., Op::Save, Op::TestVariable(variable, Operator::Equal, 1)]) if self.binary.get(*variable as usize).copied().unwrap_or(false) => {
                 let add = Op::Add(times, *variable);
                 out.truncate(out.len() - 2);
                 out.push(add);
