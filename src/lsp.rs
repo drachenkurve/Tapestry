@@ -489,6 +489,11 @@ impl Server {
 
         if pending.analysis {
             self.analyze(wanted.as_deref());
+            // A story that waits is searched later only if a save asked for it now.
+            if self.pending.analysis {
+                self.pending.search |= pending.search;
+            }
+
             // Nobody waits for a story that is gone.
             self.running.retain(|running| self.analyses.iter().any(|a| a.root == running.root));
             self.ground_changed();
@@ -578,7 +583,6 @@ impl Server {
         self.analyses = stories.into_iter().filter_map(|(_, analysis, _)| analysis).collect();
         if waiting {
             self.pending.analysis = true;
-            self.pending.search = true;
             self.pending.publish = true;
         }
     }
@@ -1255,6 +1259,8 @@ mod tests {
         };
         assert_eq!(current(&server), ["a.tap"]);
         assert!(server.pending.analysis);
+        // Nothing was saved, so the story that waits is not searched.
+        assert!(!server.pending.search);
         server.settle(&connections.0).unwrap();
         assert_eq!(current(&server), ["a.tap", "b.tap"]);
     }
