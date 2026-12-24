@@ -1018,6 +1018,16 @@ impl<'a> Grounder<'a> {
                     return None;
                 }
 
+                // An argument for a parameter that the function never reads is checked here too.
+                for (&argument, &wanted) in reference.arguments.iter().zip(&types) {
+                    if !matches!(wanted, ValueKind::Enum(_))
+                        && let Some(found) = self.kind(argument, bindings)
+                        && found != wanted
+                    {
+                        self.mismatch(found, wanted, argument);
+                    }
+                }
+
                 // The arguments for parameters of an enum, each a constant or one of them by the state.
                 let enumerations: Vec<usize> = types.iter().filter_map(|kind| if let ValueKind::Enum(enumeration) = kind { Some(*enumeration) } else { None }).collect();
                 let mut chosen = Vec::new();
@@ -1429,8 +1439,8 @@ impl<'a> Grounder<'a> {
             // A const is worked out before the search, so what its functions read matters.
             Found::Definition(_, definition, bindings, kind) if self.checking && (self.fixed.is_none() || matches!(definition, Definition::Const(_))) => {
                 for binding in bindings.iter() {
-                    if let Bound::Written(argument, _, around) = &binding.bound {
-                        tasks.extend([Task::Begin, Task::Number(*argument, around.clone(), 1), Task::Join(1)]);
+                    if let Bound::Written(argument, kind, around) = &binding.bound {
+                        tasks.extend([Task::Begin, written(*argument, *kind, around.clone()), Task::Join(1)]);
                     }
                 }
 

@@ -2614,3 +2614,10 @@ fn arguments_keep_their_failures_and_nest_deeply() {
     let deep_int = format!("int 그대로(int x) {{ return x; }} start 메가톤; stage 메가톤 {{}} ending 끝 when {}1{} == 1;", "그대로(".repeat(n), ")".repeat(n));
     assert_eq!(messages(&deep_int), Vec::<String>::new());
 }
+
+// An argument for a parameter that the function never reads still has to have its type.
+#[test]
+fn an_unread_argument_is_checked() {
+    let source = "int 답(int 무시) { return 42; } start 메가톤; stage 메가톤 {} ending 끝 when 답(true) == 42;";
+    assert_eq!(messages(source), ["`true` is a bool, not an int"]);
+}
