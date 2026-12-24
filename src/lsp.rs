@@ -630,7 +630,9 @@ impl Server {
     fn plan_searches(&mut self) {
         self.checked.retain(|root, _| self.analyses.iter().any(|a| a.root == *root));
         let is_checked = |a: &Analysis| self.checked.get(&a.root).is_some_and(|(sources, _)| a.is_from(sources));
-        self.unsearched = self.analyses.iter().filter(|a| !is_checked(a)).map(|a| (a.root.clone(), a.sources())).collect();
+        // Only a story whose every file is as it is on disk was saved; one with an edit not saved yet waits for its own save.
+        let is_saved = |a: &Analysis| a.sources().iter().all(|(path, text)| std::fs::read_to_string(path).is_ok_and(|disk| disk == *text));
+        self.unsearched = self.analyses.iter().filter(|a| !is_checked(a) && is_saved(a)).map(|a| (a.root.clone(), a.sources())).collect();
         self.running.retain(|running| self.analyses.iter().any(|a| a.root == running.root && a.is_from(&running.sources)));
     }
 
@@ -1263,6 +1265,17 @@ mod tests {
         assert!(!server.pending.search);
         server.settle(&connections.0).unwrap();
         assert_eq!(current(&server), ["a.tap", "b.tap"]);
+    }
+
+    // Saving one story does not search another whose edit is not saved yet.
+    #[test]
+    fn a_save_searches_only_saved_stories() {
+        let (directory, mut server, _events, connections) = settled(&[("a.tap", VAULT), ("b.tap", VAULT)]);
+        let (a, b) = (normalize(&directory.join("a.tap")), normalize(&directory.join("b.tap")));
+        change(&mut server, &a, &VAULT.replace("탈출", "도망"));
+        server.notify(Notification::new("textDocument/didSave".to_string(), json!({ "textDocument": { "uri": uri_of(&b) } })));
+        server.settle(&connections.0).unwrap();
+        assert!(!server.unsearched.contains_key(&a) && !server.running.iter().any(|running| running.root == a));
     }
 
     // A search that ran short of memory beside another one is repeated, even if the other one is over by then.
