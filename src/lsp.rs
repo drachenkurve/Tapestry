@@ -360,8 +360,8 @@ pub fn run(connection: &Connection) -> Result<(), Box<dyn Error + Sync + Send>> 
                         break;
                     }
 
-                    // An answer has to fit the text the editor has now.
-                    server.settle(connection)?;
+                    // An answer has to fit the text the editor has now, but only the story it comes from has to be analyzed for it.
+                    server.settle_for(connection, wanted(&request))?;
                     let response = server.respond(request);
                     connection.sender.send(Message::Response(response))?;
                 }
@@ -375,6 +375,17 @@ pub fn run(connection: &Connection) -> Result<(), Box<dyn Error + Sync + Send>> 
 
     server.call_off();
     Ok(())
+}
+
+// The file a request is about, if it is about one file; references and renames reach into every story.
+fn wanted(request: &Request) -> Option<PathBuf> {
+    let one_file = ["textDocument/hover", "textDocument/definition", "textDocument/documentSymbol", "textDocument/completion", "textDocument/semanticTokens/full"];
+    if !one_file.contains(&request.method.as_str()) {
+        return None;
+    }
+
+    let uri = request.params.get("textDocument")?.get("uri")?.as_str()?;
+    path_of(&lsp::Uri::from_str(uri).ok()?)
 }
 
 // `file:///d%3A/x/y.tap` to `d:/x/y.tap`.
@@ -462,6 +473,11 @@ impl Server {
 
     // Does everything that was put off.
     fn settle(&mut self, connection: &Connection) -> Result<(), Box<dyn Error + Sync + Send>> {
+        self.settle_for(connection, None)
+    }
+
+    // The same, but if a file is wanted, only the story that answers about it is analyzed now; the rest waits until nothing else does.
+    fn settle_for(&mut self, connection: &Connection, wanted: Option<PathBuf>) -> Result<(), Box<dyn Error + Sync + Send>> {
         let pending = std::mem::take(&mut self.pending);
         if pending.files {
             self.files.forget();
@@ -472,7 +488,7 @@ impl Server {
         }
 
         if pending.analysis {
-            self.analyze();
+            self.analyze(wanted.as_deref());
             // Nobody waits for a story that is gone.
             self.running.retain(|running| self.analyses.iter().any(|a| a.root == running.root));
             self.ground_changed();
@@ -491,7 +507,8 @@ impl Server {
     }
 
     // Analyzes the stories whose files are not as they were.
-    fn analyze(&mut self) {
+    // With a wanted file, only the story `locate` would answer from is analyzed; the others keep what they had and wait.
+    fn analyze(&mut self, wanted: Option<&Path>) {
         let files = self.files();
         let mut before = std::mem::take(&mut self.outlines);
         for file in &files {
@@ -512,6 +529,7 @@ impl Server {
         rest.sort_by_key(|file| file.components().count());
         let stories = roots.len();
         let mut reached = HashSet::new();
+        let mut closures: Vec<HashSet<PathBuf>> = Vec::new();
         for (i, root) in std::mem::take(&mut roots).into_iter().chain(rest).enumerate() {
             if i >= stories && reached.contains(&root) {
                 continue;
@@ -525,29 +543,44 @@ impl Server {
                 }
             }
 
-            reached.extend(seen);
+            reached.extend(seen.iter().cloned());
+            closures.push(seen);
             roots.push(root);
         }
 
+        // As `locate` picks: the story rooted at the file, otherwise the first one that holds it.
+        let wanted = wanted.map(|file| self.files.canonical(file));
+        let answering = wanted.and_then(|file| roots.iter().position(|root| *root == file).or_else(|| closures.iter().position(|closure| closure.contains(&file))));
+        let mut waiting = false;
+
         let mut before: HashMap<PathBuf, Analysis> = std::mem::take(&mut self.analyses).into_iter().map(|a| (a.root.clone(), a)).collect();
-        let mut stories: Vec<(PathBuf, Option<Analysis>)> = roots.into_iter().map(|root| {
-            let same = before.remove(&root).filter(|analysis| analysis.is_current(&self.files));
-            (root, same)
+        let mut stories: Vec<(PathBuf, Option<Analysis>, bool)> = roots.into_iter().enumerate().map(|(i, root)| {
+            let old = before.remove(&root);
+            let current = old.as_ref().is_some_and(|analysis| analysis.is_current(&self.files));
+            let now = current || answering.is_none_or(|answering| answering == i);
+            waiting |= !now;
+            // A story that waits keeps what it had, and one that had nothing waits with nothing.
+            (root, if current || !now { old } else { None }, now && !current)
         }).collect();
-        let mut changed: Vec<&mut (PathBuf, Option<Analysis>)> = stories.iter_mut().filter(|(_, same)| same.is_none()).collect();
+        let mut changed: Vec<&mut (PathBuf, Option<Analysis>, bool)> = stories.iter_mut().filter(|(_, _, changed)| *changed).collect();
         let each = changed.len().div_ceil(search::default_threads()).max(1);
-        let mut shares: Vec<&mut [&mut (PathBuf, Option<Analysis>)]> = changed.chunks_mut(each).collect();
+        let mut shares: Vec<&mut [&mut (PathBuf, Option<Analysis>, bool)]> = changed.chunks_mut(each).collect();
         search::on_threads(&mut shares, |_, share| {
-            for (root, analysis) in share.iter_mut().map(|story| &mut **story) {
+            for (root, analysis, _) in share.iter_mut().map(|story| &mut **story) {
                 *analysis = Some(Analysis::new(0, root.clone(), &self.files));
             }
         });
-        for analysis in changed.into_iter().filter_map(|(_, analysis)| analysis.as_mut()) {
+        for analysis in changed.into_iter().filter_map(|(_, analysis, _)| analysis.as_mut()) {
             self.analyzed += 1;
             analysis.number = self.analyzed;
         }
 
-        self.analyses = stories.into_iter().filter_map(|(_, analysis)| analysis).collect();
+        self.analyses = stories.into_iter().filter_map(|(_, analysis, _)| analysis).collect();
+        if waiting {
+            self.pending.analysis = true;
+            self.pending.search = true;
+            self.pending.publish = true;
+        }
     }
 
     // Grounds the changed stories on other threads, because a large one takes longer than an answer may.
@@ -1205,6 +1238,25 @@ mod tests {
         ground_all(&mut server, &events);
         server.settle(&connections.0).unwrap();
         assert_eq!(server.running.len(), 1);
+    }
+
+    // A request about one file waits only for its own story; a story that only shares a module with it is analyzed once the server is idle.
+    #[test]
+    fn a_request_waits_only_for_its_own_story() {
+        let story = |end: &str| format!("import 공용;\nstart 볼트;\nstage 볼트 {{}}\nending {end} when 문 == 1;\n");
+        let (a_story, b_story) = (story("가"), story("나"));
+        let (directory, mut server, _events, connections) = settled(&[("공용.tap", "export const int 문 = 1;\n"), ("a.tap", &a_story), ("b.tap", &b_story)]);
+        change(&mut server, &directory.join("공용.tap"), "export const int 문 = 2;\n");
+        server.settle_for(&connections.0, Some(directory.join("a.tap"))).unwrap();
+        let current = |server: &Server| {
+            let mut names: Vec<String> = server.analyses.iter().filter(|a| a.is_current(&server.files)).filter_map(|a| Some(a.root.file_name()?.to_string_lossy().into_owned())).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(current(&server), ["a.tap"]);
+        assert!(server.pending.analysis);
+        server.settle(&connections.0).unwrap();
+        assert_eq!(current(&server), ["a.tap", "b.tap"]);
     }
 
     // A search that ran short of memory beside another one is repeated, even if the other one is over by then.
