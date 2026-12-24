@@ -2636,3 +2636,12 @@ fn an_unreachable_ending_names_every_ending_that_wins() {
     let (diagnostics, _) = run(source);
     assert!(diagnostics.iter().any(|d| d.message == "where its condition holds, an earlier ending matches first: `예`, `아니오`"), "{diagnostics:?}");
 }
+
+// Of the instances of a rule that fail the same way, the one met first gives the shortest trace.
+#[test]
+fn a_fault_shows_its_shortest_trace() {
+    let source = "enum 동료 { 도그미트, 파우더 } 동료 곁 = 파우더; int[0, 1] 캡 = 0;
+        start 메가톤; stage 메가톤 { rule 쓰기(동료 x) when 곁 == x { 캡 -= 1; } rule 바꾸기 when 곁 == 파우더 { 곁 = 도그미트; } } ending 끝;";
+    let (diagnostics, _) = run(source);
+    assert!(diagnostics.iter().any(|d| d.notes.iter().any(|note| note == "trace: start `메가톤` -> 메가톤.쓰기(파우더)")), "{diagnostics:?}");
+}

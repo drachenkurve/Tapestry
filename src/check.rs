@@ -895,13 +895,11 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
         }
     }
 
-    // One report per written effect, not per grounded rule instance.
+    // One report per written effect, not per grounded rule instance: the one met first, whose trace is the shortest.
     let mut reported = HashSet::new();
-    for (rule, hit) in findings.faults.iter().enumerate() {
-        let Some((at, fault)) = hit else {
-            continue;
-        };
-
+    let mut hits: Vec<(usize, &(usize, Box<Fault>))> = findings.faults.iter().enumerate().filter_map(|(rule, hit)| hit.as_ref().map(|hit| (rule, hit))).collect();
+    hits.sort_by_key(|&(rule, (at, _))| (*at, rule));
+    for (rule, (at, fault)) in hits {
         if !reported.insert((model.rules[rule].schema, fault.span.start)) {
             continue;
         }
