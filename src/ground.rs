@@ -179,6 +179,7 @@ impl Found<'_> {
 }
 
 // What is left to do for one grounded expression, the next thing last. Every part inside another waits here, not in a call.
+#[derive(Clone)]
 enum Task<'a> {
     // Adds the steps of a condition; the flag says that `!`, `all` or `any` stands right in front.
     Condition(usize, Bindings<'a>, bool),
@@ -305,7 +306,22 @@ struct Grounder<'a> {
     found: Option<Remembered<'a>>,
     // Whether each variable can only be 0 or 1, made again when variables are added.
     binary: Rc<Vec<bool>>,
+    // How deep compiles are nested; inside one, an enum argument is asked for instead of compiled in place.
+    depth: usize,
+    // The enum arguments asked for in this round, with their type and bindings.
+    asked: Vec<(usize, ValueKind, Bindings<'a>)>,
+    // What each enum argument came out as, by the argument, its type and the shape of its bindings, with the errors to say again each time it is used.
+    worked: HashMap<(usize, ValueKind, usize), (Code, Vec<Diagnostic>)>,
+    // The shape of each bindings by its address, kept alive with it: the same number for the same contents.
+    shapes: HashMap<usize, (usize, Bindings<'a>)>,
+    shape_numbers: HashMap<(&'a str, BoundShape, usize), usize>,
+    // The function values and the names found in this scope, in order, so that a round done over can take its own back.
+    settled: Vec<(usize, Vec<usize>)>,
+    remembered: Vec<(usize, usize)>,
 }
+
+// What a bound holds, with the shape of the bindings around a written one.
+type BoundShape = (u8, usize, Option<ValueKind>, usize);
 
 // None for a file without `start`: its names and types are checked, but there is no story to search.
 // `room` is about how many bytes the story may take.
@@ -351,6 +367,13 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
         failing: HashSet::new(),
         found: None,
         binary: Rc::default(),
+        depth: 0,
+        asked: Vec::new(),
+        worked: HashMap::new(),
+        shapes: HashMap::new(),
+        shape_numbers: HashMap::new(),
+        settled: Vec::new(),
+        remembered: Vec::new(),
     };
 
     for item in loaded.items() {
@@ -825,7 +848,11 @@ impl<'a> Grounder<'a> {
             return None;
         }
 
-        let code = self.value(argument, wanted, bindings);
+        let Some(code) = self.argument_code(argument, wanted, bindings) else {
+            // A stand-in of the right type until it is worked out; the round is done over anyway.
+            return self.enumerations[enumeration].constants.first().map(|&constant| Chosen::Constant(constant));
+        };
+
         if code.places.is_some() {
             self.failing.insert(argument);
         }
@@ -841,6 +868,72 @@ impl<'a> Grounder<'a> {
 
         let position = code.value(&[]).ok()?;
         self.enumerations[enumeration].constants.get(position as usize).map(|&constant| Chosen::Constant(constant))
+    }
+
+    // The steps of an enum argument, worked out once for the shape of its bindings.
+    // Inside a compile it is only asked for, and None comes back until the outermost compile has worked it out.
+    fn argument_code(&mut self, argument: usize, wanted: ValueKind, bindings: &Bindings<'a>) -> Option<Code> {
+        let key = (argument, wanted, self.shape(bindings));
+        if let Some((code, said)) = self.worked.get(&key) {
+            let code = code.clone();
+            self.errors.extend(said.iter().cloned());
+            return Some(code);
+        }
+
+        if self.depth > 0 {
+            self.asked.push((argument, wanted, bindings.clone()));
+            return None;
+        }
+
+        let errors = self.errors.len();
+        let code = self.value(argument, wanted, bindings);
+        self.worked.insert(key, (code.clone(), self.errors[errors..].to_vec()));
+        Some(code)
+    }
+
+    // A number for what the bindings hold, the same for the same contents, so that bindings made anew find what was worked out under the old ones.
+    // Those around and inside each one get theirs first, from a list and not by calls.
+    fn shape(&mut self, bindings: &Bindings<'a>) -> usize {
+        let number = |g: &Self, b: &Bindings<'a>| b.0.as_ref().map_or(Some(0), |node| g.shapes.get(&(Rc::as_ptr(node) as usize)).map(|&(n, _)| n));
+        let mut left = vec![bindings.clone()];
+        while let Some(b) = left.last().cloned() {
+            let Some(node) = &b.0 else {
+                left.pop();
+                continue;
+            };
+
+            if number(self, &b).is_some() {
+                left.pop();
+                continue;
+            }
+
+            let inside = if let Bound::Written(.., inside) = &node.bound { Some(inside) } else { None };
+            let (around, within) = (number(self, &node.around), inside.map_or(Some(0), |inside| number(self, inside)));
+            let (Some(around), Some(within)) = (around, within) else {
+                if around.is_none() {
+                    left.push(node.around.clone());
+                }
+
+                if within.is_none() {
+                    left.extend(inside.cloned());
+                }
+
+                continue;
+            };
+
+            let bound = match node.bound {
+                Bound::Constant(constant) => (0, constant, None, 0),
+                Bound::Written(expression, kind, _) => (1, expression, Some(kind), within),
+                Bound::Local(place, kind) => (2, place, Some(kind), 0),
+                Bound::Unknown(kind) => (3, 0, Some(kind), 0),
+            };
+            let next = self.shape_numbers.len() + 1;
+            let n = *self.shape_numbers.entry((node.name, bound, around)).or_insert(next);
+            self.shapes.insert(Rc::as_ptr(node) as usize, (n, b.clone()));
+            left.pop();
+        }
+
+        number(self, bindings).unwrap_or(0)
     }
 
     // Every way the arguments can be constants, each with what those that follow the state have to be for it; none when that is too many.
@@ -897,17 +990,33 @@ impl<'a> Grounder<'a> {
             return self.find_now(reference, bindings);
         }
 
-        let outermost = self.found.is_none();
-        if outermost {
-            self.found = Some(HashMap::new());
-        }
-
+        let opened = self.open_scope();
         let found = self.find_remembered(reference, bindings);
-        if outermost {
-            self.found = None;
+        if opened {
+            self.close_scope();
         }
 
         found
+    }
+
+    // What names with arguments and enum arguments stand for is remembered while the outermost expression is worked on.
+    fn open_scope(&mut self) -> bool {
+        let opened = self.found.is_none();
+        if opened {
+            self.found = Some(HashMap::new());
+        }
+
+        opened
+    }
+
+    fn close_scope(&mut self) {
+        self.found = None;
+        self.asked.clear();
+        self.worked.clear();
+        self.shapes.clear();
+        self.shape_numbers.clear();
+        self.settled.clear();
+        self.remembered.clear();
     }
 
     fn find_remembered(&mut self, reference: &'a Reference, bindings: &Bindings<'a>) -> Option<Found<'a>> {
@@ -937,6 +1046,7 @@ impl<'a> Grounder<'a> {
         let found = self.find_now(reference, bindings);
         if let Some(memory) = &mut self.found {
             memory.insert(key(reference), (bindings.clone(), found.clone()));
+            self.remembered.push(key(reference));
         }
 
         found
@@ -1160,11 +1270,7 @@ impl<'a> Grounder<'a> {
 
     // An expression of this type as a number; a bool is 0 or 1: how many of this one condition hold.
     fn value(&mut self, expression: usize, kind: ValueKind, bindings: &Bindings<'a>) -> Code {
-        let tasks = match kind {
-            ValueKind::Bool => vec![Task::Emit(Op::Save), Task::Condition(expression, bindings.clone(), false), Task::Emit(Op::Count(1))],
-            _ => vec![Task::Value(expression, bindings.clone(), 1)],
-        };
-        self.code(self.span(expression), tasks)
+        self.code(self.span(expression), value_tasks(expression, kind, bindings))
     }
 
     // The same if the type is what is wanted; the mistake is reported otherwise.
@@ -1300,15 +1406,82 @@ impl<'a> Grounder<'a> {
     }
 
     // Grounds one expression, written there. After a mistake the steps mean nothing, but going on finds the mistakes in the rest too.
-    // What names with arguments stand for is remembered until the outermost of these is done.
+    // An enum argument met inside is asked for and not compiled in place; the outermost compile works out what was asked and goes again.
+    // A deep chain of calls then costs rounds in a loop and not the stack.
     fn code(&mut self, whole: &Span, first: Vec<Task<'a>>) -> Code {
-        if self.binary.len() != self.variables.len() {
-            self.binary = Rc::new(self.variables.iter().map(|v| v.min >= 0 && v.max <= 1).collect());
+        if self.depth > 0 {
+            return self.code_once(whole, first);
         }
 
-        let outermost = self.found.is_none();
-        if outermost {
-            self.found = Some(HashMap::new());
+        let opened = self.open_scope();
+        self.depth = 1;
+        let code = loop {
+            if let Some(code) = self.code_round(whole, first.clone()) {
+                break code;
+            }
+
+            self.work_asked();
+        };
+
+        self.depth = 0;
+        if opened {
+            self.close_scope();
+        }
+
+        code
+    }
+
+    // One try: None, with what it did taken back, if it asked for enum arguments that are not worked out yet.
+    fn code_round(&mut self, whole: &Span, tasks: Vec<Task<'a>>) -> Option<Code> {
+        let (errors, bytes, settled, remembered) = (self.errors.len(), self.bytes, self.settled.len(), self.remembered.len());
+        let code = self.code_once(whole, tasks);
+        if self.asked.is_empty() {
+            return Some(code);
+        }
+
+        // What it found came with errors that are taken back, so none of it is kept.
+        self.errors.truncate(errors);
+        self.bytes = bytes;
+        for key in self.settled.drain(settled..) {
+            self.constant_values.remove(&key);
+        }
+
+        for key in self.remembered.drain(remembered..) {
+            if let Some(found) = &mut self.found {
+                found.remove(&key);
+            }
+        }
+
+        None
+    }
+
+    // Works out the enum arguments asked for, each after those it asks for in turn, from a list and not by calls.
+    fn work_asked(&mut self) {
+        let mut left: Vec<(usize, ValueKind, Bindings<'a>)> = std::mem::take(&mut self.asked).into_iter().rev().collect();
+        while let Some((argument, wanted, bindings)) = left.pop() {
+            let key = (argument, wanted, self.shape(&bindings));
+            if self.worked.contains_key(&key) {
+                continue;
+            }
+
+            let errors = self.errors.len();
+            match self.code_round(self.span(argument), value_tasks(argument, wanted, &bindings)) {
+                Some(code) => {
+                    let said = self.errors.split_off(errors);
+                    self.worked.insert(key, (code, said));
+                }
+                None => {
+                    let asked = std::mem::take(&mut self.asked);
+                    left.push((argument, wanted, bindings));
+                    left.extend(asked.into_iter().rev());
+                }
+            }
+        }
+    }
+
+    fn code_once(&mut self, whole: &Span, first: Vec<Task<'a>>) -> Code {
+        if self.binary.len() != self.variables.len() {
+            self.binary = Rc::new(self.variables.iter().map(|v| v.min >= 0 && v.max <= 1).collect());
         }
 
         let mut out = Steps { binary: self.binary.clone(), ..Steps::default() };
@@ -1383,14 +1556,11 @@ impl<'a> Grounder<'a> {
                     if let Some(value) = out.settle(is_bool)
                         && let Some(arguments) = arguments
                     {
+                        self.settled.push((symbol, arguments.clone()));
                         self.constant_values.insert((symbol, arguments), value);
                     }
                 }
             }
-        }
-
-        if outermost {
-            self.found = None;
         }
 
         let Steps { mut steps, places, .. } = out;
@@ -2238,6 +2408,14 @@ fn guard_tasks<'a>(guards: &[(usize, i64)], bindings: &Bindings<'a>, failed: usi
 fn landing(skips: &mut Vec<Vec<usize>>) -> usize {
     skips.push(Vec::new());
     skips.len() - 1
+}
+
+// The steps of an expression of this type as a number; a bool is 0 or 1: how many of this one condition hold.
+fn value_tasks<'a>(expression: usize, kind: ValueKind, bindings: &Bindings<'a>) -> Vec<Task<'a>> {
+    match kind {
+        ValueKind::Bool => vec![Task::Emit(Op::Save), Task::Condition(expression, bindings.clone(), false), Task::Emit(Op::Count(1))],
+        _ => vec![Task::Value(expression, bindings.clone(), 1)],
+    }
 }
 
 // The steps of a value of this type.

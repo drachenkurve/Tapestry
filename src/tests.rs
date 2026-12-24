@@ -2620,6 +2620,11 @@ fn arguments_keep_their_failures_and_nest_deeply() {
     assert_eq!(messages(&deep_enum), Vec::<String>::new());
     let deep_int = format!("int 그대로(int x) {{ return x; }} start 메가톤; stage 메가톤 {{}} ending 끝 when {}1{} == 1;", "그대로(".repeat(n), ")".repeat(n));
     assert_eq!(messages(&deep_int), Vec::<String>::new());
+
+    // Each function passes on what the next one gives, so the chain goes through the bodies.
+    let chain: String = (0..n).map(|i| format!("동료 고리_{i}() {{ return 그대로(고리_{}()); }} ", i + 1)).collect();
+    let deep_calls = format!("enum 동료 {{ 도그미트 }} 동료 그대로(동료 x) {{ return x; }} {chain}동료 고리_{n}() {{ return 도그미트; }} start 메가톤; stage 메가톤 {{}} ending 끝 when 고리_0() == 도그미트;");
+    assert_eq!(messages(&deep_calls), Vec::<String>::new());
 }
 
 // An argument for a parameter that the function never reads still has to have its type.
