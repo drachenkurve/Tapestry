@@ -2597,3 +2597,20 @@ fn a_count_of_an_int_comparison_is_not_the_int() {
     let source = "enum 동료 { 도그미트 } int[0, 2] 캡 = 2; start 메가톤; stage 메가톤 {} ending 끝; assert 맞음 always(count(동료 x) (캡 == 1) == 0);";
     assert_eq!(messages(source), Vec::<String>::new());
 }
+
+// An argument that can fail is worked out even where the choice it makes needs no test, and a deep nesting of calls does not use the stack.
+#[test]
+fn arguments_keep_their_failures_and_nest_deeply() {
+    let failing = "enum 동료 { 도그미트 } int[0, 1] 캡 = 0; bool 떠남[동료] = true;
+        동료 고르기() { if (1 / 캡 > 0) { return 도그미트; } return 도그미트; }
+        start 메가톤; stage 메가톤 {} ending 끝 when 떠남[고르기()];";
+    assert!(has(&messages(failing), "division by zero"), "{:?}", messages(failing));
+    let assigned = failing.replace("ending 끝 when 떠남[고르기()];", "stage 메가톤_끝 {} ending 끝; checkpoint 바꿈 { 떠남[고르기()] = false; }");
+    assert!(has(&messages(&assigned), "division by zero"), "{:?}", messages(&assigned));
+
+    let n = 20_000;
+    let deep_enum = format!("enum 동료 {{ 도그미트 }} 동료 그대로(동료 x) {{ return x; }} bool 떠남[동료] = true; start 메가톤; stage 메가톤 {{}} ending 끝 when 떠남[{}도그미트{}];", "그대로(".repeat(n), ")".repeat(n));
+    assert_eq!(messages(&deep_enum), Vec::<String>::new());
+    let deep_int = format!("int 그대로(int x) {{ return x; }} start 메가톤; stage 메가톤 {{}} ending 끝 when {}1{} == 1;", "그대로(".repeat(n), ")".repeat(n));
+    assert_eq!(messages(&deep_int), Vec::<String>::new());
+}

@@ -93,6 +93,7 @@ impl Drop for Bindings<'_> {
 }
 
 // What a name stands for where a value is expected.
+#[derive(Clone)]
 enum Found<'a> {
     // The enum, and the position of its constant.
     Constant(usize, usize),
@@ -104,6 +105,8 @@ enum Found<'a> {
     // One of several by the state: each with the expressions, written under these names, that have to be at these positions of their enums for it.
     Choice(Bindings<'a>, Vec<(Guards, Found<'a>)>),
     Unknown(ValueKind),
+    // Arguments that can fail are worked out first, so that their failure is not lost when the choice needs no test.
+    Checked(Bindings<'a>, Vec<usize>, Box<Found<'a>>),
 }
 
 // Expressions of an enum, and the position each has to have.
@@ -170,6 +173,7 @@ impl Found<'_> {
             Found::Definition(.., kind) => *kind,
             Found::Choice(_, alternatives) => alternatives.first().map_or(ValueKind::Int, |(_, found)| found.kind()),
             Found::Unknown(kind) => *kind,
+            Found::Checked(.., found) => found.kind(),
         }
     }
 }
@@ -256,6 +260,9 @@ struct SchemaEntry<'a> {
 }
 
 // Everything declared is found by its symbol.
+// What names with arguments were found to stand for, by the name and the bindings, with the bindings kept alive.
+type Remembered<'a> = HashMap<(usize, usize), (Bindings<'a>, Option<Found<'a>>)>;
+
 struct Grounder<'a> {
     tree: &'a Tree,
     names: &'a Names,
@@ -291,6 +298,11 @@ struct Grounder<'a> {
     ahead: Vec<Goal>,
     // Set once there is no more room; from then on nothing more is grounded, and this is the one error reported.
     too_large: Option<Diagnostic>,
+    // Arguments of an enum whose steps can fail.
+    failing: HashSet<usize>,
+    // While one expression is compiled, what each name with arguments was found to stand for, by the name and the bindings.
+    // The bindings are kept with it, so that no other bindings can take their address meanwhile.
+    found: Option<Remembered<'a>>,
     // Whether each variable can only be 0 or 1, made again when variables are added.
     binary: Rc<Vec<bool>>,
 }
@@ -336,6 +348,8 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
         ending_index: HashMap::new(),
         ahead: Vec::new(),
         too_large: None,
+        failing: HashSet::new(),
+        found: None,
         binary: Rc::default(),
     };
 
@@ -812,6 +826,10 @@ impl<'a> Grounder<'a> {
         }
 
         let code = self.value(argument, wanted, bindings);
+        if code.places.is_some() {
+            self.failing.insert(argument);
+        }
+
         if code.places.is_some() || code.steps.iter().any(|op| matches!(op, Op::Add(..) | Op::TestVariable(..) | Op::Stage(..))) {
             return Some(Chosen::Follows(argument));
         }
@@ -826,28 +844,105 @@ impl<'a> Grounder<'a> {
     }
 
     // Every way the arguments can be constants, each with what those that follow the state have to be for it; none when that is too many.
+    // Each way costs its constants and its guards; they are counted out one by one, like the digits of a number.
     fn ways(&mut self, chosen: &[Chosen], enumerations: &[usize]) -> Vec<(Vec<usize>, Guards)> {
-        let sizes = |g: &Self, enumeration: usize| g.enumerations[enumeration].constants.len();
-        let count = chosen.iter().zip(enumerations).filter(|(chosen, _)| matches!(chosen, Chosen::Follows(_))).fold(1usize, |count, (_, &enumeration)| count.saturating_mul(sizes(self, enumeration)));
-        if count > 1 && !self.grow(count.saturating_mul(STEP)) {
+        let sizes: Vec<usize> = chosen.iter().zip(enumerations).map(|(chosen, &e)| if let Chosen::Follows(_) = chosen { self.enumerations[e].constants.len() } else { 1 }).collect();
+        let count = sizes.iter().fold(1usize, |count, &size| count.saturating_mul(size));
+        let follows = chosen.iter().filter(|chosen| matches!(chosen, Chosen::Follows(_))).count();
+        let each = STEP.saturating_add(chosen.len() * std::mem::size_of::<usize>()).saturating_add(follows * std::mem::size_of::<(usize, i64)>());
+        if count > 1 && !self.grow(count.saturating_mul(each)) {
             return Vec::new();
         }
 
-        let mut ways: Vec<(Vec<usize>, Guards)> = vec![(Vec::new(), Vec::new())];
-        for (chosen, &enumeration) in chosen.iter().zip(enumerations) {
-            let constants = match *chosen {
-                Chosen::Constant(constant) => vec![(constant, None)],
-                Chosen::Follows(expression) => self.enumerations[enumeration].constants.iter().enumerate().map(|(position, &constant)| (constant, Some((expression, position as i64)))).collect(),
-            };
-            ways = ways.iter().flat_map(|(before, guards)| constants.iter().map(move |(constant, guard)| ([before.as_slice(), &[*constant]].concat(), guards.iter().copied().chain(*guard).collect()))).collect();
+        let mut ways = Vec::with_capacity(count);
+        let mut digits = vec![0; chosen.len()];
+        for _ in 0..count {
+            let mut constants = Vec::with_capacity(chosen.len());
+            let mut guards = Vec::with_capacity(follows);
+            for ((chosen, &e), &digit) in chosen.iter().zip(enumerations).zip(&digits) {
+                match *chosen {
+                    Chosen::Constant(constant) => constants.push(constant),
+                    Chosen::Follows(expression) => {
+                        constants.push(self.enumerations[e].constants[digit]);
+                        guards.push((expression, digit as i64));
+                    }
+                }
+            }
+
+            ways.push((constants, guards));
+            for (digit, &size) in digits.iter_mut().zip(&sizes).rev() {
+                *digit += 1;
+                if *digit < size {
+                    break;
+                }
+
+                *digit = 0;
+            }
         }
 
         ways
     }
 
+    // The arguments among these that follow the state and can fail.
+    fn failing_of(&self, chosen: &[Chosen]) -> Vec<usize> {
+        chosen.iter().filter_map(|chosen| if let Chosen::Follows(e) = chosen { Some(*e) } else { None }).filter(|e| self.failing.contains(e)).collect()
+    }
+
     // What a name means where a value is expected: a parameter, a variable, a const, a function, an enum constant, or `true` and `false`, the first that fits.
     // A parameter hides everything declared outside, as in C#.
+    // One with arguments is found after the names with arguments nested in them, from the innermost out, and each is remembered:
+    // finding the outer one then only looks them up, so a deep nesting costs a loop and not the stack.
     fn find(&mut self, reference: &'a Reference, bindings: &Bindings<'a>) -> Option<Found<'a>> {
+        if reference.arguments.is_empty() {
+            return self.find_now(reference, bindings);
+        }
+
+        let outermost = self.found.is_none();
+        if outermost {
+            self.found = Some(HashMap::new());
+        }
+
+        let found = self.find_remembered(reference, bindings);
+        if outermost {
+            self.found = None;
+        }
+
+        found
+    }
+
+    fn find_remembered(&mut self, reference: &'a Reference, bindings: &Bindings<'a>) -> Option<Found<'a>> {
+        let key = |reference: &Reference| (std::ptr::from_ref(reference) as usize, bindings.0.as_ref().map_or(0, |b| Rc::as_ptr(b) as usize));
+        let remembered = |g: &Self, reference: &Reference| g.found.as_ref().is_some_and(|found| found.contains_key(&key(reference)));
+        if let Some((_, found)) = self.found.as_ref().and_then(|found| found.get(&key(reference))) {
+            return found.clone();
+        }
+
+        // The ones nested in it that are not remembered yet, innermost last, so they are found innermost first.
+        let tree = self.tree;
+        let (mut nested, mut left) = (Vec::new(), reference.arguments.clone());
+        while let Some(expression) = left.pop() {
+            if let ExpressionKind::Name(inner) = &tree.expressions[expression].kind
+                && !inner.arguments.is_empty()
+                && !remembered(self, inner)
+            {
+                nested.push(expression);
+                left.extend(inner.arguments.iter().copied());
+            }
+        }
+
+        for &expression in nested.iter().rev() {
+            let _ = self.kind(expression, bindings);
+        }
+
+        let found = self.find_now(reference, bindings);
+        if let Some(memory) = &mut self.found {
+            memory.insert(key(reference), (bindings.clone(), found.clone()));
+        }
+
+        found
+    }
+
+    fn find_now(&mut self, reference: &'a Reference, bindings: &Bindings<'a>) -> Option<Found<'a>> {
         let (path, span) = (&reference.path, &reference.span);
         if reference.is_stage() {
             self.errors.push(Diagnostic::error("`stage` is not a value of its own", span.clone(), "the current stage").note("compare it, as in `stage == <name>`"));
@@ -914,7 +1009,8 @@ impl<'a> Grounder<'a> {
                     let ways = self.ways(&chosen, &indices);
                     let entries = &self.tables.get(&symbol)?.entries;
                     let alternatives = ways.into_iter().map(|(constants, guards)| (guards, Found::Written(entries.get(&constants).copied().unwrap_or(declaration.body), gives, Bindings::default())));
-                    return one_of(alternatives.collect(), bindings);
+                    let failing = self.failing_of(&chosen);
+                    return one_of(alternatives.collect(), bindings, failing);
                 }
 
                 let types = self.parameter_types(definition.parameters())?;
@@ -945,7 +1041,8 @@ impl<'a> Grounder<'a> {
                         .collect();
                     (guards, Found::Definition(symbol, definition, Bindings::new(definition.parameters(), bounds), gives))
                 });
-                one_of(alternatives.collect(), bindings)
+                let alternatives = alternatives.collect();
+                one_of(alternatives, bindings, self.failing_of(&chosen))
             }
             SymbolKind::Constant => {
                 if reference.brackets != Brackets::None {
@@ -981,7 +1078,8 @@ impl<'a> Grounder<'a> {
                     let offset = indices.iter().zip(&constants).fold(0, |offset, (&enumeration, &constant)| offset * self.enumerations[enumeration].constants.len() + self.constants[constant].position);
                     (guards, Found::Variable(base + offset, kind))
                 });
-                one_of(alternatives.collect(), bindings)
+                let alternatives = alternatives.collect();
+                one_of(alternatives, bindings, self.failing_of(&chosen))
             }
         }
     }
@@ -1122,9 +1220,15 @@ impl<'a> Grounder<'a> {
     }
 
     // Grounds one expression, written there. After a mistake the steps mean nothing, but going on finds the mistakes in the rest too.
+    // What names with arguments stand for is remembered until the outermost of these is done.
     fn code(&mut self, whole: &Span, first: Vec<Task<'a>>) -> Code {
         if self.binary.len() != self.variables.len() {
             self.binary = Rc::new(self.variables.iter().map(|v| v.min >= 0 && v.max <= 1).collect());
+        }
+
+        let outermost = self.found.is_none();
+        if outermost {
+            self.found = Some(HashMap::new());
         }
 
         let mut out = Steps { binary: self.binary.clone(), ..Steps::default() };
@@ -1203,6 +1307,10 @@ impl<'a> Grounder<'a> {
                     }
                 }
             }
+        }
+
+        if outermost {
+            self.found = None;
         }
 
         let Steps { mut steps, places, .. } = out;
@@ -1287,6 +1395,11 @@ impl<'a> Grounder<'a> {
             Found::Written(value, ValueKind::Int, bindings) => tasks.push(Task::Number(value, bindings, times)),
             Found::Written(value, _, bindings) => tasks.push(Task::Value(value, bindings, times)),
             Found::Unknown(kind) => tasks.push(unknown(kind)),
+            Found::Checked(bindings, failing, found) => {
+                // Each is worked out and counted 0 times: only its failure matters.
+                tasks.extend(failing.into_iter().flat_map(|e| [Task::Begin, Task::Value(e, bindings.clone(), 1), Task::Join(0)]));
+                self.found_tasks(*found, times, skips, tasks);
+            }
             Found::Choice(bindings, alternatives) => {
                 // A number is worked out on its own, because deciding between them uses the running number.
                 let is_bool = alternatives.first().is_some_and(|(_, found)| found.kind() == ValueKind::Bool);
@@ -1911,7 +2024,16 @@ impl<'a> Grounder<'a> {
     fn assign(&mut self, reference: &'a Reference, arithmetic: Option<Arithmetic>, value: usize, span: &Span, bindings: &Bindings<'a>, out: &mut Vec<Change>) {
         let n = reference.path.name.text.as_str();
         // Its brackets and arguments are checked the same way as where it is read.
-        let alternatives = match self.find(reference, bindings) {
+        let mut found = self.find(reference, bindings);
+        // Arguments of the index that can fail are worked out before the change, whichever variable it changes.
+        if let Some(Found::Checked(around, failing, inside)) = found {
+            let tasks = failing.into_iter().flat_map(|e| [Task::Begin, Task::Value(e, around.clone(), 1), Task::Join(0)]).collect();
+            let worked = self.code(&reference.span, tasks);
+            out.push(Change::Unless(worked, out.len() + 1));
+            found = Some(*inside);
+        }
+
+        let alternatives = match found {
             Some(Found::Choice(_, alternatives)) => alternatives,
             Some(found) => vec![(Vec::new(), found)],
             None => return,
@@ -2014,12 +2136,14 @@ fn place_of<T: PartialEq>(list: &mut Vec<T>, item: T) -> usize {
 }
 
 // The one thing a name stands for, or a choice between several by what its arguments are in a state.
-fn one_of<'a>(mut alternatives: Vec<(Guards, Found<'a>)>, bindings: &Bindings<'a>) -> Option<Found<'a>> {
-    match alternatives.len() {
+// Arguments that can fail are worked out first: a choice of one needs no test, and the last one of several needs none either.
+fn one_of<'a>(mut alternatives: Vec<(Guards, Found<'a>)>, bindings: &Bindings<'a>, failing: Vec<usize>) -> Option<Found<'a>> {
+    let found = match alternatives.len() {
         0 => None,
         1 => alternatives.pop().map(|(_, found)| found),
         _ => Some(Found::Choice(bindings.clone(), alternatives)),
-    }
+    }?;
+    Some(if failing.is_empty() { found } else { Found::Checked(bindings.clone(), failing, Box::new(found)) })
 }
 
 // The steps that go to `failed` unless every one of these expressions is at its position.
