@@ -37,7 +37,7 @@ The phases are measured; what is inside them is estimated from a sample of the s
 `run` plays on until each play stops. A play counts as endless only when no ending or dead end can be reached any more.
 It reports a long play on stderr every second; Ctrl+C stops it.
 
-The number next to an ending is how many different end states land on it, told apart only by the values the endings read.
+The number next to an ending is how many different end states land on it, told apart by the stage they end in and the values the endings read.
 
 ## Example
 
