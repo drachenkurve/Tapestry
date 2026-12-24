@@ -329,7 +329,8 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
     let crew = Crew::new();
     std::thread::scope(|scope| {
         let crew = &crew;
-        let spawned = (0..(search.threads.max(1) as u64 - 1).min(WORKERS - 1)).filter_map(|number| std::thread::Builder::new().spawn_scoped(scope, move || crew.work(number)).ok());
+        // Numbers have no gaps: a round for n workers wakes those numbered below n, so the first thread the system refuses ends the crew.
+        let spawned = (0..(search.threads.max(1) as u64 - 1).min(WORKERS - 1)).map_while(|number| std::thread::Builder::new().spawn_scoped(scope, move || crew.work(number)).ok());
         crew.workers.get_or_init(|| spawned.map(|handle| handle.thread().clone()).collect());
         let _dismiss = Dismiss(crew);
         explore_with(model, search, visitor, crew)
