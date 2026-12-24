@@ -170,7 +170,7 @@ ending other;                               // no condition: always matches
 | | in a stage | `rule` |
 | | check | `assert` |
 | Specifiers | in front of a declaration | `export`, `const`, `clamp`, `fallback`, `optional` |
-| Clauses | after a rule or ending name | `when`, `limit` |
+| Clauses | after a rule or ending name | `when`, `limit`, `total` |
 | Statements | change | `x = ...;`, `x += ...;` and the like, `stage = ...;` |
 | | flow | `if`, `else`, `foreach`, `return` |
 | | declaration in a block | `const` |
@@ -215,7 +215,8 @@ An enum cannot be called `bool`, `int`, `clamp` or `const`, which stand where a 
 | `rule` | stage body | a choice: an optional condition and a block of statements |
 | `fallback` | before `rule` | fires only when no ordinary rule of the stage applies |
 | `optional` | before `rule` | a choice the player can accept or decline, decided once |
-| `limit` | rule head | fires at most N times |
+| `limit` | rule head | each instance fires at most N times |
+| `total` | rule head | all instances together fire at most N times |
 | `when` | rule head, ending | the condition under which the rule fires or the ending matches |
 | `clamp` | declaration, before `int` | out-of-range results stop at the bound instead of failing |
 | `true`, `false` | `bool` value | the two bool values |
@@ -258,7 +259,7 @@ entry       = "[" path { "," path } "]" "=" expression ;
 parameters  = "(" parameter { "," parameter } ")" ;
 parameter   = type name ;    (* only a function takes "bool" or "int" *)
 rule        = [ "fallback" | "optional" ] "rule" name [ parameters ]
-              [ "limit" expression ] [ "when" expression ] block ;
+              [ "limit" expression ] [ "total" expression ] [ "when" expression ] block ;
 
 block       = "{" { statement } "}" ;
 statement   = "stage" "=" path ";"
@@ -380,7 +381,8 @@ A rule is not a function that something calls: it is a choice the player may tak
 - A state is the current stage, every variable and the rule counters.
 - Statements run in order, also those after `stage = ...;`.
 - An `optional rule` is accepted or declined, once. Declining does not count as firing in `fires`.
-- `limit` only holds a rule back, and its count cannot be read. To count, change a variable in the rule: `int[0, 4] boxes = 0;` and `boxes += 1;`. A fifth time is then an error with its trace, not a rule that silently stops.
+- A rule with parameters is one instance for each combination of constants. `limit` counts each instance on its own, and `total` all of them together: `rule hire(companion x) total 1` hires one companion, `limit 1` each of them once.
+- `limit` and `total` only hold a rule back, and their counts cannot be read. To count, change a variable in the rule: `int[0, 4] boxes = 0;` and `boxes += 1;`. A fifth time is then an error with its trace, not a rule that silently stops.
 - An `int` outside its range is an error, unless it is `clamp`: then it stops at the bound.
 
 `reaches` and `fires` also ask what is still possible in the middle of a play. In a story with an ending `peace` and a last stage `finale`:

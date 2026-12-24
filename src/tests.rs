@@ -491,7 +491,8 @@ fn a_condition_asks_what_is_still_ahead() {
 fn a_repeated_or_late_limit_is_named() {
     let story = |head: &str| messages(&format!("bool 떠남 = false; start 메가톤; stage 메가톤 {{ rule 이별 {head} {{ 떠남 = true; }} }} ending 끝 when 떠남;"));
     assert_eq!(story("limit 1 limit 2"), ["`limit` is given twice"]);
-    assert_eq!(story("when !떠남 limit 1"), ["`limit` stands before `when`"]);
+    assert_eq!(story("when !떠남 limit 1"), ["`limit` stands before `total` and `when`"]);
+    assert_eq!(story("total 1 limit 1"), ["`limit` stands before `total` and `when`"]);
 }
 
 #[test]
@@ -2667,4 +2668,21 @@ fn a_fold_has_its_body_in_its_brackets() {
     assert_eq!(verdict("sum(상점 x, 값[x] + 1) == 17"), Ok(true));
     assert_eq!(verdict("sum(상점 x, 값[x]) + 1 == 15"), Ok(true));
     assert_eq!(verdict("sum(상점 x) 값[x] == 14").unwrap_err(), ["the body of a fold goes inside its brackets"]);
+}
+
+// `limit` counts each instance on its own, `total` all of them together.
+#[test]
+fn total_counts_every_instance_together() {
+    let story = |clauses: &str, claim: &str| {
+        format!("enum 동료 {{ 도그미트, 포크스, 카론 }} int[0, 9] 고용[동료] = 0; start 메가톤;
+            stage 메가톤 {{ rule 고용하기(동료 x) {clauses} {{ 고용[x] += 1; }} }} ending 끝; assert 고용_수 {claim};")
+    };
+    let holds = |clauses: &str, claim: &str| messages(&story(clauses, claim)).is_empty();
+    assert!(holds("total 1", "always(sum(동료 x, 고용[x]) <= 1) && sometimes(sum(동료 x, 고용[x]) == 1)"));
+    assert!(holds("limit 1", "sometimes(sum(동료 x, 고용[x]) == 3)"));
+    assert!(holds("limit 2 total 3", "always(sum(동료 x, 고용[x]) <= 3) && sometimes(고용[도그미트] == 2) && !sometimes(고용[포크스] == 3)"));
+    assert!(!holds("total 1", "sometimes(sum(동료 x, 고용[x]) == 2)"));
+    assert!(messages(&story("when true total 1", "always(true)")).iter().any(|m| m == "`total` stands before `when`"));
+    let optional = story("total 1", "always(true)").replace("rule 고용하기", "optional rule 고용하기");
+    assert!(messages(&optional).iter().any(|m| m == "an `optional rule` is decided once and takes no `total`"));
 }

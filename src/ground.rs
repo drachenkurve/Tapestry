@@ -256,6 +256,8 @@ struct SchemaEntry<'a> {
     counters: HashMap<Vec<usize>, usize>,
     // Whether an optional rule instance was accepted or declined.
     decided: HashMap<Vec<usize>, usize>,
+    // How often its instances fired together, for its `total`.
+    total: Option<usize>,
     // The grounded rule of each instance.
     instances: HashMap<Vec<usize>, usize>,
 }
@@ -2063,12 +2065,12 @@ impl<'a> Grounder<'a> {
         self.checking = false;
     }
 
-    // The constant after `limit`; one below 0 is reported and raised to it.
-    fn limit(&mut self, written: Option<usize>) -> Option<u32> {
+    // The constant after `limit` or `total`; one below 0 is reported and raised to it.
+    fn limit(&mut self, written: Option<usize>, word: &str) -> Option<u32> {
         let written = written?;
         let value = self.constant(written, ValueKind::Int)?;
         if value < 0 {
-            self.errors.push(Diagnostic::error("`limit` must be at least 0", self.tree.expressions[written].span.clone(), format!("this is {value}")));
+            self.errors.push(Diagnostic::error(format!("`{word}` must be at least 0"), self.tree.expressions[written].span.clone(), format!("this is {value}")));
         }
 
         Some(value.clamp(0, i64::from(u32::MAX)) as u32)
@@ -2093,11 +2095,15 @@ impl<'a> Grounder<'a> {
                     continue;
                 };
 
-                if written.kind == RuleKind::Optional && written.limit.is_some() {
-                    self.errors.push(Diagnostic::error("an `optional rule` is decided once and takes no `limit`", written.name.span.clone(), "optional"));
+                for (word, given) in [("limit", written.limit.is_some()), ("total", written.total.is_some())] {
+                    if written.kind == RuleKind::Optional && given {
+                        let message = format!("an `optional rule` is decided once and takes no `{word}`");
+                        self.errors.push(Diagnostic::error(message, written.name.span.clone(), "optional"));
+                    }
                 }
 
-                let limit = self.limit(written.limit);
+                let limit = self.limit(written.limit, "limit");
+                let total = self.limit(written.total, "total").map(|total| self.hidden(format!("total({stage_label}.{})", written.name.text), i64::from(total), &written.name.span));
                 let types = self.enum_types(&written.parameters).unwrap_or_default();
                 let (mut counters, mut decided) = (HashMap::new(), HashMap::new());
                 for arguments in self.combinations(&types) {
@@ -2113,7 +2119,7 @@ impl<'a> Grounder<'a> {
 
                 schemas.push(Schema { name: format!("{stage_label}.{}", written.name.text), span: written.name.span.clone() });
                 self.schema_index.insert(symbol, self.schemas.len());
-                self.schemas.push(SchemaEntry { stage, written, types, counters, decided, instances: HashMap::new() });
+                self.schemas.push(SchemaEntry { stage, written, types, counters, decided, total, instances: HashMap::new() });
             }
         }
 
@@ -2140,23 +2146,18 @@ impl<'a> Grounder<'a> {
                     changes.push(Change::Update { variable: counter, arithmetic: Arithmetic::Add, amount: Code::new(vec![Op::AddConstant(1)]), span: written.name.span.clone() });
                 }
 
+                // The shared counter is read by every instance, so it is a condition of each, not a `limit` of its own.
+                if let Some(total) = self.schemas[schema].total {
+                    let most = self.variables[total].max;
+                    put_first(&mut condition, [Op::TestVariable(total as u32, Operator::Less, most)]);
+                    changes.push(Change::Update { variable: total, arithmetic: Arithmetic::Add, amount: Code::new(vec![Op::AddConstant(1)]), span: written.name.span.clone() });
+                }
+
                 let name = self.instance_name(&written.name.text, &arguments, "()");
                 if let Some(&decided) = self.schemas[schema].decided.get(&arguments) {
                     let decide = Change::Set { variable: decided, value: Code::new(vec![Op::AddConstant(1)]), span: written.name.span.clone() };
                     // The test comes first, so that a decided one never fails in its condition.
-                    let before = 2;
-                    for op in &mut condition.steps {
-                        if let Op::SkipIf(_, to) = op {
-                            *to += before as u32;
-                        }
-                    }
-
-                    if let Some(places) = &mut condition.places {
-                        places.steps.iter_mut().for_each(|(step, _)| *step += before);
-                    }
-
-                    let end = (condition.steps.len() + before) as u32;
-                    condition.steps.splice(0..0, [Op::TestVariable(decided as u32, Operator::Equal, 0), Op::SkipIf(false, end)]);
+                    put_first(&mut condition, [Op::TestVariable(decided as u32, Operator::Equal, 0)]);
                     changes.push(decide.clone());
 
                     // Declining has the same condition and only marks the rule as decided.
@@ -2587,6 +2588,23 @@ impl Steps {
             }
         }
     }
+}
+
+// Puts a test in front of a condition: where it fails, the condition fails without working out the rest.
+fn put_first(condition: &mut Code, test: [Op; 1]) {
+    let before = 2;
+    for op in &mut condition.steps {
+        if let Op::SkipIf(_, to) = op {
+            *to += before as u32;
+        }
+    }
+
+    if let Some(places) = &mut condition.places {
+        places.steps.iter_mut().for_each(|(step, _)| *step += before);
+    }
+
+    let end = (condition.steps.len() + before) as u32;
+    condition.steps.splice(0..0, [test[0], Op::SkipIf(false, end)]);
 }
 
 fn constant(steps: &[Op]) -> Option<i64> {

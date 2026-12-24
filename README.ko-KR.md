@@ -170,7 +170,7 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 | | 스테이지 안 | `rule` |
 | | 검사 | `assert` |
 | 한정자 | 선언 앞 | `export`, `const`, `clamp`, `fallback`, `optional` |
-| 절 | 규칙이나 엔딩의 이름 뒤 | `when`, `limit` |
+| 절 | 규칙이나 엔딩의 이름 뒤 | `when`, `limit`, `total` |
 | 문장 | 변경 | `x = ...;`, `x += ...;` 등, `stage = ...;` |
 | | 흐름 | `if`, `else`, `foreach`, `return` |
 | | 블록 안의 선언 | `const` |
@@ -215,7 +215,8 @@ enum 이름으로는 타입 자리에 오는 `bool`, `int`, `clamp`, `const`를 
 | `rule` | 스테이지 본문 | 선택지: 생략할 수 있는 조건과 문장 블록 |
 | `fallback` | `rule` 앞 | 같은 스테이지의 일반 규칙이 하나도 적용되지 않을 때만 발동합니다 |
 | `optional` | `rule` 앞 | 받거나 거절할 수 있는 선택지. 한 번만 결정합니다 |
-| `limit` | 규칙 머리 | 최대 N번까지만 발동합니다 |
+| `limit` | 규칙 머리 | 인스턴스마다 최대 N번까지만 발동합니다 |
+| `total` | 규칙 머리 | 모든 인스턴스를 합쳐 최대 N번까지만 발동합니다 |
 | `when` | 규칙 머리, 엔딩 | 규칙이 발동하거나 엔딩이 맞는 조건 |
 | `clamp` | 선언, `int` 앞 | 범위를 넘으면 오류 대신 경계에서 멈춥니다 |
 | `true`, `false` | `bool` 값 | bool의 두 값 |
@@ -258,7 +259,7 @@ entry       = "[" path { "," path } "]" "=" expression ;
 parameters  = "(" parameter { "," parameter } ")" ;
 parameter   = type name ;    (* "bool"과 "int"는 함수에만 *)
 rule        = [ "fallback" | "optional" ] "rule" name [ parameters ]
-              [ "limit" expression ] [ "when" expression ] block ;
+              [ "limit" expression ] [ "total" expression ] [ "when" expression ] block ;
 
 block       = "{" { statement } "}" ;
 statement   = "stage" "=" path ";"
@@ -380,7 +381,8 @@ ending `둘_다_완료` prints:
 - 상태는 현재 스테이지, 모든 변수, 규칙 카운터로 이루어집니다.
 - 문장은 적힌 순서대로 실행됩니다. `stage = ...;` 뒤의 문장도 실행됩니다.
 - `optional rule`은 받거나 거절하고, 한 번만 결정합니다. 거절은 `fires`에서 발동으로 치지 않습니다.
-- `limit`은 규칙을 막기만 하고 횟수를 읽을 수는 없습니다. 횟수를 세려면 규칙에서 변수를 바꿉니다: `int[0, 4] 상자_수 = 0;`과 `상자_수 += 1;`. 다섯 번째 발동이 가능하면 규칙이 조용히 멈추지 않고 재현 경로와 함께 오류가 납니다.
+- 파라미터가 있는 규칙은 상수 조합마다 인스턴스가 하나씩입니다. `limit`은 인스턴스마다 따로 세고, `total`은 모두 합쳐 셉니다: `rule 고용(동료 x) total 1`은 동료 한 명만 고용하고, `limit 1`은 동료마다 한 번씩 고용합니다.
+- `limit`과 `total`은 규칙을 막기만 하고 횟수를 읽을 수는 없습니다. 횟수를 세려면 규칙에서 변수를 바꿉니다: `int[0, 4] 상자_수 = 0;`과 `상자_수 += 1;`. 다섯 번째 발동이 가능하면 규칙이 조용히 멈추지 않고 재현 경로와 함께 오류가 납니다.
 - `int`가 범위를 벗어나면 오류입니다. `clamp`인 `int`는 경계에서 멈춥니다.
 
 `reaches`와 `fires`는 플레이 도중에 아직 가능한 것도 물을 수 있습니다. 엔딩 `평화`와 마지막 스테이지 `결말`이 있는 이야기의 예시입니다.

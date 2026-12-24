@@ -700,7 +700,7 @@ impl Parser<'_> {
 
         let name = self.name()?;
         let parameters = self.optional_parameters()?;
-        let mut rule = Rule { name, parameters, limit: None, kind, condition: None, statements: Vec::new() };
+        let mut rule = Rule { name, parameters, limit: None, total: None, kind, condition: None, statements: Vec::new() };
         if let Err(error) = self.clauses(&mut rule) {
             self.report(error);
             // The block is read all the same.
@@ -724,13 +724,19 @@ impl Parser<'_> {
             rule.limit = Some(self.expression()?);
         }
 
+        if self.eat_keyword("total") {
+            rule.total = Some(self.expression()?);
+        }
+
         if self.eat_keyword("when") {
             rule.condition = Some(self.expression()?);
         }
 
-        if self.is_word_at(0, "limit") {
-            let message = if rule.limit.is_some() { "`limit` is given twice" } else { "`limit` stands before `when`" };
-            return Err(Diagnostic::error(message, self.span(), "here").note("write `rule name limit N when condition { ... }`"));
+        for (word, given, after) in [("limit", rule.limit.is_some(), "`total` and `when`"), ("total", rule.total.is_some(), "`when`")] {
+            if self.is_word_at(0, word) {
+                let message = if given { format!("`{word}` is given twice") } else { format!("`{word}` stands before {after}") };
+                return Err(Diagnostic::error(message, self.span(), "here").note("write `rule name limit N total M when condition { ... }`"));
+            }
         }
 
         if self.is_symbol("{") { Ok(()) } else { Err(self.unexpected("`{`")) }

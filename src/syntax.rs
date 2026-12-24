@@ -211,8 +211,10 @@ pub enum RuleKind {
 pub struct Rule {
     pub name: Name,
     pub parameters: Vec<Parameter>,
-    // Fires at most this many times.
+    // Each instance fires at most this many times.
     pub limit: Option<usize>,
+    // All instances together fire at most this many times.
+    pub total: Option<usize>,
     pub kind: RuleKind,
     pub condition: Option<usize>,
     pub statements: Vec<usize>,
