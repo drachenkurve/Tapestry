@@ -19,6 +19,7 @@ tapestry run story.tap [--runs N] [--seed SEED] [--checkpoint NAME]
 tapestry play story.tap [--checkpoint NAME]
 tapestry dot story.tap [--limit STATES] > graph.dot
 tapestry lsp
+tapestry --help | --version
 ```
 
 | Command | What it does |

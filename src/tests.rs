@@ -2254,6 +2254,10 @@ fn command_line_arguments_parse() {
     assert_eq!(parse_arguments(&["x.tap".to_string()]).unwrap().command, "check");
     let threads = |n: &str| parse_arguments(&["x.tap", "--threads", n].map(String::from)).map(|a| a.threads);
     assert_eq!((threads("3"), threads("0").is_err()), (Ok(3), true));
+    let command = |words: &[&str]| parse_arguments(&words.iter().map(|word| word.to_string()).collect::<Vec<_>>()).map(|a| a.command);
+    assert_eq!(command(&["--help"]), Ok("help".to_string()));
+    assert_eq!(command(&["run", "a.tap", "-h"]), Ok("help".to_string()));
+    assert_eq!(command(&["--version"]), Ok("version".to_string()));
 }
 
 // Whatever a story holds, it ends in a result or an error, never in a crash.

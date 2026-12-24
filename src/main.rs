@@ -33,7 +33,8 @@ const USAGE: &str = "usage:
   tapestry run <file.tap> [--runs N] [--seed SEED] [--checkpoint NAME]
   tapestry play <file.tap> [--checkpoint NAME]
   tapestry dot <file.tap> [--limit STATES]
-  tapestry lsp";
+  tapestry lsp
+  tapestry --help | --version";
 
 struct Arguments {
     command: String,
@@ -49,8 +50,18 @@ struct Arguments {
 fn parse_arguments(raw: &[String]) -> Result<Arguments, String> {
     let mut words = raw.iter();
     let first = words.next().ok_or(USAGE)?;
+    let alone = |command: &str| Arguments { command: command.to_string(), file: String::new(), runs: 0, seed: None, checkpoint: None, limit: 0, threads: 0, profile: false };
+
+    if raw.iter().any(|word| word == "--help" || word == "-h") || first == "help" {
+        return Ok(alone("help"));
+    }
+
+    if first == "--version" || first == "-V" {
+        return Ok(alone("version"));
+    }
+
     if first == "lsp" {
-        return Ok(Arguments { command: first.clone(), file: String::new(), runs: 0, seed: None, checkpoint: None, limit: 0, threads: 0, profile: false });
+        return Ok(alone("lsp"));
     }
 
     let (command, file) = if ["check", "run", "play", "dot"].contains(&first.as_str()) {
@@ -93,6 +104,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    match arguments.command.as_str() {
+        "help" => return print(&format!("{USAGE}\n")),
+        "version" => return print(&format!("tapestry {}\n", env!("CARGO_PKG_VERSION"))),
+        _ => {}
+    }
 
     if arguments.command == "lsp" {
         if let Err(error) = lsp::serve() {
