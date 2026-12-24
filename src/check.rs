@@ -642,7 +642,9 @@ fn look_ahead(model: &Model, graph: &Graph, findings: &mut Findings, search: &Se
 
     // The states go by in blocks, each shared out among the threads, and between blocks it asks whether to go on.
     let codes = [&model.always, &model.sometimes];
-    let mut shares: Vec<Share> = (0..threads.max(1)).map(|_| Share { range: 0..0, hits: codes.map(|codes| vec![None; codes.len()]), faults: Vec::new() }).collect();
+    // No more threads than the search itself uses, and none without a block of states to judge.
+    let threads = threads.min(SHARDS).min(count.div_ceil(BLOCK)).max(1);
+    let mut shares: Vec<Share> = (0..threads).map(|_| Share { range: 0..0, hits: codes.map(|codes| vec![None; codes.len()]), faults: Vec::new() }).collect();
     let later = &findings.later;
     for block in (0..count).step_by(BLOCK * shares.len()) {
         if (search.stop)(0) {
