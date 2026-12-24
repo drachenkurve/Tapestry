@@ -417,20 +417,20 @@ Plays from a checkpoint are searched for dead ends, loops and range errors. Thei
 
 ## Performance
 
-Times of `tapestry check` for stories of 10^5, 10^6 and 10^7 states.
+Time and peak memory of `tapestry check` for stories of 10^5, 10^6 and 10^7 states.
 
 | Threads \ states | 100,000 | 1,000,000 | 10,000,000 |
 | ---: | ---: | ---: | ---: |
-| 1 | 0.07 s | 0.71 s | 8.77 s |
-| 2 | 0.04 s | 0.44 s | 5.11 s |
-| 4 | 0.04 s | 0.32 s | 3.46 s |
-| 8 | 0.03 s | 0.25 s | 2.74 s |
-| 16 | 0.03 s | 0.23 s | 2.94 s |
-| Peak memory, any number of threads | 17 MB | 98 MB | 582 MB |
+| 1 | 0.06 s / 13 MB | 0.75 s / 73 MB | 8.91 s / 496 MB |
+| 2 | 0.04 s / 14 MB | 0.44 s / 78 MB | 5.00 s / 517 MB |
+| 4 | 0.03 s / 15 MB | 0.31 s / 81 MB | 2.87 s / 520 MB |
+| 8 | 0.03 s / 16 MB | 0.22 s / 93 MB | 2.25 s / 540 MB |
+| 16 | 0.03 s / 16 MB | 0.22 s / 98 MB | 2.20 s / 584 MB |
 
 - PC: Windows 11, Ryzen 7 5800H (8 cores, 16 threads), 32 GB of memory
 - Stories: 5, 6 or 7 independent `int[0, 9]` variables, each raised by a rule of its own
 - Times: the median of at least five runs, start of the program included
+- Memory: the most the process held in any of those runs
 
 Every independent flag doubles the states, the time and the memory.
 
