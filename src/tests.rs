@@ -2645,3 +2645,11 @@ fn a_fault_shows_its_shortest_trace() {
     let (diagnostics, _) = run(source);
     assert!(diagnostics.iter().any(|d| d.notes.iter().any(|note| note == "trace: start `메가톤` -> 메가톤.쓰기(파우더)")), "{diagnostics:?}");
 }
+
+// An earlier ending that could not be worked out is reported, and the later one is not said to lose to itself.
+#[test]
+fn an_ending_does_not_win_over_itself() {
+    let source = "int[0, 1] 캡 = 0; start 메가톤; stage 메가톤 {} ending 고장 when 1 / 캡 > 0; ending 끝;";
+    let (diagnostics, _) = run(source);
+    assert!(!diagnostics.iter().any(|d| d.message.contains("matches first")), "{diagnostics:?}");
+}

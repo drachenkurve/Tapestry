@@ -916,7 +916,7 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
         for (index, (ending, at)) in model.endings.iter().zip(&findings.ending_at).enumerate() {
             if at.is_none() && !asserted_endings.contains(&index) {
                 diagnostics.push(Diagnostic::error(format!("ending `{}` is unreachable", ending.name), ending.span.clone(), "no play from `start` reaches this ending"));
-                diagnostics.extend(explain_unreachable(model, &graph, &findings.ends_from_start, index));
+                diagnostics.extend(explain_unreachable(model, &graph, &findings.ends_from_start, index, search.stop));
             }
         }
 
@@ -1164,7 +1164,7 @@ fn unread(model: &Model) -> Vec<Diagnostic> {
 }
 
 // Why an ending is never reached: an earlier ending wins, a part never holds, or the parts never hold together.
-fn explain_unreachable(model: &Model, graph: &Graph, ends: &[usize], ending: usize) -> Vec<Diagnostic> {
+fn explain_unreachable(model: &Model, graph: &Graph, ends: &[usize], ending: usize, stop: &Stop) -> Vec<Diagnostic> {
     let target = &model.endings[ending];
     if ends.is_empty() {
         return vec![Diagnostic::information("no play from `start` ever ends", target.span.clone(), "nothing to reach")];
@@ -1172,7 +1172,24 @@ fn explain_unreachable(model: &Model, graph: &Graph, ends: &[usize], ending: usi
 
     // Every ending that wins where this one's condition holds; only one that wins everywhere always matches first.
     let holds_at = |state: usize| target.condition.holds(&graph.states.get(state)).unwrap_or(false);
-    let winners: BTreeSet<usize> = ends.iter().filter(|&&s| holds_at(s)).map(|&s| model.ending(&graph.states.get(s)).ok().flatten().unwrap_or(ending)).collect();
+    // Where an earlier ending could not be worked out, that failure is reported and explains it instead.
+    let mut winners = BTreeSet::new();
+    for (i, &state) in ends.iter().enumerate() {
+        if i.is_multiple_of(BLOCK) && stop(0) {
+            return Vec::new();
+        }
+
+        if holds_at(state) {
+            match model.ending(&graph.states.get(state)) {
+                Ok(Some(winner)) => {
+                    winners.insert(winner);
+                }
+                Ok(None) => {}
+                Err(_) => return Vec::new(),
+            }
+        }
+    }
+
     match winners.iter().copied().collect::<Vec<_>>().as_slice() {
         [] => {}
         [winner] => {
