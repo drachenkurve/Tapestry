@@ -40,6 +40,8 @@ struct Edges {
 const SURE: u32 = 1 << 31;
 // States gone through between two questions whether to go on.
 const BLOCK: usize = 1 << 16;
+// Witnesses replayed between two such questions.
+const WITNESSES: usize = 1 << 10;
 // States that share one place in `Edges::start`; the counts before a state in its group are added up to find its own.
 const GROUP: usize = 16;
 // From here on, sorting the edges of a state is faster than comparing each with the others.
@@ -121,7 +123,14 @@ impl Edges {
         // The rest needs the edges by the state they lead to.
         // First where those of each state end; every one put in place moves that back, down to where they start.
         let mut start = vec![0usize; terminal.len() + 1];
-        self.to.iter().filter(|to| follows(**to)).for_each(|to| start[(to & !SURE) as usize] += 1);
+        for from in 0..terminal.len() {
+            if from.is_multiple_of(BLOCK) && stop(0) {
+                return can_stop;
+            }
+
+            self.of(from).iter().filter(|to| follows(**to)).for_each(|to| start[(to & !SURE) as usize] += 1);
+        }
+
         for i in 0..terminal.len() {
             start[i + 1] += start[i];
         }
@@ -794,7 +803,10 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
         .chain(fired)
         .chain(instances)
         .chain(faults)
-        .filter(|_| !called_off())
+        // Asking costs a turn in the editor, so it asks once for many witnesses.
+        .enumerate()
+        .take_while(|(i, _)| !i.is_multiple_of(WITNESSES) || !called_off())
+        .map(|(_, witness)| witness)
         .filter_map(|(at, rule, in_range)| witness(model, &graph, mask, owners, at, rule, in_range).err())
         .collect();
     if !failed.is_empty() {
@@ -1062,6 +1074,10 @@ fn counter_cost(model: &Model, graph: &Graph, threads: usize, stop: &Stop) -> Op
 
     // Counting exactly takes a round over all states for each rule, so an estimate in one round picks the ones to name.
     if rules.len() > NAMED_RULES {
+        if stop(0) {
+            return None;
+        }
+
         // A sum, so that the part of one rule can be taken out again.
         let part = |at: usize, place: usize| mix((place as u64) << 32 ^ graph.states.value(at, place) as u64);
         let mut sketches = vec![vec![Sketch([0; SKETCH]); rules.len()]; threads];
