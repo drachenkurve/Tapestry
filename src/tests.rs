@@ -2628,3 +2628,11 @@ fn an_unread_argument_is_checked() {
     let source = "int 답(int 무시) { return 42; } start 메가톤; stage 메가톤 {} ending 끝 when 답(true) == 42;";
     assert_eq!(messages(source), ["`true` is a bool, not an int"]);
 }
+
+// An ending that loses to different endings in different plays is not said to lose to one of them always.
+#[test]
+fn an_unreachable_ending_names_every_ending_that_wins() {
+    let source = "bool 고름 = false; start 메가톤; stage 메가톤 { optional rule 고르기 { 고름 = true; } } ending 예 when 고름; ending 아니오 when !고름; ending 그_밖;";
+    let (diagnostics, _) = run(source);
+    assert!(diagnostics.iter().any(|d| d.message == "where its condition holds, an earlier ending matches first: `예`, `아니오`"), "{diagnostics:?}");
+}

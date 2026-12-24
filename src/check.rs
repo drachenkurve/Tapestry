@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::Hasher;
 use std::time::{Duration, Instant};
 
@@ -1127,13 +1127,24 @@ fn explain_unreachable(model: &Model, graph: &Graph, ends: &[usize], ending: usi
         return vec![Diagnostic::information("no play from `start` ever ends", target.span.clone(), "nothing to reach")];
     }
 
+    // Every ending that wins where this one's condition holds; only one that wins everywhere always matches first.
     let holds_at = |state: usize| target.condition.holds(&graph.states.get(state)).unwrap_or(false);
-    if let Some(&shadowed) = ends.iter().find(|&&s| holds_at(s)) {
-        let winner = model.ending(&graph.states.get(shadowed)).ok().flatten().unwrap_or(ending);
-        return vec![
-            Diagnostic::hint(format!("ending `{}` always matches first", model.endings[winner].name), model.endings[winner].span.clone(), "earlier ending")
-                .note(format!("move `{}` above it, or narrow its condition", target.name)),
-        ];
+    let winners: BTreeSet<usize> = ends.iter().filter(|&&s| holds_at(s)).map(|&s| model.ending(&graph.states.get(s)).ok().flatten().unwrap_or(ending)).collect();
+    match winners.iter().copied().collect::<Vec<_>>().as_slice() {
+        [] => {}
+        [winner] => {
+            return vec![
+                Diagnostic::hint(format!("ending `{}` always matches first", model.endings[*winner].name), model.endings[*winner].span.clone(), "earlier ending")
+                    .note(format!("move `{}` above it, or narrow its condition", target.name)),
+            ];
+        }
+        several => {
+            let names: Vec<String> = several.iter().map(|&w| format!("`{}`", model.endings[w].name)).collect();
+            return vec![
+                Diagnostic::hint(format!("where its condition holds, an earlier ending matches first: {}", names.join(", ")), target.span.clone(), "always beaten")
+                    .note(format!("move `{}` above them, or narrow its condition", target.name)),
+            ];
+        }
     }
 
     if target.parts.is_empty() {
