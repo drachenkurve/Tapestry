@@ -2582,3 +2582,11 @@ fn sums_and_comparisons_are_exact() {
     let printed = r#"int[0, 2000000000] 캡 = 2000000000; start 메가톤; stage 메가톤 {} ending 끝 { print($"{캡 * 캡 * 3}"); }"#;
     assert!(has(&messages(printed), "number does not fit in 64 bits"), "{:?}", messages(printed));
 }
+
+// An ending that an assert names inside `always` or `sometimes` is left to the assert, like one it names on its own.
+#[test]
+fn an_ending_named_inside_a_condition_is_left_to_the_assert() {
+    let source = "start 메가톤; stage 메가톤 {} ending 불가능 when false; ending 보통; assert 금지 always(!reaches(불가능));";
+    let found = messages(source);
+    assert!(found.iter().all(|message| !message.contains("unreachable")), "{found:?}");
+}

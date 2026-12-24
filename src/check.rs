@@ -754,17 +754,24 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
     }
 
     // Rules and endings an assert talks about keep quiet about never firing or being unreachable; the assert decides.
+    // Names inside `always` and `sometimes` conditions are the goals of `Model::ahead`.
     let (mut asserted_rules, mut asserted_endings) = (HashSet::new(), HashSet::new());
-    for assert in &model.asserts {
-        for leaf in &assert.checks {
-            match leaf {
-                Check::Fires(schema) => {
-                    asserted_rules.insert(*schema);
-                }
-                Check::Reaches(ending) => {
-                    asserted_endings.insert(*ending);
-                }
-                _ => {}
+    let leaves = model.asserts.iter().flat_map(|assert| &assert.checks).filter_map(|leaf| match leaf {
+        Check::Fires(schema) => Some(Goal::Fires(*schema)),
+        Check::Reaches(ending) => Some(Goal::Ending(*ending)),
+        Check::Instance(place) => Some(Goal::Instance(model.watched[*place])),
+        _ => None,
+    });
+    for goal in leaves.chain(model.ahead.iter().copied()) {
+        match goal {
+            Goal::Fires(schema) => {
+                asserted_rules.insert(schema);
+            }
+            Goal::Instance(rule) => {
+                asserted_rules.insert(model.rules[rule].schema);
+            }
+            Goal::Ending(ending) => {
+                asserted_endings.insert(ending);
             }
         }
     }
