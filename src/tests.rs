@@ -2557,6 +2557,19 @@ fn every_path_starts_at_the_folder_of_the_root() {
     assert_eq!(file_messages(&files), Vec::<String>::new());
 }
 
+// What an assert reports does not depend on the threads: a state after the one that settles a condition is not judged.
+#[test]
+fn assert_faults_do_not_depend_on_threads() {
+    let source = "int[0, 1] 물 = 1; start 메가톤; stage 메가톤 { rule 마시기 { 물 = 0; stage = 텐페니_타워; } } stage 텐페니_타워 {} ending 끝;
+        assert 마실_수_있음 sometimes(reaches(끝) && 1 / 물 > 0);";
+    let model = model(source).1.unwrap();
+    let found = |threads: usize| check::check(&model, threads, search::STATE_LIMIT, false).0.iter().map(|d| d.message.clone()).collect::<Vec<_>>();
+    assert_eq!(found(1), Vec::<String>::new());
+    for threads in [2, 4, 8] {
+        assert_eq!(found(threads), found(1), "{threads} threads");
+    }
+}
+
 // Sums and comparisons are worked out exactly, however the steps were rearranged; only a number that leaves an expression has to fit in 64 bits.
 #[test]
 fn sums_and_comparisons_are_exact() {

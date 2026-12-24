@@ -141,6 +141,9 @@ impl Edges {
     }
 }
 
+// The first fault of each place, with the state where it came up.
+type Faults = Vec<(usize, Box<Fault>)>;
+
 struct Findings<'a> {
     model: &'a Model,
     // The variables the endings read.
@@ -158,8 +161,11 @@ struct Findings<'a> {
     // First state from `start` where each watched rule instance fires.
     fired_instance: Vec<Option<usize>>,
     faults: Vec<Option<(usize, Box<Fault>)>>,
-    // The same for asserts and endings, by where it is written.
+    // The same for endings and their prints, by where it is written.
     judging_faults: BTreeMap<usize, (usize, Box<Fault>)>,
+    // The faults of each `always` and `sometimes` condition, the first of each place.
+    // One is kept only if no state before it settled the condition, as when one thread goes through the states in order.
+    condition_faults: [Vec<Faults>; 2],
     report: Report,
     // First state from `start` where a rule schema applies, the rule instance, and whether it stays in range.
     applied: Vec<Option<(usize, usize, bool)>>,
@@ -199,6 +205,7 @@ impl<'a> Findings<'a> {
             fired_instance: vec![None; model.watched.len()],
             faults: vec![None; model.rules.len()],
             judging_faults: BTreeMap::new(),
+            condition_faults: [model.always.len(), model.sometimes.len()].map(|count| vec![Vec::new(); count]),
             report: Report::default(),
             applied: vec![None; model.schemas.len()],
             terminal: Vec::new(),
@@ -214,6 +221,25 @@ impl<'a> Findings<'a> {
     fn judge<T>(&mut self, at: usize, answer: Result<T, Box<Fault>>) -> Option<T> {
         answer.map_err(|fault| self.judging_faults.entry(fault.span.start).or_insert((at, fault))).ok()
     }
+
+    // The same for condition `i` of the `always` (0) or `sometimes` (1) conditions.
+    fn judge_condition(&mut self, kind: usize, i: usize, at: usize, answer: Result<bool, Box<Fault>>) -> Option<bool> {
+        answer.map_err(|fault| keep_fault(&mut self.condition_faults[kind][i], at, fault)).ok()
+    }
+
+    // Moves the faults of the conditions to the others, leaving out those after the state that settled each condition.
+    fn settle_condition_faults(&mut self) {
+        for (kind, settled) in [&self.always_broken, &self.sometimes_at].into_iter().enumerate() {
+            for (faults, settled) in self.condition_faults[kind].iter_mut().zip(settled) {
+                for (at, fault) in faults.drain(..).filter(|(at, _)| settled.is_none_or(|settled| *at < settled)) {
+                    let kept = self.judging_faults.entry(fault.span.start).or_insert((at, fault.clone()));
+                    if at < kept.0 {
+                        *kept = (at, fault);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Visit for Findings<'_> {
@@ -227,13 +253,13 @@ impl Visit for Findings<'_> {
         }
 
         for (i, condition) in model.always.iter().enumerate() {
-            if from_start && !self.later[0][i] && self.always_broken[i].is_none() && self.judge(at, condition.holds(state)) == Some(false) {
+            if from_start && !self.later[0][i] && self.always_broken[i].is_none() && self.judge_condition(0, i, at, condition.holds(state)) == Some(false) {
                 self.always_broken[i] = Some(at);
             }
         }
 
         for (i, condition) in model.sometimes.iter().enumerate() {
-            if from_start && !self.later[1][i] && self.sometimes_at[i].is_none() && self.judge(at, condition.holds(state)) == Some(true) {
+            if from_start && !self.later[1][i] && self.sometimes_at[i].is_none() && self.judge_condition(1, i, at, condition.holds(state)) == Some(true) {
                 self.sometimes_at[i] = Some(at);
             }
         }
@@ -333,6 +359,11 @@ impl Visit for Findings<'_> {
         later.judging_faults.into_iter().for_each(|(place, fault)| {
             self.judging_faults.entry(place).or_insert(fault);
         });
+        for (kind, later) in later.condition_faults.into_iter().enumerate() {
+            for (faults, later) in self.condition_faults[kind].iter_mut().zip(later) {
+                later.into_iter().for_each(|(at, fault)| keep_fault(faults, at, fault));
+            }
+        }
         self.report.join(later.report);
         firsts(&mut self.applied, later.applied);
         self.terminal.extend(later.terminal);
@@ -587,7 +618,7 @@ fn look_ahead(model: &Model, graph: &Graph, findings: &mut Findings, threads: us
     struct Share {
         range: std::ops::Range<usize>,
         hits: [Vec<Option<usize>>; 2],
-        faults: Vec<(usize, Box<Fault>)>,
+        faults: Vec<(usize, usize, usize, Box<Fault>)>,
     }
 
     let codes = [&model.always, &model.sometimes];
@@ -609,8 +640,8 @@ fn look_ahead(model: &Model, graph: &Graph, findings: &mut Findings, threads: us
                         // `always` is decided by a state where it does not hold, `sometimes` by one where it does.
                         Ok(holds) if holds == (kind == 1) => share.hits[kind][i] = Some(at),
                         Ok(_) => {}
-                        Err(fault) if share.faults.iter().any(|(_, known)| known.span == fault.span) => {}
-                        Err(fault) => share.faults.push((at, fault)),
+                        Err(fault) if share.faults.iter().any(|(k, c, _, known)| (*k, *c) == (kind, i) && known.span == fault.span) => {}
+                        Err(fault) => share.faults.push((kind, i, at, fault)),
                     }
                 }
             }
@@ -622,12 +653,21 @@ fn look_ahead(model: &Model, graph: &Graph, findings: &mut Findings, threads: us
             found.iter_mut().zip(hits).for_each(|(found, hit)| *found = found.or(hit));
         }
 
-        for (at, fault) in share.faults {
-            findings.judging_faults.entry(fault.span.start).or_insert((at, fault));
+        for (kind, i, at, fault) in share.faults {
+            keep_fault(&mut findings.condition_faults[kind][i], at, fault);
         }
     }
 
     true
+}
+
+// Keeps the first fault of each place.
+fn keep_fault(faults: &mut Faults, at: usize, fault: Box<Fault>) {
+    match faults.iter_mut().find(|(_, known)| known.span == fault.span) {
+        Some(known) if at < known.0 => *known = (at, fault),
+        Some(_) => {}
+        None => faults.push((at, fault)),
+    }
 }
 
 // The state at the end of the search path to `at`, with the values the search forgot, for showing it.
@@ -794,6 +834,7 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
         diagnostics.push(fault.diagnostic(Some(model)).note(trace_and(model, &graph, *at, Some(rule))).note(describe(*at)));
     }
 
+    findings.settle_condition_faults();
     for (at, fault) in findings.judging_faults.values() {
         diagnostics.push(fault.diagnostic(Some(model)).note(trace(model, &graph, *at)).note(describe(*at)));
     }
