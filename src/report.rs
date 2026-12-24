@@ -43,6 +43,13 @@ impl Report {
         })
     }
 
+    // Works out what an ending prints without keeping it, for the faults it may have.
+    pub fn check(model: &Model, ending: usize, state: &State) -> Result<(), Box<Fault>> {
+        model.apply_into(&model.endings[ending].report, &mut state.clone(), &mut |_, parts, state| {
+            parts.iter().try_for_each(|part| if let Part::Value(code, _) = part { code.value(state).map(|_| ()) } else { Ok(()) })
+        })
+    }
+
     pub fn join(&mut self, later: Report) {
         for (print, parts) in later.prints {
             let Some(known) = self.prints.get_mut(&print) else {

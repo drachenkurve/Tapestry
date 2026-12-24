@@ -2598,6 +2598,13 @@ fn a_count_of_an_int_comparison_is_not_the_int() {
     assert_eq!(messages(source), Vec::<String>::new());
 }
 
+// What an ending prints is checked in plays from a checkpoint too.
+#[test]
+fn an_ending_print_is_checked_from_a_checkpoint() {
+    let source = r#"int[0, 1] 캡 = 1; start 메가톤; stage 메가톤 {} checkpoint 빈손 { 캡 = 0; } ending 끝 { print($"{1 / 캡}"); }"#;
+    assert_eq!(messages(source), ["division by zero"]);
+}
+
 // An argument that can fail is worked out even where the choice it makes needs no test, and a deep nesting of calls does not use the stack.
 #[test]
 fn arguments_keep_their_failures_and_nest_deeply() {

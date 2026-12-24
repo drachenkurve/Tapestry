@@ -318,7 +318,10 @@ impl Visit for Findings<'_> {
                 states.pack(&shown, &mut packed);
                 states.add(&packed);
             }
-            Some(_) => {}
+            // A play from a checkpoint is not counted, but what its ending prints is checked.
+            Some(ending) => {
+                self.judge(at, Report::check(model, ending, state));
+            }
             None => {
                 self.dead_end.get_or_insert(at);
             }
