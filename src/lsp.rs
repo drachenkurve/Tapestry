@@ -577,7 +577,7 @@ impl Server {
                 while let Some((number, loaded, index, stop)) = next() {
                     let grounded = catch_unwind(AssertUnwindSafe(|| ground::ground(&loaded, &index, room, &stop)));
                     // Nobody listens any more once the server ends.
-                    let _ = events.send(Event::Grounded(number, grounded.unwrap_or(Ok(None)).map(|model| model.map(Arc::new))));
+                    let _ = events.send(Event::Grounded(number, grounded.unwrap_or_else(|_| Err(vec![crashed("reading the story")])).map(|model| model.map(Arc::new))));
                 }
             });
         });
@@ -634,7 +634,7 @@ impl Server {
                 turns.give();
                 drop(turns);
                 let found = found.map(|found| found.map(|(diagnostics, summary)| (diagnostics, summary.complete)));
-                let _ = events.send(Event::Searched(number, found.unwrap_or_else(|_| Some((Vec::new(), true)))));
+                let _ = events.send(Event::Searched(number, found.unwrap_or_else(|_| Some((vec![crashed("the search")], true)))));
             };
 
             if std::thread::Builder::new().spawn(search).is_ok() {
@@ -1052,6 +1052,11 @@ fn reaches(tokens: &[Token], declared: &Symbol, offset: usize) -> bool {
     }
 
     true
+}
+
+// What the editor shows when a panic ended the work: the same story crashes again, so it stands until the story changes.
+fn crashed(work: &str) -> Diagnostic {
+    Diagnostic::error(format!("internal error: {work} crashed; please report this story"), 0..0, "here")
 }
 
 fn range_of(map: &SourceMap, span: &Span) -> lsp::Range {
