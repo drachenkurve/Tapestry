@@ -143,7 +143,7 @@ stage tenpenny_tower {
 }
 
 assert debt_means_poor always(debt == 0 || caps == 0);
-assert affinity_budget always(sum(companion x) affinity[x] <= 4);
+assert affinity_budget always(sum(companion x, affinity[x]) <= 4);
 assert tower_story reaches(both_done) && fires(shoot_tenpenny);
 
 checkpoint rich_start { caps = 25; stage = tenpenny_tower; }    // extra starting state, checked too
@@ -152,7 +152,7 @@ ending both_done when tower_done && contract_done {
     print($"{caps} caps, with {follower}");         // what this ending shows
 }
 
-ending with_fawkes when tower_done && follower == fawkes && count(companion x) friendly(x) >= 1;
+ending with_fawkes when tower_done && follower == fawkes && count(companion x, friendly(x)) >= 1;
 ending other;                               // no condition: always matches
 ```
 
@@ -277,12 +277,13 @@ equality    = comparison { ( "==" | "!=" ) comparison } ;
 comparison  = sum { ( "<" | "<=" | ">" | ">=" ) sum } ;
 sum         = product { ( "+" | "-" ) product } ;
 product     = prefix { ( "*" | "/" | "%" ) prefix } ;
-prefix      = { "!" | "-" | fold "(" path name ")" } operand ;
+prefix      = { "!" | "-" } operand ;
 fold        = "all" | "any" | "count" | "sum" | "min" | "max" ;
 operand     = integer
             | "stage"
             | reference
             | "(" expression ")"
+            | fold "(" path name "," expression ")"
             | "math" "." ( "min" | "max" ) "(" expression "," expression ")"
             | "math" "." "clamp" "(" expression "," expression "," expression ")"
             | ( "reaches" | "fires" ) "(" reference ")" ;    (* only in a claim, also inside its condition *)
@@ -315,7 +316,7 @@ Range bounds, `limit`, start values and a `const` outside a block are set before
 
 From tightest to loosest; `( )` groups any of them.
 
-1. `!` and `-` in front of a value, and folds
+1. `!` and `-` in front of a value
 2. `*` `/` `%`
 3. `+` `-`
 4. `<` `<=` `>` `>=`
@@ -323,8 +324,8 @@ From tightest to loosest; `( )` groups any of them.
 6. `&&`
 7. `||`
 
-- A fold takes only the one name or `( )` that follows. `count(T x) a[x] >= 2` compares the count, and `all(T x) (v[x] >= 2)` compares inside.
-- `math.max(a, b)` compares two integers; `max(T x) a[x]` goes through the constants of an enum.
+- A fold reads its body inside its own brackets, after a comma. `sum(T x, price[x] * 2 + fee)` adds the fee for every constant, and `sum(T x, price[x] * 2) + fee` once.
+- `math.max(a, b)` compares two integers; `max(T x, a[x])` goes through the constants of an enum.
 - `==` and `!=` take two `int`s, two `bool`s or two values of one enum; the others compare only `int`s.
 - `/` rounds toward zero, and `%` has the sign of its left side: `-7 / 2` is `-3` and `-7 % 2` is `-1`.
 - `&&` and `||` stop once the answer is known, so `people != 0 && caps / people > 2` never divides by zero.

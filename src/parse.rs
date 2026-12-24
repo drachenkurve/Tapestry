@@ -97,7 +97,6 @@ impl Infix {
 enum Prefix {
     Negate,
     Not,
-    Fold(Fold, Parameter),
 }
 
 // The built-in functions.
@@ -117,6 +116,8 @@ enum Open {
     Prefix(Prefix, usize),
     Infix(Infix),
     Group(usize),
+    // A fold whose body is being read, up to its `)`.
+    Fold(Fold, Parameter, usize),
     // The arguments of a name or of a function, which are the operands from this one on.
     Arguments { path: Path, brackets: Brackets, first: usize },
     // With the claims that could stand where it was written.
@@ -189,8 +190,8 @@ impl Parser<'_> {
         hit
     }
 
-    // Whether `(T x)` stands there; `T` may have modules in front.
-    fn is_binder_at(&self, mut n: usize) -> bool {
+    // Whether `(T x` and one of `closes` stand there; `T` may have modules in front.
+    fn is_binder_at(&self, mut n: usize, closes: &[&str]) -> bool {
         if !self.is_symbol_at(n, "(") || !self.is_name_at(n + 1) {
             return false;
         }
@@ -199,7 +200,7 @@ impl Parser<'_> {
             n += 2;
         }
 
-        self.is_name_at(n + 2) && self.is_symbol_at(n + 3, ")")
+        self.is_name_at(n + 2) && closes.iter().any(|close| self.is_symbol_at(n + 3, close))
     }
 
     // Every keyword but `stage` is contextual: the word here is that keyword only where what follows fits its grammar.
@@ -210,7 +211,9 @@ impl Parser<'_> {
         }
 
         match word {
-            "all" | "any" | "count" | "sum" | "min" | "max" | "foreach" => self.is_binder_at(1),
+            // A fold written the old way, `all(T x) body`, is still read as one, to say where its body goes.
+            "all" | "any" | "count" | "sum" | "min" | "max" => self.is_binder_at(1, &[",", ")"]),
+            "foreach" => self.is_binder_at(1, &[")"]),
             "if" | "print" | "always" | "sometimes" | "reaches" | "fires" => self.is_symbol_at(1, "("),
             "fallback" | "optional" => self.is_word_at(1, "rule"),
             "return" => !self.is_symbol_at(1, "[") && !self.is_symbol_at(1, ".") && !ASSIGNMENTS.iter().any(|(symbol, _)| self.is_symbol_at(1, symbol)),
@@ -376,6 +379,20 @@ impl Parser<'_> {
     }
 
     // `word(T x)` after `is_keyword(word)` was checked.
+    // `all(T x,`: the body follows, up to the `)`.
+    fn fold_binder(&mut self, word: &str) -> Result<Parameter, Diagnostic> {
+        self.keyword();
+        self.advance();
+        let parameter = self.parameter()?;
+        if self.is_symbol(")") {
+            let note = format!("write `{word}(T {}, body)`", parameter.name.text);
+            return Err(Diagnostic::error("the body of a fold goes inside its brackets", self.span(), "expected `,`").note(note));
+        }
+
+        self.expect_symbol(",")?;
+        Ok(parameter)
+    }
+
     fn binder(&mut self) -> Result<Parameter, Diagnostic> {
         self.keyword();
         self.advance();
@@ -948,6 +965,11 @@ impl Parser<'_> {
                 }
 
                 match open.pop() {
+                    Some(Open::Fold(fold, parameter, start)) => {
+                        self.expect_symbol(")")?;
+                        let (body, _) = operands.pop().expect("a fold has a body");
+                        operands.push((self.add(ExpressionKind::Fold(fold, parameter, body), start..self.previous_end()), false));
+                    }
                     Some(Open::Group(start)) => {
                         self.expect_symbol(")")?;
                         if let Some((inside, grows)) = operands.last_mut() {
@@ -992,8 +1014,8 @@ impl Parser<'_> {
                 Some(Open::Prefix(Prefix::Not, span.start))
             } else if self.eat_symbol("(") {
                 Some(Open::Group(span.start))
-            } else if let Some((_, fold)) = FOLDS.into_iter().find(|(word, _)| self.is_keyword(word)) {
-                Some(Open::Prefix(Prefix::Fold(fold, self.binder()?), span.start))
+            } else if let Some((word, fold)) = FOLDS.into_iter().find(|(word, _)| self.is_keyword(word)) {
+                Some(Open::Fold(fold, self.fold_binder(word)?, span.start))
             } else if let Some(function) = self.built_in()? {
                 self.expect_symbol("(")?;
                 let claims = self.claims;
@@ -1104,7 +1126,6 @@ impl Parser<'_> {
                 let kind = match prefix {
                     Prefix::Negate => ExpressionKind::Negate(right),
                     Prefix::Not => ExpressionKind::Not(right),
-                    Prefix::Fold(fold, parameter) => ExpressionKind::Fold(fold, parameter, right),
                 };
                 return operands.push((self.add(kind, start..end), false));
             }

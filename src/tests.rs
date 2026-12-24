@@ -465,9 +465,9 @@ fn a_condition_asks_what_is_still_ahead() {
         "always(stage != 텐페니_타워 || reaches(유혈))",
         "always(!텐페니_사망 || !reaches(평화) && !fires(처형))",
         "always(stage != 텐페니_타워 || 캡 == 2 || fires(약탈)) && always(캡 < 2 || !fires(약탈))",
-        "always(all(동료 x) (stage == 결말 || 떠남[x] || fires(이별(x))))",
+        "always(all(동료 x, stage == 결말 || 떠남[x] || fires(이별(x))))",
         "sometimes(떠남[도그미트] && !fires(이별(도그미트)) && fires(이별(포크스)))",
-        "always(count(동료 x) fires(이별(x)) <= 2) && fires(이별(도그미트)) && !always(fires(이별(도그미트)))",
+        "always(count(동료 x, fires(이별(x))) <= 2) && fires(이별(도그미트)) && !always(fires(이별(도그미트)))",
         "always((reaches(평화) == true) == (!텐페니_사망 && (stage == 결말 || reaches(평화))))",
     ] {
         for threads in [1, 4] {
@@ -617,10 +617,10 @@ fn a_value_of_an_enum_is_an_index_and_an_argument() {
         "assert 따라감 always(!떠남[다음(동행)] || 호감[다음(동행)] >= 2);",
     );
     let long = story(
-        "any(동료 x) (동행 == x && 호감[x] < 3) { foreach (동료 x) { if (동행 == x) { 호감[x] += 1; } } }",
-        "any(동료 x) (동행 == x && 친함(x) && 갑절(x, 2) >= 4) { foreach (동료 x) { if (동행 == x) { 떠남[x] = true; } } }",
+        "any(동료 x, 동행 == x && 호감[x] < 3) { foreach (동료 x) { if (동행 == x) { 호감[x] += 1; } } }",
+        "any(동료 x, 동행 == x && 친함(x) && 갑절(x, 2) >= 4) { foreach (동료 x) { if (동행 == x) { 떠남[x] = true; } } }",
         "{ foreach (동료 x) { foreach (장소 y) { if (동행 == x && 여기 == y) { 들름[x, y] = true; } } } }",
-        "assert 따라감 always(all(동료 x) (다음(동행) != x || !떠남[x] || 호감[x] >= 2));",
+        "assert 따라감 always(all(동료 x, 다음(동행) != x || !떠남[x] || 호감[x] >= 2));",
     );
     let [(short_found, short_summary), (long_found, long_summary)] = [short.as_str(), long.as_str()].map(run);
     assert!(short_found.is_empty() && long_found.is_empty(), "{short_found:?} {long_found:?}");
@@ -667,7 +667,7 @@ fn single_instances_start_with_a_value_of_their_own() {
             {declarations}
             start 황무지;
             stage 황무지 {{ rule 돕기(동료 x) when 호감[x] < 3 {{ 호감[x] += 1; }} }}
-            ending 끝 when all(동료 x) (호감[x] == 3);"
+            ending 끝 when all(동료 x, 호감[x] == 3);"
         )
     };
     let plain = "int[0, 3] 호감[동료] = { [포크스] = 3, [도그미트] = 1, [카론] = 0, };
@@ -749,7 +749,7 @@ fn a_claim_names_one_instance_of_a_rule() {
             동료 동행 = 도그미트;
             start 메가톤;
             stage 메가톤 {{ rule 이별(동료 x) limit 2 when {condition} {{ 떠남[x] = true; }} }}
-            ending 끝 when 동행 == 도그미트 && all(동료 x) (떠남[x] || !떠남[x]);
+            ending 끝 when 동행 == 도그미트 && all(동료 x, 떠남[x] || !떠남[x]);
             assert 확인 {claim};"
         )
     };
@@ -1041,8 +1041,8 @@ fn typed_rules_are_grounded_per_constant() {
             }
         }
 
-        ending 모두_동행 when all(동료 x) 친함(x);
-        ending 누군가_떠남 when any(동료 x) 떠남[x];
+        ending 모두_동행 when all(동료 x, 친함(x));
+        ending 누군가_떠남 when any(동료 x, 떠남[x]);
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1347,11 +1347,11 @@ fn count_and_sum_aggregate_over_a_type() {
         int[0, 2] 호감[동료] = 0;
         start 황무지;
         stage 황무지 {
-            rule 돕기(동료 x) when !떠남[x] && 호감[x] < 2 && sum(동료 y) 호감[y] < 3 { 호감[x] += 1; }
-            rule 다툼(동료 x) limit 1 when count(동료 y) 떠남[y] < 2 { 떠남[x] = true; }
+            rule 돕기(동료 x) when !떠남[x] && 호감[x] < 2 && sum(동료 y, 호감[y]) < 3 { 호감[x] += 1; }
+            rule 다툼(동료 x) limit 1 when count(동료 y, 떠남[y]) < 2 { 떠남[x] = true; }
         }
 
-        ending 둘이_떠남 when count(동료 x) 떠남[x] == 2 && sum(동료 x) 호감[x] >= 3;
+        ending 둘이_떠남 when count(동료 x, 떠남[x]) == 2 && sum(동료 x, 호감[x]) >= 3;
         ending 그_외 when 1 == 1;
     ";
     let (diagnostics, summary) = run(source);
@@ -1846,20 +1846,20 @@ fn holds(condition: &str) -> bool {
 fn what_stands_in_front_binds_before_a_comparison() {
     for condition in [
         "!(캡 >= 4)",
-        "all(동료 x) (호감[x] >= 2)",
-        "!any(동료 x) (호감[x] > 2)",
-        "any(동료 x) !떠남[x] && any(동료 x) 떠남[x]",
-        "all(동료 x) any(동료 y) (x != y)",
-        "count(동료 x) 떠남[x] == 1",
-        "count(동료 x) !떠남[x] + 1 == 2",
-        "count(동료 x) (호감[x] >= 2) == 2",
-        "sum(동료 x) 호감[x] + 1 == 5",
+        "all(동료 x, 호감[x] >= 2)",
+        "!any(동료 x, 호감[x] > 2)",
+        "any(동료 x, !떠남[x]) && any(동료 x, 떠남[x])",
+        "all(동료 x, any(동료 y, x != y))",
+        "count(동료 x, 떠남[x]) == 1",
+        "count(동료 x, !떠남[x]) + 1 == 2",
+        "count(동료 x, 호감[x] >= 2) == 2",
+        "sum(동료 x, 호감[x]) + 1 == 5",
         "캡 >= 1 == 떠남[도그미트]",
     ] {
         assert!(holds(condition), "{condition}");
     }
 
-    for condition in ["!캡 >= 4", "all(동료 x) 호감[x] >= 2", "1 <= 캡 <= 3"] {
+    for condition in ["!캡 >= 4", "all(동료 x, 호감[x]) >= 2", "1 <= 캡 <= 3"] {
         let source = format!("enum 동료 {{ 도그미트 }} int[0, 9] 캡 = 3; int[0, 9] 호감[동료] = 2; bool 떠남[동료] = false; start 메가톤; stage 메가톤 {{ }} ending 끝 when {condition};");
         assert_eq!(messages(&source), ["a condition cannot be compared with an int"], "{condition}");
     }
@@ -1873,8 +1873,8 @@ fn parentheses_group_numbers_anywhere() {
         "10 - (캡 - (1 - 셋)) == 5",
         "-(캡 - 4) == 1",
         "((캡)) == (셋)",
-        "sum(동료 x) (호감[x] - 1) == 2",
-        "sum(동료 x) -호감[x] == -4",
+        "sum(동료 x, 호감[x] - 1) == 2",
+        "sum(동료 x, -호감[x]) == -4",
         "캡 - -1 == 4 && 캡 + -1 == 2 && - -캡 == 3 && 5 - (-캡) == 8",
         "((캡 + 1) >= 4 && (캡 >= 3))",
     ] {
@@ -1953,7 +1953,7 @@ fn declining_an_offer_is_not_firing_it() {
 #[test]
 fn a_parameter_hides_outer_names() {
     let story = |rule: &str| format!("enum 동료 {{ 도그미트, 포크스 }} int[0, 3] x = 0; bool 떠남 = false; bool 개인가(동료 x) {{ return x == 도그미트; }} start 메가톤; stage 메가톤 {{ {rule} }} ending 끝 when 떠남; ending 남음 when x == 0;");
-    for rule in ["rule 이별(동료 x) limit 1 when x == 도그미트 { 떠남 = true; }", "rule 이별 limit 1 when any(동료 x) (x == 도그미트) && x == 0 { 떠남 = true; }", "rule 이별 limit 1 when 개인가(도그미트) { 떠남 = true; }"] {
+    for rule in ["rule 이별(동료 x) limit 1 when x == 도그미트 { 떠남 = true; }", "rule 이별 limit 1 when any(동료 x, x == 도그미트) && x == 0 { 떠남 = true; }", "rule 이별 limit 1 when 개인가(도그미트) { 떠남 = true; }"] {
         assert_eq!(run(&story(rule)).1.expect(rule).reached, ["끝"], "{rule}");
     }
 
@@ -1991,7 +1991,7 @@ fn broken_sources_never_crash() {
         seed % n
     };
 
-    let extra = ["-", "!", "(", ")", "{", "}", "[", "]", ";", "=", "==", "<", "+", "--", ".", "*", "/", "%", "*=", "$\"", "{x}", "\"{\"", ",", "math.max(a, b)", "math.", "min(상점 x)", "max(상점 x)", "export", "import", "print(\"x\");", "const int z = a;", "k(1)", "return 1;", "odd()", "if (f) {", "}", "when", "all", "any(상점 x)", "foreach (상점 x)", "count(상점 x)", "sum(상점 x)", "times", "stage", "limit", "clamp", "const", "true", "2147483647", "p", "x", "a", "/*", "\""];
+    let extra = ["-", "!", "(", ")", "{", "}", "[", "]", ";", "=", "==", "<", "+", "--", ".", "*", "/", "%", "*=", "$\"", "{x}", "\"{\"", ",", "math.max(a, b)", "math.", "min(상점 x, ", "max(상점 x, ", "export", "import", "print(\"x\");", "const int z = a;", "k(1)", "return 1;", "odd()", "if (f) {", "}", "when", "all", "any(상점 x)", "foreach (상점 x)", "count(상점 x)", "sum(상점 x)", "times", "stage", "limit", "clamp", "const", "true", "2147483647", "p", "x", "a", "/*", "\""];
     let (mut valid, mut broken) = (0, 0);
     for _ in 0..4000 {
         let source = random_story(&mut random);
@@ -2278,9 +2278,9 @@ fn extreme_stories_give_errors_not_crashes() {
         story("", "", &format!("떠남 && 1 == {}", nested("- ", "1", "", n))),
         story("", "", &format!("떠남 && 1 == {}", nested("-(", "1", ")", n))),
         story("", "", &nested("!(떠남 && ", "!떠남", ")", n + 1)),
-        story("enum 상점 { 고물상 }", "", &format!("떠남 && {}", nested("any(상점 x) ", "떠남", "", n))),
-        story("enum 상점 { 고물상 }", "", &format!("떠남 && {} == 1", nested("count(상점 x) (1 == ", "1", ")", n))),
-        story("enum 상점 { 고물상 }", "", &format!("떠남 && {} == 1", nested("sum(상점 x) ", "1", "", n))),
+        story("enum 상점 { 고물상 }", "", &format!("떠남 && {}", nested("any(상점 x, ", "떠남", ")", n))),
+        story("enum 상점 { 고물상 }", "", &format!("떠남 && {} == 1", nested("count(상점 x, 1 == ", "1", ")", n))),
+        story("enum 상점 { 고물상 }", "", &format!("떠남 && {} == 1", nested("sum(상점 x, ", "1", ")", n))),
         story("", &nested("if (!떠남) { ", "", "}", n), "떠남"),
         story("enum 상점 { 고물상 }", &nested("foreach (상점 x) { ", "", "}", n), "떠남"),
         story("", &format!("if (떠남) {{ }} {}", "else if (떠남) { } ".repeat(n)), "떠남"),
@@ -2309,7 +2309,7 @@ fn extreme_stories_give_errors_not_crashes() {
         story(&calling("떠남"), "", "c59()"),
         story(&format!("{many} bool 방문[{}] = false;", ["상점"; 8].join(", ")), "", "떠남"),
         story(&format!("{many} bool 방문[{}] = false;", ["상점"; 4].join(", ")), "", "떠남"),
-        story(&many, "", &format!("{}떠남", all("any", ""))),
+        story(&many, "", &format!("{}떠남{}", (0..8).map(|i| format!("any(상점 x{i}, ")).collect::<String>(), ")".repeat(8))),
         story(&many, &format!("{}{}", all("foreach ", "{ "), "}".repeat(8)), "떠남"),
         story(&many, "", "떠남").replace("이별 limit", &format!("이별({parameters}) limit")),
     ] {
@@ -2420,7 +2420,7 @@ fn arithmetic_follows_c_sharp() {
         "캡 / 2 == 3 && 캡 % 2 == 1", "빚 / 2 == -3 && 빚 % 2 == -1", "2 + 캡 * 2 == 16", "(2 + 캡) * 2 == 18", "20 - 캡 - 3 == 10", "-캡 * 빚 == 49",
         "캡 * 캡 * 캡 == 343", "100 / 캡 / 2 == 7", "100 / (캡 / 2) == 33", "10 - 캡 / 2 * 3 == 1", "7 / -2 == -3", "7 % -2 == 1",
         "math.min(캡, 빚) == -7", "math.max(캡, 빚) == 7", "math.clamp(캡 * 9, 0, 10) == 10", "math.clamp(빚, -3, 캡) == -3", "-math.max(캡, 1) == 빚",
-        "sum(상점 x) 값[x] == 14", "(max(상점 x) 값[x]) == 8", "(min(상점 x) -값[x]) == -8", "max(상점 x) 값[x] >= 8", "count(상점 x) (값[x] * 2 > 6) == 1", "sum(상점 x) (값[x] * 캡) == 98",
+        "sum(상점 x, 값[x]) == 14", "(max(상점 x, 값[x])) == 8", "(min(상점 x, -값[x])) == -8", "max(상점 x, 값[x]) >= 8", "count(상점 x, 값[x] * 2 > 6) == 1", "sum(상점 x, 값[x] * 캡) == 98",
         "이자(캡) == 3", "합(캡, 캡) == 13", "합(이자(20), 이자(캡 * 2)) == 16", "캡 == 7 || 캡 / (빚 + 7) == 1",
     ] {
         assert_eq!(verdict(condition), Ok(true), "{condition}");
@@ -2594,7 +2594,7 @@ fn an_ending_named_inside_a_condition_is_left_to_the_assert() {
 // An int or an enum compared with 1 inside `count` counts 1 only where it is 1; only a bool counts for its own value.
 #[test]
 fn a_count_of_an_int_comparison_is_not_the_int() {
-    let source = "enum 동료 { 도그미트 } int[0, 2] 캡 = 2; start 메가톤; stage 메가톤 {} ending 끝; assert 맞음 always(count(동료 x) (캡 == 1) == 0);";
+    let source = "enum 동료 { 도그미트 } int[0, 2] 캡 = 2; start 메가톤; stage 메가톤 {} ending 끝; assert 맞음 always(count(동료 x, 캡 == 1) == 0);";
     assert_eq!(messages(source), Vec::<String>::new());
 }
 
@@ -2659,4 +2659,12 @@ fn an_ending_does_not_win_over_itself() {
     let source = "int[0, 1] 캡 = 0; start 메가톤; stage 메가톤 {} ending 고장 when 1 / 캡 > 0; ending 끝;";
     let (diagnostics, _) = run(source);
     assert!(!diagnostics.iter().any(|d| d.message.contains("matches first")), "{diagnostics:?}");
+}
+
+// A fold reads its body inside its own brackets, and the old way of writing it says so.
+#[test]
+fn a_fold_has_its_body_in_its_brackets() {
+    assert_eq!(verdict("sum(상점 x, 값[x] + 1) == 17"), Ok(true));
+    assert_eq!(verdict("sum(상점 x, 값[x]) + 1 == 15"), Ok(true));
+    assert_eq!(verdict("sum(상점 x) 값[x] == 14").unwrap_err(), ["the body of a fold goes inside its brackets"]);
 }

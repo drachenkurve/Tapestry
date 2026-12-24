@@ -143,7 +143,7 @@ stage 텐페니_타워 {
 }
 
 assert 빚지면_가난 always(빚 == 0 || 캡 == 0);
-assert 호감_예산 always(sum(동료 x) 호감[x] <= 4);
+assert 호감_예산 always(sum(동료 x, 호감[x]) <= 4);
 assert 타워_이야기 reaches(둘_다_완료) && fires(텐페니_처형);
 
 checkpoint 부자로_시작 { 캡 = 25; stage = 텐페니_타워; }    // 추가 시작 상태, 이것도 검사합니다
@@ -152,7 +152,7 @@ ending 둘_다_완료 when 타워_완료 && 계약_완료 {
     print($"캡 {캡}, 동행 {동행}");              // 이 엔딩에서 보여 줄 값
 }
 
-ending 파우크스와_함께 when 타워_완료 && 동행 == 파우크스 && count(동료 x) 친함(x) >= 1;
+ending 파우크스와_함께 when 타워_완료 && 동행 == 파우크스 && count(동료 x, 친함(x)) >= 1;
 ending 그_외;                                 // 조건 없음: 항상 맞습니다
 ```
 
@@ -277,12 +277,13 @@ equality    = comparison { ( "==" | "!=" ) comparison } ;
 comparison  = sum { ( "<" | "<=" | ">" | ">=" ) sum } ;
 sum         = product { ( "+" | "-" ) product } ;
 product     = prefix { ( "*" | "/" | "%" ) prefix } ;
-prefix      = { "!" | "-" | fold "(" path name ")" } operand ;
+prefix      = { "!" | "-" } operand ;
 fold        = "all" | "any" | "count" | "sum" | "min" | "max" ;
 operand     = integer
             | "stage"
             | reference
             | "(" expression ")"
+            | fold "(" path name "," expression ")"
             | "math" "." ( "min" | "max" ) "(" expression "," expression ")"
             | "math" "." "clamp" "(" expression "," expression "," expression ")"
             | ( "reaches" | "fires" ) "(" reference ")" ;    (* 주장 안에서만, 그 조건 안에서도 *)
@@ -315,7 +316,7 @@ claim_not   = "!" claim_not
 
 먼저 묶이는 순서는 다음과 같습니다. 어디서든 `( )`로 묶을 수 있습니다.
 
-1. 값 앞의 `!`와 `-`, 묶음 연산자
+1. 값 앞의 `!`와 `-`
 2. `*` `/` `%`
 3. `+` `-`
 4. `<` `<=` `>` `>=`
@@ -323,8 +324,8 @@ claim_not   = "!" claim_not
 6. `&&`
 7. `||`
 
-- 묶음 연산자는 바로 뒤의 이름 하나나 `( )`에만 적용됩니다. `count(T x) a[x] >= 2`는 개수를 비교하고, `all(T x) (v[x] >= 2)`는 안에서 비교합니다.
-- `math.max(a, b)`는 두 정수를 비교하고, `max(T x) a[x]`는 enum의 상수를 모두 훑습니다.
+- 묶음 연산자는 본문을 자기 괄호 안, 쉼표 뒤에 받습니다. `sum(T x, 값[x] * 2 + 수수료)`는 상수마다 수수료를 더하고, `sum(T x, 값[x] * 2) + 수수료`는 한 번만 더합니다.
+- `math.max(a, b)`는 두 정수를 비교하고, `max(T x, a[x])`는 enum의 상수를 모두 훑습니다.
 - `==`와 `!=`는 `int`끼리, `bool`끼리, 같은 enum끼리 되고, 크기 비교는 `int`끼리만 됩니다.
 - `/`는 0 쪽으로 버리고, `%`는 왼쪽 값의 부호를 따릅니다. `-7 / 2`는 `-3`, `-7 % 2`는 `-1`입니다.
 - `&&`와 `||`는 답이 정해지면 멈춥니다. 그래서 `사람 != 0 && 캡 / 사람 > 2`는 0으로 나누지 않습니다.
