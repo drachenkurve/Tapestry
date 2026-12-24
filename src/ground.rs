@@ -703,18 +703,27 @@ impl<'a> Grounder<'a> {
     }
 
     // Every combination of constants for the given enums, first enum slowest; none when that is too many.
+    // Each one costs an instance and its own arguments, and they are counted out one by one, like the digits of a number.
     fn combinations(&mut self, enumerations: &[usize]) -> Vec<Vec<usize>> {
-        let count = enumerations.iter().fold(1usize, |n, &e| n.saturating_mul(self.enumerations[e].constants.len()));
-        if !self.grow(count.saturating_mul(INSTANCE)) {
+        let sizes: Vec<usize> = enumerations.iter().map(|&e| self.enumerations[e].constants.len()).collect();
+        let count = sizes.iter().fold(1usize, |n, &size| n.saturating_mul(size));
+        let each = INSTANCE.saturating_add(enumerations.len().saturating_mul(std::mem::size_of::<usize>()));
+        if !self.grow(count.saturating_mul(each)) {
             return Vec::new();
         }
 
-        let mut out = vec![Vec::new()];
-        for &enumeration in enumerations {
-            out = out
-                .iter()
-                .flat_map(|prefix| self.enumerations[enumeration].constants.iter().map(move |&c| [prefix.clone(), vec![c]].concat()))
-                .collect();
+        let mut out = Vec::with_capacity(count);
+        let mut digits = vec![0; enumerations.len()];
+        for _ in 0..count {
+            out.push(digits.iter().zip(enumerations).map(|(&digit, &e)| self.enumerations[e].constants[digit]).collect());
+            for (digit, &size) in digits.iter_mut().zip(&sizes).rev() {
+                *digit += 1;
+                if *digit < size {
+                    break;
+                }
+
+                *digit = 0;
+            }
         }
 
         out
