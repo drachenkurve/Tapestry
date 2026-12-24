@@ -250,7 +250,7 @@ declaration = "import" path ";"
             | [ "export" ] "stage" name "{" { rule } "}"
             | [ "export" ] "ending" name [ "when" expression ] ( block | ";" )
             | "checkpoint" name block
-            | "assert" name expression ";" ;
+            | "assert" name claim ";" ;
 type        = "bool" | "int" | path ;
 indices     = "[" path { "," path } "]" ;
 initial     = expression | "{" entry { "," entry } [ "," ] "}" ;    (* 두 번째는 indices 뒤에만 *)
@@ -285,11 +285,17 @@ operand     = integer
             | "(" expression ")"
             | "math" "." ( "min" | "max" ) "(" expression "," expression ")"
             | "math" "." "clamp" "(" expression "," expression "," expression ")"
-            | ( "always" | "sometimes" ) "(" expression ")"
-            | ( "reaches" | "fires" ) "(" reference ")" ;
+            | ( "reaches" | "fires" ) "(" reference ")" ;    (* 주장 안에서만, 그 조건 안에서도 *)
 reference   = path [ "[" expression { "," expression } "]" | "(" [ expression { "," expression } ] ")" ] ;
 variable    = path [ "[" expression { "," expression } "]" ] ;
 path        = name { "." name } ;
+
+claim       = claim_and { "||" claim_and } ;
+claim_and   = claim_not { "&&" claim_not } ;
+claim_not   = "!" claim_not
+            | "(" claim ")"
+            | ( "always" | "sometimes" ) "(" expression ")"
+            | ( "reaches" | "fires" ) "(" reference ")" ;
 ```
 
 ### 값과 타입
@@ -381,6 +387,13 @@ ending `둘_다_완료` prints:
 ```
 assert 처형만_막는다 always(텐페니_사망 || stage == 결말 || reaches(평화));    // 다른 이유로는 엔딩이 막히지 않음
 assert 놓칠_수_있다 sometimes(!reaches(평화));                              // 엔딩이 막히는 일이 있음
+```
+
+주장 하나만 쓰면 시작 상태에 대한 말이고, `always` 안에 쓰면 가는 길의 모든 상태에 대한 말입니다.
+
+```
+assert 가능 reaches(평화);                 // 시작에서 평화에 닿는 플레이가 있음
+assert 안_막힘 always(reaches(평화));      // 어느 상태에서든 아직 평화에 닿을 수 있음
 ```
 
 첫 번째가 실패하면 재현 경로가 엔딩을 막은 선택에서 끝납니다. 플레이가 다른 엔딩으로 끝난 상태에서는 `reaches(평화)`가 거짓입니다.

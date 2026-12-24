@@ -250,7 +250,7 @@ declaration = "import" path ";"
             | [ "export" ] "stage" name "{" { rule } "}"
             | [ "export" ] "ending" name [ "when" expression ] ( block | ";" )
             | "checkpoint" name block
-            | "assert" name expression ";" ;
+            | "assert" name claim ";" ;
 type        = "bool" | "int" | path ;
 indices     = "[" path { "," path } "]" ;
 initial     = expression | "{" entry { "," entry } [ "," ] "}" ;    (* the second only after indices *)
@@ -285,11 +285,17 @@ operand     = integer
             | "(" expression ")"
             | "math" "." ( "min" | "max" ) "(" expression "," expression ")"
             | "math" "." "clamp" "(" expression "," expression "," expression ")"
-            | ( "always" | "sometimes" ) "(" expression ")"
-            | ( "reaches" | "fires" ) "(" reference ")" ;
+            | ( "reaches" | "fires" ) "(" reference ")" ;    (* only in a claim, also inside its condition *)
 reference   = path [ "[" expression { "," expression } "]" | "(" [ expression { "," expression } ] ")" ] ;
 variable    = path [ "[" expression { "," expression } "]" ] ;
 path        = name { "." name } ;
+
+claim       = claim_and { "||" claim_and } ;
+claim_and   = claim_not { "&&" claim_not } ;
+claim_not   = "!" claim_not
+            | "(" claim ")"
+            | ( "always" | "sometimes" ) "(" expression ")"
+            | ( "reaches" | "fires" ) "(" reference ")" ;
 ```
 
 ### Values and types
@@ -381,6 +387,13 @@ A rule is not a function that something calls: it is a choice the player may tak
 ```
 assert only_shooting_ends_it always(tenpenny_dead || stage == finale || reaches(peace));    // nothing else closes the ending
 assert can_be_missed sometimes(!reaches(peace));                                           // it can close at all
+```
+
+On its own a claim is about the start; inside `always` it is about every state on the way:
+
+```
+assert possible reaches(peace);                // some play from the start reaches peace
+assert never_closed always(reaches(peace));    // from every state, peace can still be reached
 ```
 
 If the first fails, the trace ends with the choice that closed the ending. Where a play has ended in another ending, `reaches(peace)` does not hold.
