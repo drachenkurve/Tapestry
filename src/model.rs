@@ -108,16 +108,75 @@ pub struct Places {
     pub steps: Vec<(usize, Span)>,
 }
 
-// Running numbers put aside; most expressions need very few at once.
-#[derive(Default)]
-struct Saved {
-    few: [i64; 4],
-    count: usize,
-    more: Vec<i64>,
+// The running number: 64 bits that wrap where no overflow is possible, exact 128 bits where one is.
+// Sums and comparisons are exact; every other operation, and a number that leaves the steps, has to fit in 64 bits.
+pub trait Running: Copy + Default + Ord {
+    fn of(number: i64) -> Self;
+    // This plus `times` times `value`.
+    fn plus(self, times: i64, value: Self) -> Result<Self, Reason>;
+    fn combine(arithmetic: Arithmetic, a: Self, b: Self) -> Result<Self, Reason>;
+    fn within(value: Self, low: Self, high: Self) -> Result<Self, Reason>;
+    fn finish(self) -> Result<i64, Reason>;
 }
 
-impl Saved {
-    fn push(&mut self, number: i64) {
+impl Running for i64 {
+    fn of(number: i64) -> Self {
+        number
+    }
+
+    fn plus(self, times: i64, value: Self) -> Result<Self, Reason> {
+        Ok(self.wrapping_add(times.wrapping_mul(value)))
+    }
+
+    fn combine(arithmetic: Arithmetic, a: Self, b: Self) -> Result<Self, Reason> {
+        combine(arithmetic, a, b)
+    }
+
+    fn within(value: Self, low: Self, high: Self) -> Result<Self, Reason> {
+        clamp(value, low, high)
+    }
+
+    fn finish(self) -> Result<i64, Reason> {
+        Ok(self)
+    }
+}
+
+impl Running for i128 {
+    fn of(number: i64) -> Self {
+        i128::from(number)
+    }
+
+    fn plus(self, times: i64, value: Self) -> Result<Self, Reason> {
+        i128::from(times).checked_mul(value).and_then(|more| self.checked_add(more)).ok_or(Reason::Overflow)
+    }
+
+    fn combine(arithmetic: Arithmetic, a: Self, b: Self) -> Result<Self, Reason> {
+        match arithmetic {
+            Arithmetic::Add => a.checked_add(b).ok_or(Reason::Overflow),
+            Arithmetic::Subtract => a.checked_sub(b).ok_or(Reason::Overflow),
+            _ => combine(arithmetic, a.finish()?, b.finish()?).map(i128::from),
+        }
+    }
+
+    fn within(value: Self, low: Self, high: Self) -> Result<Self, Reason> {
+        clamp(value.finish()?, low.finish()?, high.finish()?).map(i128::from)
+    }
+
+    fn finish(self) -> Result<i64, Reason> {
+        i64::try_from(self).map_err(|_| Reason::Overflow)
+    }
+}
+
+// Running numbers put aside; most expressions need very few at once.
+#[derive(Default)]
+struct Saved<N> {
+    few: [N; 4],
+    count: usize,
+    more: Vec<N>,
+}
+
+impl<N: Running> Saved<N> {
+    fn push(&mut self, number: N) {
         match self.few.get_mut(self.count) {
             Some(place) => *place = number,
             None => self.more.push(number),
@@ -126,22 +185,20 @@ impl Saved {
         self.count += 1;
     }
 
-    fn pop(&mut self) -> i64 {
+    fn pop(&mut self) -> N {
         self.count -= 1;
         match self.few.get(self.count) {
             Some(number) => *number,
-            None => self.more.pop().unwrap_or(0),
+            None => self.more.pop().unwrap_or_default(),
         }
     }
 }
 
-// Works out the steps from one on. Checking for overflow costs time, so it is only done where one is possible.
-pub fn run<const CHECKED: bool>(steps: &[Op], from: usize, state: &[i64]) -> Result<(i64, bool), (Reason, usize)> {
-    let (mut number, mut answer, mut at) = (0i64, true, from);
-    let mut saved = Saved::default();
-    let add = |number: i64, times: i64, value: i64| {
-        if CHECKED { times.checked_mul(value).and_then(|more| number.checked_add(more)).ok_or(Reason::Overflow) } else { Ok(number.wrapping_add(times.wrapping_mul(value))) }
-    };
+// Works out the steps from one on, with `i64` where no overflow is possible and `i128` where one is.
+pub fn run<N: Running>(steps: &[Op], from: usize, state: &[i64]) -> Result<(i64, bool), (Reason, usize)> {
+    let (mut number, mut answer, mut at) = (N::default(), true, from);
+    let mut saved: Saved<N> = Saved::default();
+    let add = |number: N, times: i64, value: i64| number.plus(times, N::of(value));
 
     while let Some(op) = steps.get(at) {
         let failed = |reason: Reason| (reason, at);
@@ -149,8 +206,8 @@ pub fn run<const CHECKED: bool>(steps: &[Op], from: usize, state: &[i64]) -> Res
             Op::Add(times, variable) => number = add(number, times, state[variable as usize + 1]).map_err(failed)?,
             Op::AddConstant(n) => number = add(number, 1, n).map_err(failed)?,
             Op::Test(operator, n) => {
-                answer = operator.evaluate(number, n);
-                number = 0;
+                answer = operator.evaluate(number, N::of(n));
+                number = N::default();
             }
             Op::TestVariable(variable, operator, n) => answer = operator.evaluate(state[variable as usize + 1], n),
             Op::Stage(stage, equal) => answer = (state[0] == i64::from(stage)) == equal,
@@ -164,18 +221,19 @@ pub fn run<const CHECKED: bool>(steps: &[Op], from: usize, state: &[i64]) -> Res
             }
             Op::Save => saved.push(std::mem::take(&mut number)),
             Op::Count(times) => number = add(saved.pop(), times, i64::from(answer)).map_err(failed)?,
-            Op::Combine(arithmetic) => number = combine(arithmetic, saved.pop(), number).map_err(failed)?,
+            Op::Combine(arithmetic) => number = N::combine(arithmetic, saved.pop(), number).map_err(failed)?,
             Op::Clamp => {
                 let low = saved.pop();
-                number = clamp(saved.pop(), low, number).map_err(failed)?;
+                number = N::within(saved.pop(), low, number).map_err(failed)?;
             }
-            Op::Join(times) => number = add(saved.pop(), times, number).map_err(failed)?,
+            Op::Join(times) => number = saved.pop().plus(times, number).map_err(failed)?,
         }
 
         at += 1;
     }
 
-    Ok((number, answer))
+    // The whole expression is the place of a number that does not fit when it leaves.
+    Ok((number.finish().map_err(|reason| (reason, steps.len()))?, answer))
 }
 
 impl Code {
@@ -196,10 +254,10 @@ impl Code {
 
     fn run(&self, state: &[i64]) -> Result<(i64, bool), Box<Fault>> {
         let Some(places) = &self.places else {
-            return Ok(run::<false>(&self.steps, 0, state).unwrap_or_default());
+            return Ok(run::<i64>(&self.steps, 0, state).unwrap_or_default());
         };
 
-        run::<true>(&self.steps, 0, state).map_err(|(reason, at)| {
+        run::<i128>(&self.steps, 0, state).map_err(|(reason, at)| {
             let place = places.steps.iter().find(|(step, _)| *step == at);
             Box::new(Fault { reason, span: place.map_or(&places.whole, |(_, span)| span).clone() })
         })

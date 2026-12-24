@@ -18,7 +18,7 @@ pub enum Operator {
 }
 
 impl Operator {
-    pub fn evaluate(self, a: i64, b: i64) -> bool {
+    pub fn evaluate<T: Ord>(self, a: T, b: T) -> bool {
         match self {
             Operator::Equal => a == b,
             Operator::NotEqual => a != b,

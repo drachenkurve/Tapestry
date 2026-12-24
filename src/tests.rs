@@ -105,8 +105,8 @@ fn simplified_steps_end_the_same() {
         shorter += usize::from(simple.len() < steps.len());
         let known = slim::answers(&steps)[steps.len()];
         for state in (0..27).map(|i| [i % 2, i % 3, i / 3 % 3, i / 9]) {
-            let end = model::run::<false>(&steps, 0, &state).unwrap();
-            assert_eq!(end, model::run::<false>(&simple, 0, &state).unwrap(), "{steps:?} became {simple:?} in {state:?}");
+            let end = model::run::<i64>(&steps, 0, &state).unwrap();
+            assert_eq!(end, model::run::<i64>(&simple, 0, &state).unwrap(), "{steps:?} became {simple:?} in {state:?}");
             assert!(known.unwrap().is_none_or(|on| on == end.1), "{steps:?} is not always {known:?}");
         }
     }
@@ -2555,4 +2555,17 @@ fn every_path_starts_at_the_folder_of_the_root() {
     let main = format!("import 공용.상태;\n{LOOT}");
     let files = [("main.tap", main.as_str()), ("공용/상태.tap", "import 공용.돈;\nimport 위;\nexport int[0, 3] 캡 = 처음 + 끝;"), ("공용/돈.tap", "export const int 처음 = 0;"), ("위.tap", "export const int 끝 = 0;")];
     assert_eq!(file_messages(&files), Vec::<String>::new());
+}
+
+// Sums and comparisons are worked out exactly, however the steps were rearranged; only a number that leaves an expression has to fit in 64 bits.
+#[test]
+fn sums_and_comparisons_are_exact() {
+    let story = |condition: &str| format!("int[0, 2000000000] 캡 = 2000000000; start 메가톤; stage 메가톤 {{}} ending 끝; assert 맞음 always({condition});");
+    let conditions = ["캡 * 캡 * 2 > -(캡 * 캡)", "캡 * 캡 * 2 + 2000000000 * 1000000000 > 2000000000 * 1000000000", "캡 * 캡 * 2 + 2000000000 * 1000000000 > 0"];
+    for condition in conditions {
+        assert_eq!(messages(&story(condition)), Vec::<String>::new(), "{condition}");
+    }
+
+    let printed = r#"int[0, 2000000000] 캡 = 2000000000; start 메가톤; stage 메가톤 {} ending 끝 { print($"{캡 * 캡 * 3}"); }"#;
+    assert!(has(&messages(printed), "number does not fit in 64 bits"), "{:?}", messages(printed));
 }

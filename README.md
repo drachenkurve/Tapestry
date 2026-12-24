@@ -299,6 +299,7 @@ path        = name { "." name } ;
 - A `const` with `[ ]` is a table of such values. It is read like a variable: `price[fawkes]`.
 - A value of an enum can be an index or an argument: `affinity[follower]` is the affinity of whoever follows now.
 - An `int` has the range of 32 bits; what is worked out on the way has 64.
+  Sums, differences and comparisons are exact; a product, quotient, remainder, `math.min`, `math.max` or `math.clamp`, and a value that is kept or printed, has to fit in 64 bits.
 - There is no `float`, `++`, `--`, `?:` or `switch`. Write a ratio as `int[0, 100] chance = 50;`.
 - Names can be any Unicode identifier.
 
@@ -394,7 +395,7 @@ The claims of an assert, and the "unreachable" and "never fires" diagnostics, lo
 | error | dead end: no rule applies and no ending matches |
 | error | endless loop: no ending or dead end can be reached |
 | error | an assert fails |
-| error | an `int` out of range, a division by zero, an integer past 64 bits, `math.clamp` with its low bound above its high one |
+| error | an `int` out of range, a division by zero, a product or a kept value past 64 bits, `math.clamp` with its low bound above its high one |
 | error | mistakes in the text, such as names, types and argument counts |
 | warning | a rule never fires |
 | warning | a variable is never read; read it in an `assert` if it is only a marker |

@@ -1145,7 +1145,10 @@ impl<'a> Grounder<'a> {
                 Task::Emit(op) => out.emit(op),
                 Task::Begin => out.begin(),
                 Task::Join(times) => out.join(times),
-                Task::Combine(arithmetic, span, certain) => self.certain(out.combine(arithmetic, span), span, certain),
+                Task::Combine(arithmetic, span, certain) => {
+                    let mistake = out.combine(arithmetic, span, &|steps| self.largest(steps).is_some());
+                    self.certain(mistake, span, certain);
+                }
                 Task::Clamp(span, certain) => self.certain(out.clamp(span), span, certain),
                 Task::Open => out.starts.push(out.steps.len()),
                 Task::Close(operator) => out.close(operator),
@@ -2083,7 +2086,8 @@ impl Steps {
     }
 
     // Makes one number of the last two; the mistake if they are constants that cannot be combined.
-    fn combine(&mut self, arithmetic: Arithmetic, span: &Span) -> Option<Reason> {
+    // `fits` says whether steps surely give a number within 64 bits.
+    fn combine(&mut self, arithmetic: Arithmetic, span: &Span, fits: &dyn Fn(&[Op]) -> bool) -> Option<Reason> {
         let second = self.starts.pop().unwrap_or(0);
         let first = self.starts.last().map_or(0, |start| start + 1);
         let (left, right) = (&self.steps[first..second], &self.steps[second + 1..]);
@@ -2091,8 +2095,9 @@ impl Steps {
         let mut mistake = None;
         let simple = match (sides, arithmetic) {
             ((Some(a), Some(b)), _) => combine(arithmetic, a, b).map_err(|reason| mistake = Some(reason)).ok().map(|n| vec![Op::AddConstant(n)]),
-            ((Some(n), None), Arithmetic::Multiply) => scaled(right, n),
-            ((None, Some(n)), Arithmetic::Multiply) => scaled(left, n),
+            // Spread over a sum only where the product surely fits, so that it is still checked where it may not.
+            ((Some(n), None), Arithmetic::Multiply) => scaled(right, n).filter(|steps| fits(steps)),
+            ((None, Some(n)), Arithmetic::Multiply) => scaled(left, n).filter(|steps| fits(steps)),
             ((None, Some(0)), Arithmetic::Divide | Arithmetic::Remainder) => {
                 mistake = Some(Reason::DivisionByZero);
                 None
@@ -2154,7 +2159,7 @@ impl Steps {
             return None;
         }
 
-        let (number, answer) = run::<true>(&self.steps, start, &[]).ok()?;
+        let (number, answer) = run::<i128>(&self.steps, start, &[]).ok()?;
         self.steps.truncate(start);
         self.places.retain(|(step, _)| *step < start);
         self.steps.push(if is_bool { Op::Constant(answer) } else { Op::AddConstant(number) });
