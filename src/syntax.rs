@@ -44,7 +44,7 @@ impl Operator {
     }
 }
 
-// What makes one number of two: `+`, `-`, `*`, `/`, `%`, `math.min` and `math.max`.
+// What makes one number of two: `+`, `-`, `*`, `/`, `%` and the functions of `math` that take two.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Arithmetic {
     Add,
@@ -54,6 +54,21 @@ pub enum Arithmetic {
     Remainder,
     Min,
     Max,
+    // Division that rounds up, down or to the nearest number, whatever the signs; halves go away from zero.
+    DivideUp,
+    DivideDown,
+    DivideNearest,
+    // The size of the left side; the right side is 0 and only keeps the shape of two sides.
+    Abs,
+}
+
+// How `math.clamp` and `math.wrap` keep a value between two bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Bounded {
+    // At the nearer bound.
+    Clamp,
+    // Around a ring of the numbers from the low bound to the high one, both included.
+    Wrap,
 }
 
 #[derive(Debug, Clone)]
@@ -112,7 +127,7 @@ pub struct Parameter {
     pub name: Name,
 }
 
-// What `word(T x)` makes of the values of its operand, one for each constant of the enum.
+// What `fold.word(T x, ...)` makes of the values of its body, one for each constant of the enum.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Fold {
     All,
@@ -150,8 +165,8 @@ pub enum ExpressionKind {
     And(Vec<usize>),
     Or(Vec<usize>),
     Fold(Fold, Parameter, usize),
-    // `math.clamp(value, low, high)`.
-    Clamp([usize; 3]),
+    // `math.clamp(value, low, high)` and `math.wrap(value, low, high)`.
+    Clamp(Bounded, [usize; 3]),
     // Claims about the whole search, only in an `assert`: the condition holds in every reachable state, or in some.
     Invariably(usize),
     Possibly(usize),

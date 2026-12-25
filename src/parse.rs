@@ -1,7 +1,7 @@
 use crate::diagnostic::Diagnostic;
 use crate::lexer::{CLOSE_TEXT, OPEN_TEXT, Token, TokenKind, describe, tokenize};
 use crate::syntax::{
-    Arithmetic, Brackets, ConstDeclaration, Entry, Expression, ExpressionKind, FOLD, Fold, FunctionDeclaration, Item, ItemKind, MATH, Name, Operator, Parameter, Path, Piece,
+    Arithmetic, Bounded, Brackets, ConstDeclaration, Entry, Expression, ExpressionKind, FOLD, Fold, FunctionDeclaration, Item, ItemKind, MATH, Name, Operator, Parameter, Path, Piece,
     Reference, Rule, STAGE, Span, Statement, Tree, TypeName, VariableDeclaration, VariableKind,
 };
 
@@ -38,6 +38,18 @@ const DECLARATION_WORDS: [&str; 11] = ["import", "enum", "bool", "int", "clamp",
 const DECLARATIONS: &str = "`import`, `export`, `enum`, `bool`, `int`, `clamp int`, an enum name, `const`, `start`, `stage`, `ending`, `assert` or `checkpoint`";
 
 const BRACKETS: [(&str, Brackets, &str); 2] = [("[", Brackets::Square, "]"), ("(", Brackets::Round, ")")];
+
+const MATH_FUNCTIONS: [(&str, Function); 9] = [
+    ("min", Function::Min),
+    ("max", Function::Max),
+    ("clamp", Function::Clamp),
+    ("abs", Function::Abs),
+    ("sign", Function::Sign),
+    ("divide_and_round_up", Function::DivideUp),
+    ("divide_and_round_down", Function::DivideDown),
+    ("divide_and_round_nearest", Function::DivideNearest),
+    ("wrap", Function::Wrap),
+];
 
 const FOLDS: [(&str, Fold); 6] = [("all", Fold::All), ("any", Fold::Any), ("count", Fold::Count), ("sum", Fold::Sum), ("min", Fold::Min), ("max", Fold::Max)];
 
@@ -119,6 +131,12 @@ enum Function {
     Min,
     Max,
     Clamp,
+    Abs,
+    Sign,
+    DivideUp,
+    DivideDown,
+    DivideNearest,
+    Wrap,
     Invariably,
     Possibly,
     Inevitably,
@@ -1135,14 +1153,13 @@ impl Parser<'_> {
             self.math.get_or_insert(span);
             self.keyword();
             self.advance();
-            for (word, function) in [("min", Function::Min), ("max", Function::Max), ("clamp", Function::Clamp)] {
-                if self.is_word_at(0, word) {
-                    self.keyword();
-                    return Ok(Some(function));
-                }
+            if let Some((_, function)) = MATH_FUNCTIONS.into_iter().find(|(word, _)| self.is_word_at(0, word)) {
+                self.keyword();
+                return Ok(Some(function));
             }
 
-            return Err(self.unexpected("`min`, `max` or `clamp`").note("these are the functions of `math`"));
+            let names: Vec<String> = MATH_FUNCTIONS.iter().map(|(word, _)| format!("`{word}`")).collect();
+            return Err(self.unexpected(&names.join(", ")).note("these are the functions of `math`"));
         }
 
         let stands = |claims: Claims, function: Function| match claims {
@@ -1154,19 +1171,38 @@ impl Parser<'_> {
     }
 
     // A built-in function with its arguments.
-    fn call(&self, function: Function, arguments: &[usize], span: &Span) -> Result<ExpressionKind, Diagnostic> {
+    fn call(&mut self, function: Function, arguments: &[usize], span: &Span) -> Result<ExpressionKind, Diagnostic> {
         let takes = match function {
-            Function::Min | Function::Max => 2,
-            Function::Clamp => 3,
+            Function::Min | Function::Max | Function::DivideUp | Function::DivideDown | Function::DivideNearest => 2,
+            Function::Clamp | Function::Wrap => 3,
             _ => 1,
         };
+        let mut number = |n: i64| self.add(ExpressionKind::Integer(n), span.clone());
+        let divide = match function {
+            Function::DivideUp => Some(Arithmetic::DivideUp),
+            Function::DivideDown => Some(Arithmetic::DivideDown),
+            Function::DivideNearest => Some(Arithmetic::DivideNearest),
+            _ => None,
+        };
+        match (function, divide, arguments) {
+            (_, Some(arithmetic), &[a, b]) => return Ok(ExpressionKind::Arithmetic(arithmetic, a, b)),
+            (Function::Abs, _, &[value]) => return Ok(ExpressionKind::Arithmetic(Arithmetic::Abs, value, number(0))),
+            // The sign is the value kept between -1 and 1.
+            (Function::Sign, _, &[value]) => return Ok(ExpressionKind::Clamp(Bounded::Clamp, [value, number(-1), number(1)])),
+            (Function::Wrap, _, &[value, low, high]) => return Ok(ExpressionKind::Clamp(Bounded::Wrap, [value, low, high])),
+            _ => {}
+        }
+
         let wrong = |note: &str| Err(Diagnostic::error(format!("this function takes {takes} argument(s), got {}", arguments.len()), span.clone(), "wrong number of arguments").note(note));
         let argument = match (function, arguments) {
             (Function::Min, &[a, b]) => return Ok(ExpressionKind::Arithmetic(Arithmetic::Min, a, b)),
             (Function::Max, &[a, b]) => return Ok(ExpressionKind::Arithmetic(Arithmetic::Max, a, b)),
-            (Function::Clamp, &[value, low, high]) => return Ok(ExpressionKind::Clamp([value, low, high])),
+            (Function::Clamp, &[value, low, high]) => return Ok(ExpressionKind::Clamp(Bounded::Clamp, [value, low, high])),
             (Function::Min | Function::Max, _) => return wrong("write `math.min(a, b)`; for one value per constant, write `fold.min(T x, a[x])`"),
             (Function::Clamp, _) => return wrong("write `math.clamp(value, low, high)`"),
+            (Function::Wrap, _) => return wrong("write `math.wrap(value, low, high)`"),
+            (Function::DivideUp | Function::DivideDown | Function::DivideNearest, _) => return wrong("write `math.divide_and_round_up(a, b)`"),
+            (Function::Abs | Function::Sign, _) => return wrong("it takes one number"),
             (_, &[argument]) => argument,
             _ => return wrong("it takes one condition or one name"),
         };

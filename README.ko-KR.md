@@ -187,7 +187,7 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 - `[ ]`가 있는 `const`는 그런 값의 표입니다. 변수처럼 `몸값[파우크스]`로 읽습니다.
 - enum 값은 인덱스나 인자로 쓸 수 있습니다. `호감[동행]`은 지금 동행하는 동료의 호감입니다.
 - `int`는 32비트 범위이고, 계산 중간의 값은 64비트입니다.
-  덧셈, 뺄셈, 비교는 정확하게 계산합니다. 곱셈, 나눗셈, 나머지, `math.min`, `math.max`, `math.clamp`의 값과 변수에 담거나 출력하는 값은 64비트 안에 들어가야 합니다.
+  덧셈, 뺄셈, 비교는 정확하게 계산합니다. 곱셈, 나눗셈, 나머지, `math` 함수의 값과 변수에 담거나 출력하는 값은 64비트 안에 들어가야 합니다.
 - `float`, `++`, `--`, `?:`, `switch`는 없습니다. 비율은 `int[0, 100] 확률 = 50;`처럼 씁니다.
 - 이름에는 한글을 포함한 유니코드 식별자를 쓸 수 있습니다.
 
@@ -297,7 +297,7 @@ assert의 주장과 "도달 불가", "발동하지 않음" 진단은 `start`에�
 | error | 막다른 길: 적용할 규칙도, 맞는 엔딩도 없음 |
 | error | 끝나지 않는 순환: 엔딩에도 막다른 길에도 도달할 수 없음 |
 | error | 실패한 assert |
-| error | 범위를 벗어난 `int`, 0으로 나누기, 64비트를 넘는 곱셈이나 담는 값, 하한이 상한보다 큰 `math.clamp` |
+| error | 범위를 벗어난 `int`, 0으로 나누기, 64비트를 넘는 곱셈이나 담는 값, 하한이 상한보다 큰 `math.clamp`나 `math.wrap` |
 | error | 이름, 타입, 인자 개수 같은 문법 오류 |
 | warning | 한 번도 발동하지 않는 규칙 |
 | warning | 어디에서도 읽히지 않는 변수. 표시용이라면 `assert`에서 읽으면 됩니다 |
@@ -356,6 +356,9 @@ enum 이름으로는 타입 자리에 오는 `bool`, `int`를 쓸 수 없습니�
 | `fold.sum`, `fold.min`, `fold.max` | 정수, `(T x, ...)` 앞 | 모든 상수에 걸친 정수의 합, 최솟값, 최댓값 |
 | `math.min`, `math.max` | 정수, `(` 앞 | 두 정수 중 작은 값, 큰 값 |
 | `math.clamp` | 정수, `(` 앞 | `math.clamp(값, 하한, 상한)`: 두 경계 사이로 맞춘 값 |
+| `math.abs`, `math.sign` | 정수, `(` 앞 | 정수의 크기, 그리고 부호에 따라 -1, 0, 1 |
+| `math.divide_and_round_up`, `math.divide_and_round_down`, `math.divide_and_round_nearest` | 정수, `(` 앞 | 부호와 상관없이 `a / b`를 올림, 내림, 반올림한 정수. 반은 0에서 먼 쪽으로 |
+| `math.wrap` | 정수, `(` 앞 | `math.wrap(값, 하한, 상한)`: 하한부터 상한까지의 정수가 이루는 고리 위의 값. 예: `math.wrap(요일 + 1, 0, 6)` |
 | `stage` | 조건, `==`나 `!=`의 어느 쪽이든 | 현재 스테이지를 스테이지 이름과 비교합니다 |
 | `invariably` | assert, `(` 앞 | `start`에서 도달할 수 있는 모든 상태에서 조건이 참입니다 |
 | `possibly` | assert, `(` 앞 | `start`에서 도달할 수 있는 어떤 상태에서 조건이 참입니다 |
@@ -429,8 +432,9 @@ operand     = integer
             | reference
             | "(" expression ")"
             | "fold" "." fold "(" path name "," expression ")"
-            | "math" "." ( "min" | "max" ) "(" expression "," expression ")"
-            | "math" "." "clamp" "(" expression "," expression "," expression ")"
+            | "math" "." ( "abs" | "sign" ) "(" expression ")"
+            | "math" "." ( "min" | "max" | "divide_and_round_up" | "divide_and_round_down" | "divide_and_round_nearest" ) "(" expression "," expression ")"
+            | "math" "." ( "clamp" | "wrap" ) "(" expression "," expression "," expression ")"
             | target    (* 주장 안에서만, 그 조건 안에서도 *)
             | "inevitably" "(" expression ")" ;            (* 주장 안에서만, 안에는 주장을 넣을 수 없음 *)
 reference   = path [ "[" expression { "," expression } "]" | "(" [ expression { "," expression } ] ")" ] ;

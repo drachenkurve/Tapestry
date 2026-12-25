@@ -6,10 +6,10 @@ use crate::diagnostic::Diagnostic;
 use crate::index::Index;
 use crate::lexer::{INT, INT_NOTE};
 use crate::load::Loaded;
-use crate::model::{Assert, Change, Check, Checkpoint, Code, Ending, Goal, Model, Op, Part, Places, Reason, Rule, Schema, Stage, State, ValueKind, Variable, clamp, combine, run};
+use crate::model::{Assert, Change, Check, Checkpoint, Code, Ending, Goal, Model, Op, Part, Places, Reason, Rule, Schema, Stage, State, ValueKind, Variable, bound, combine, run};
 use crate::names::{Names, Space, SymbolKind, duplicate};
 use crate::syntax::{
-    Arithmetic, Brackets, ConstDeclaration, Entry, ExpressionKind, Fold, FunctionDeclaration, Item, ItemKind, Name, Operator, Parameter, Path, Piece, Reference, Rule as WrittenRule, Span,
+    Arithmetic, Bounded, Brackets, ConstDeclaration, Entry, ExpressionKind, Fold, FunctionDeclaration, Item, ItemKind, Name, Operator, Parameter, Path, Piece, Reference, Rule as WrittenRule, Span,
     Statement, Tree, TypeName, VariableDeclaration, VariableKind, values_of,
 };
 
@@ -194,7 +194,7 @@ enum Task<'a> {
     // Makes one number of the last two that were begun, or of the last three.
     // The flag says that a mistake with constants is certain, whatever the parameters are.
     Combine(Arithmetic, &'a Span, bool),
-    Clamp(&'a Span, bool),
+    Clamp(Bounded, &'a Span, bool),
     // The number between these two is compared with 0.
     Open,
     Close(Operator),
@@ -1232,7 +1232,7 @@ impl<'a> Grounder<'a> {
         let tree = self.tree;
         Some(match &tree.expressions[expression].kind {
             ExpressionKind::Name(reference) => self.find(reference, bindings)?.kind(),
-            ExpressionKind::Integer(_) | ExpressionKind::Negate(_) | ExpressionKind::Arithmetic(..) | ExpressionKind::Clamp(_) => ValueKind::Int,
+            ExpressionKind::Integer(_) | ExpressionKind::Negate(_) | ExpressionKind::Arithmetic(..) | ExpressionKind::Clamp(..) => ValueKind::Int,
             ExpressionKind::Fold(Fold::Count | Fold::Sum | Fold::Min | Fold::Max, ..) => ValueKind::Int,
             _ => ValueKind::Bool,
         })
@@ -1310,7 +1310,7 @@ impl<'a> Grounder<'a> {
                     left.extend([(*a, Some(ValueKind::Int), bindings.clone()), (*b, Some(ValueKind::Int), bindings.clone())]);
                     ValueKind::Int
                 }
-                ExpressionKind::Clamp(parts) => {
+                ExpressionKind::Clamp(_, parts) => {
                     left.extend(parts.iter().map(|&part| (part, Some(ValueKind::Int), bindings.clone())));
                     ValueKind::Int
                 }
@@ -1529,7 +1529,7 @@ impl<'a> Grounder<'a> {
                     let mistake = out.combine(arithmetic, span, &|steps| self.largest(steps).is_some());
                     self.certain(mistake, span, certain);
                 }
-                Task::Clamp(span, certain) => self.certain(out.clamp(span), span, certain),
+                Task::Clamp(bounded, span, certain) => self.certain(out.clamp(bounded, span), span, certain),
                 Task::Open => out.starts.push(out.steps.len()),
                 Task::Close(operator) => out.close(operator),
                 Task::SkipIf(when, landing) => {
@@ -1607,14 +1607,15 @@ impl<'a> Grounder<'a> {
                     number = match arithmetic {
                         Arithmetic::Add | Arithmetic::Subtract => first.saturating_add(number),
                         Arithmetic::Multiply => first.saturating_mul(number),
-                        Arithmetic::Divide | Arithmetic::Remainder => match steps[..at] {
+                        Arithmetic::Divide | Arithmetic::Remainder | Arithmetic::DivideUp | Arithmetic::DivideDown | Arithmetic::DivideNearest => match steps[..at] {
                             [.., Op::Save, Op::AddConstant(n)] if n != 0 => first,
                             _ => return None,
                         },
                         Arithmetic::Min | Arithmetic::Max => first.max(number),
+                        Arithmetic::Abs => first,
                     };
                 }
-                Op::Clamp => match steps[..at] {
+                Op::Clamp(_) => match steps[..at] {
                     [.., Op::Save, Op::AddConstant(low), Op::Save, Op::AddConstant(high)] if low <= high => {
                         saved.truncate(saved.len().saturating_sub(2));
                         number = size(low).max(size(high));
@@ -1843,9 +1844,9 @@ impl<'a> Grounder<'a> {
                 tasks.extend([Task::Begin, Task::Number(*left, bindings.clone(), 1), Task::Begin, Task::Number(*right, bindings, 1)]);
                 tasks.extend([Task::Combine(*arithmetic, span, certain), Task::Join(times)]);
             }
-            ExpressionKind::Clamp(parts) => {
+            ExpressionKind::Clamp(bounded, parts) => {
                 tasks.extend(parts.iter().flat_map(|&part| [Task::Begin, Task::Number(part, bindings.clone(), 1)]));
-                tasks.extend([Task::Clamp(span, certain()), Task::Join(times)]);
+                tasks.extend([Task::Clamp(*bounded, span, certain()), Task::Join(times)]);
             }
             ExpressionKind::Fold(Fold::Count, parameter, body) => {
                 for inner in self.each(parameter, &bindings) {
@@ -2569,7 +2570,7 @@ impl Steps {
             // Spread over a sum only where the product surely fits, so that it is still checked where it may not.
             ((Some(n), None), Arithmetic::Multiply) => scaled(right, n).filter(|steps| fits(steps)),
             ((None, Some(n)), Arithmetic::Multiply) => scaled(left, n).filter(|steps| fits(steps)),
-            ((None, Some(0)), Arithmetic::Divide | Arithmetic::Remainder) => {
+            ((None, Some(0)), Arithmetic::Divide | Arithmetic::Remainder | Arithmetic::DivideUp | Arithmetic::DivideDown | Arithmetic::DivideNearest) => {
                 mistake = Some(Reason::DivisionByZero);
                 None
             }
@@ -2590,23 +2591,23 @@ impl Steps {
         mistake
     }
 
-    // The same for `math.clamp` and the last three numbers.
-    fn clamp(&mut self, span: &Span) -> Option<Reason> {
+    // The same for `math.clamp` or `math.wrap` and the last three numbers.
+    fn clamp(&mut self, bounded: Bounded, span: &Span) -> Option<Reason> {
         let high = self.starts.pop().unwrap_or(0);
         let low = self.starts.pop().unwrap_or(0);
         let value = self.starts.last().map_or(0, |start| start + 1);
         let parts = [value..low, low + 1..high, high + 1..self.steps.len()].map(|part| constant(&self.steps[part]));
         let mut mistake = None;
         if let [_, Some(low), Some(high)] = parts {
-            mistake = clamp(low, low, high).err();
+            mistake = bound(bounded, low, low, high).err();
         }
 
         if let ([Some(n), Some(low), Some(high)], None) = (parts, mistake) {
             self.steps.truncate(value);
-            self.steps.push(Op::AddConstant(n.clamp(low, high)));
+            self.steps.push(Op::AddConstant(bound(bounded, n, low, high).unwrap_or(n)));
         } else {
             self.places.push((self.steps.len(), span.clone()));
-            self.steps.push(Op::Clamp);
+            self.steps.push(Op::Clamp(bounded));
         }
 
         mistake
@@ -2615,7 +2616,7 @@ impl Steps {
     // The end of a value that was begun only to see whether it fails.
     fn attempt(&mut self) {
         let start = self.starts.pop().unwrap_or(0);
-        if self.steps[start..].iter().any(|op| matches!(op, Op::Combine(_) | Op::Clamp)) {
+        if self.steps[start..].iter().any(|op| matches!(op, Op::Combine(_) | Op::Clamp(_))) {
             return self.steps.push(Op::Join(0));
         }
 

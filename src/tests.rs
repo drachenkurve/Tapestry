@@ -2762,3 +2762,25 @@ fn folds_come_from_their_module() {
     assert_eq!(errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>(), ["`fold` is not imported in this file"]);
     assert_eq!(messages(&story.replace("fold.all", "fold.every")), ["expected `all`, `any`, `count`, `sum`, `min` or `max`, found `every`"]);
 }
+
+// The integer functions of `math`: those of C# and the divisions and the ring of Unreal, exact for any signs.
+#[test]
+fn math_has_the_integer_functions() {
+    for condition in [
+        "math.abs(-7) == 7 && math.abs(7) == 7 && math.sign(-7) == -1 && math.sign(0) == 0 && math.sign(9) == 1",
+        "math.divide_and_round_up(7, 2) == 4 && math.divide_and_round_up(-7, 2) == -3 && math.divide_and_round_up(6, 2) == 3",
+        "math.divide_and_round_down(7, 2) == 3 && math.divide_and_round_down(-7, 2) == -4 && math.divide_and_round_down(7, -2) == -4",
+        "math.divide_and_round_nearest(7, 2) == 4 && math.divide_and_round_nearest(-7, 2) == -4 && math.divide_and_round_nearest(5, 3) == 2 && math.divide_and_round_nearest(4, 3) == 1",
+        "math.wrap(7, 0, 6) == 0 && math.wrap(-1, 0, 6) == 6 && math.wrap(15, 1, 7) == 1 && math.wrap(3, 3, 3) == 3",
+        "math.abs(캡 - 5) == 2 && math.wrap(캡 + 4, 0, 6) == 0 && math.divide_and_round_up(캡, 2) == 2",
+    ] {
+        let source = format!("import math; int[0, 9] 캡 = 3; start 메가톤; stage 메가톤 {{}} ending 끝 when({condition}); ending 아님;");
+        let (diagnostics, summary) = run(&source);
+        assert_eq!(summary.map(|summary| summary.reached), Some(vec!["끝".to_string()]), "{condition}: {diagnostics:?}");
+    }
+
+    let story = |condition: &str| messages(&format!("import math; int[0, 9] 캡 = 0; start 메가톤; stage 메가톤 {{}} ending 끝 when({condition}); ending 아님;"));
+    assert!(story("math.divide_and_round_up(3, 캡) == 0")[0].starts_with("division by zero"));
+    assert_eq!(story("math.wrap(1, 5, 2) == 1"), ["`math.wrap` has its low bound above its high bound"]);
+    assert_eq!(story("math.sign(1, 2) == 1"), ["this function takes 1 argument(s), got 2"]);
+}

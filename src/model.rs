@@ -1,5 +1,5 @@
 use crate::diagnostic::Diagnostic;
-use crate::syntax::{Arithmetic, Operator, Span};
+use crate::syntax::{Arithmetic, Bounded, Operator, Span};
 
 // One step of a grounded expression. Steps work on a running number and on an answer, the last condition that was decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -23,7 +23,7 @@ pub enum Op {
     // Makes one number of the one put aside last and the running number.
     Combine(Arithmetic),
     // The same for the last two put aside: the value, its low bound, and the running number as the high one.
-    Clamp,
+    Clamp(Bounded),
     // Takes back the number put aside last, plus this many times the running number.
     Join(i64),
 }
@@ -35,8 +35,8 @@ pub enum Reason {
     Range(usize, i64),
     DivisionByZero,
     Overflow,
-    // `math.clamp` with its low bound above its high one.
-    EmptyClamp,
+    // `math.clamp` or `math.wrap` with its low bound above its high one.
+    EmptyRange(Bounded),
 }
 
 // What goes wrong in a play, and where it is written.
@@ -53,7 +53,8 @@ impl Fault {
             Reason::Range(..) => "goes out of range",
             Reason::DivisionByZero => "divides by zero",
             Reason::Overflow => "does not fit in 64 bits",
-            Reason::EmptyClamp => "has an empty `math.clamp`",
+            Reason::EmptyRange(Bounded::Clamp) => "has an empty `math.clamp`",
+            Reason::EmptyRange(Bounded::Wrap) => "has an empty `math.wrap`",
         }
     }
 
@@ -67,7 +68,10 @@ impl Fault {
             (Reason::Range(..), None) => ("a variable goes out of range".to_string(), "here".to_string()),
             (Reason::DivisionByZero, _) => ("division by zero".to_string(), "divides by 0".to_string()),
             (Reason::Overflow, _) => ("number does not fit in 64 bits".to_string(), "too large".to_string()),
-            (Reason::EmptyClamp, _) => ("`math.clamp` has its low bound above its high bound".to_string(), "no value fits".to_string()),
+            (Reason::EmptyRange(bounded), _) => {
+                let name = if bounded == Bounded::Clamp { "clamp" } else { "wrap" };
+                (format!("`math.{name}` has its low bound above its high bound"), "no value fits".to_string())
+            }
         };
         Diagnostic::error(message, self.span.clone(), label)
     }
@@ -79,17 +83,36 @@ pub fn combine(arithmetic: Arithmetic, a: i64, b: i64) -> Result<i64, Reason> {
         Arithmetic::Add => a.checked_add(b),
         Arithmetic::Subtract => a.checked_sub(b),
         Arithmetic::Multiply => a.checked_mul(b),
-        Arithmetic::Divide | Arithmetic::Remainder if b == 0 => return Err(Reason::DivisionByZero),
+        Arithmetic::Divide | Arithmetic::Remainder | Arithmetic::DivideUp | Arithmetic::DivideDown | Arithmetic::DivideNearest if b == 0 => return Err(Reason::DivisionByZero),
         Arithmetic::Divide => a.checked_div(b),
         Arithmetic::Remainder => Some(a.wrapping_rem(b)),
         Arithmetic::Min => Some(a.min(b)),
         Arithmetic::Max => Some(a.max(b)),
+        Arithmetic::DivideUp | Arithmetic::DivideDown | Arithmetic::DivideNearest => a.checked_div(b).map(|quotient| {
+            let (rest, same_signs) = (a.wrapping_rem(b), (a < 0) == (b < 0));
+            let away = if same_signs { 1 } else { -1 };
+            let step = match arithmetic {
+                Arithmetic::DivideUp => rest != 0 && same_signs,
+                Arithmetic::DivideDown => rest != 0 && !same_signs,
+                _ => 2 * i128::from(rest).abs() >= i128::from(b).abs(),
+            };
+            if step { if arithmetic == Arithmetic::DivideDown { quotient - 1 } else { quotient + if arithmetic == Arithmetic::DivideUp { 1 } else { away } } } else { quotient }
+        }),
+        Arithmetic::Abs => a.checked_abs(),
     };
     number.ok_or(Reason::Overflow)
 }
 
-pub fn clamp(value: i64, low: i64, high: i64) -> Result<i64, Reason> {
-    if low > high { Err(Reason::EmptyClamp) } else { Ok(value.clamp(low, high)) }
+pub fn bound(bounded: Bounded, value: i64, low: i64, high: i64) -> Result<i64, Reason> {
+    if low > high {
+        return Err(Reason::EmptyRange(bounded));
+    }
+
+    Ok(match bounded {
+        Bounded::Clamp => value.clamp(low, high),
+        // The ring has `high - low + 1` numbers, which may not fit in 64 bits on the way.
+        Bounded::Wrap => (i128::from(low) + (i128::from(value) - i128::from(low)).rem_euclid(i128::from(high) - i128::from(low) + 1)) as i64,
+    })
 }
 
 // A grounded expression as a row of steps; parameters and consts are already filled in.
@@ -115,7 +138,7 @@ pub trait Running: Copy + Default + Ord {
     // This plus `times` times `value`.
     fn plus(self, times: i64, value: Self) -> Result<Self, Reason>;
     fn combine(arithmetic: Arithmetic, a: Self, b: Self) -> Result<Self, Reason>;
-    fn within(value: Self, low: Self, high: Self) -> Result<Self, Reason>;
+    fn within(bounded: Bounded, value: Self, low: Self, high: Self) -> Result<Self, Reason>;
     fn finish(self) -> Result<i64, Reason>;
 }
 
@@ -132,8 +155,8 @@ impl Running for i64 {
         combine(arithmetic, a, b)
     }
 
-    fn within(value: Self, low: Self, high: Self) -> Result<Self, Reason> {
-        clamp(value, low, high)
+    fn within(bounded: Bounded, value: Self, low: Self, high: Self) -> Result<Self, Reason> {
+        bound(bounded, value, low, high)
     }
 
     fn finish(self) -> Result<i64, Reason> {
@@ -158,8 +181,8 @@ impl Running for i128 {
         }
     }
 
-    fn within(value: Self, low: Self, high: Self) -> Result<Self, Reason> {
-        clamp(value.finish()?, low.finish()?, high.finish()?).map(i128::from)
+    fn within(bounded: Bounded, value: Self, low: Self, high: Self) -> Result<Self, Reason> {
+        bound(bounded, value.finish()?, low.finish()?, high.finish()?).map(i128::from)
     }
 
     fn finish(self) -> Result<i64, Reason> {
@@ -222,9 +245,9 @@ pub fn run<N: Running>(steps: &[Op], from: usize, state: &[i64]) -> Result<(i64,
             Op::Save => saved.push(std::mem::take(&mut number)),
             Op::Count(times) => number = add(saved.pop(), times, i64::from(answer)).map_err(failed)?,
             Op::Combine(arithmetic) => number = N::combine(arithmetic, saved.pop(), number).map_err(failed)?,
-            Op::Clamp => {
+            Op::Clamp(bounded) => {
                 let low = saved.pop();
-                number = N::within(saved.pop(), low, number).map_err(failed)?;
+                number = N::within(bounded, saved.pop(), low, number).map_err(failed)?;
             }
             Op::Join(times) => number = saved.pop().plus(times, number).map_err(failed)?,
         }

@@ -187,7 +187,7 @@ ending other;                               // no condition: always matches
 - A `const` with `[ ]` is a table of such values. It is read like a variable: `price[fawkes]`.
 - A value of an enum can be an index or an argument: `affinity[follower]` is the affinity of whoever follows now.
 - An `int` has the range of 32 bits; what is worked out on the way has 64.
-  Sums, differences and comparisons are exact; a product, quotient, remainder, `math.min`, `math.max` or `math.clamp`, and a value that is kept or printed, has to fit in 64 bits.
+  Sums, differences and comparisons are exact; a product, quotient, remainder, what a function of `math` gives, and a value that is kept or printed, has to fit in 64 bits.
 - There is no `float`, `++`, `--`, `?:` or `switch`. Write a ratio as `int[0, 100] chance = 50;`.
 - Names can be any Unicode identifier.
 
@@ -297,7 +297,7 @@ The claims of an assert, and the "unreachable" and "never fires" diagnostics, lo
 | error | dead end: no rule applies and no ending matches |
 | error | endless loop: no ending or dead end can be reached |
 | error | an assert fails |
-| error | an `int` out of range, a division by zero, a product or a kept value past 64 bits, `math.clamp` with its low bound above its high one |
+| error | an `int` out of range, a division by zero, a product or a kept value past 64 bits, `math.clamp` or `math.wrap` with its low bound above its high one |
 | error | mistakes in the text, such as names, types and argument counts |
 | warning | a rule never fires |
 | warning | a variable is never read; read it in an `assert` if it is only a marker |
@@ -356,6 +356,9 @@ An enum cannot be called `bool` or `int`, which stand where a type is written.
 | `fold.sum`, `fold.min`, `fold.max` | integer, before `(T x, ...)` | the sum, least or most of an integer over the constants |
 | `math.min`, `math.max` | integer, before `(` | the lesser or greater of two integers |
 | `math.clamp` | integer, before `(` | `math.clamp(value, low, high)`: the value, kept between two bounds |
+| `math.abs`, `math.sign` | integer, before `(` | the size of an integer, and -1, 0 or 1 by its sign |
+| `math.divide_and_round_up`, `math.divide_and_round_down`, `math.divide_and_round_nearest` | integer, before `(` | `a / b` rounded up, down or to the nearest integer, whatever the signs; halves go away from zero |
+| `math.wrap` | integer, before `(` | `math.wrap(value, low, high)`: the value on a ring of the integers from `low` to `high`, as in `math.wrap(day + 1, 0, 6)` |
 | `stage` | condition, on either side of `==` or `!=` | compares the current stage with a stage name |
 | `invariably` | assert, before `(` | the condition holds in every state reached from `start` |
 | `possibly` | assert, before `(` | some state reached from `start` satisfies the condition |
@@ -429,8 +432,9 @@ operand     = integer
             | reference
             | "(" expression ")"
             | "fold" "." fold "(" path name "," expression ")"
-            | "math" "." ( "min" | "max" ) "(" expression "," expression ")"
-            | "math" "." "clamp" "(" expression "," expression "," expression ")"
+            | "math" "." ( "abs" | "sign" ) "(" expression ")"
+            | "math" "." ( "min" | "max" | "divide_and_round_up" | "divide_and_round_down" | "divide_and_round_nearest" ) "(" expression "," expression ")"
+            | "math" "." ( "clamp" | "wrap" ) "(" expression "," expression "," expression ")"
             | target    (* only in a claim, also inside its condition *)
             | "inevitably" "(" expression ")" ;            (* only in a claim; no claim inside it *)
 reference   = path [ "[" expression { "," expression } "]" | "(" [ expression { "," expression } ] ")" ] ;
