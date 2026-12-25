@@ -1230,7 +1230,7 @@ mod tests {
         }
     }
 
-    const VAULT: &str = "bool 문_열림 = false;\nstart 볼트;\nstage 볼트 { rule 열기 when !문_열림 { 문_열림 = true; } }\nending 탈출 when !문_열림;\n";
+    const VAULT: &str = "bool 문_열림 = false;\nstart 볼트;\nstage 볼트 { rule 열기 when(!문_열림) { 문_열림 = true; } }\nending 탈출 when(!문_열림);\n";
 
     // A saved story is searched even if it was edited, and the edit undone, before its search could start.
     #[test]
@@ -1249,7 +1249,7 @@ mod tests {
     // A request about one file waits only for its own story; a story that only shares a module with it is analyzed once the server is idle.
     #[test]
     fn a_request_waits_only_for_its_own_story() {
-        let story = |end: &str| format!("import 공용;\nstart 볼트;\nstage 볼트 {{}}\nending {end} when 문 == 1;\n");
+        let story = |end: &str| format!("import 공용;\nstart 볼트;\nstage 볼트 {{}}\nending {end} when(문 == 1);\n");
         let (a_story, b_story) = (story("가"), story("나"));
         let (directory, mut server, _events, connections) = settled(&[("공용.tap", "export const int 문 = 1;\n"), ("a.tap", &a_story), ("b.tap", &b_story)]);
         change(&mut server, &directory.join("공용.tap"), "export const int 문 = 2;\n");
@@ -1303,7 +1303,7 @@ mod tests {
 
     #[test]
     fn a_deleted_story_is_no_longer_searched() {
-        let huge = flags(60, "rule 탐험(장소 x) when !방문[x] { 방문[x] = true; }");
+        let huge = flags(60, "rule 탐험(장소 x) when(!방문[x]) { 방문[x] = true; }");
         let (directory, mut server, events, connections) = settled(&[("a.tap", &huge)]);
         ground_all(&mut server, &events);
         server.settle(&connections.0).unwrap();
@@ -1339,9 +1339,9 @@ mod tests {
     #[test]
     fn a_huge_story_gives_way() {
         let directory = Folder::new();
-        std::fs::write(directory.join("a.tap"), flags(60, "rule 탐험(장소 x) when !방문[x] { 방문[x] = true; }")).unwrap();
-        std::fs::write(directory.join("b.tap"), flags(1500, "rule 이동(장소 x, 장소 y) when !방문[x] && !방문[y] { 방문[x] = true; }")).unwrap();
-        let small = "bool 문_열림 = false;\nstart 볼트;\nstage 볼트 { rule 열기 when !문_열림 { 문_열림 = true; } }\nending 탈출 when !문_열림;\n";
+        std::fs::write(directory.join("a.tap"), flags(60, "rule 탐험(장소 x) when(!방문[x]) { 방문[x] = true; }")).unwrap();
+        std::fs::write(directory.join("b.tap"), flags(1500, "rule 이동(장소 x, 장소 y) when(!방문[x] && !방문[y]) { 방문[x] = true; }")).unwrap();
+        let small = "bool 문_열림 = false;\nstart 볼트;\nstage 볼트 { rule 열기 when(!문_열림) { 문_열림 = true; } }\nending 탈출 when(!문_열림);\n";
         std::fs::write(directory.join("c.tap"), small).unwrap();
         let uri = uri_of(&normalize(&directory.join("c.tap")));
 
@@ -1365,7 +1365,7 @@ mod tests {
     fn server_answers_over_a_connection() {
         let directory = Folder::new();
         std::fs::write(directory.join("flags.tap"), "export bool 텐페니_사망 = false;\nexport bool 타워_완료 = false;\nexport bool 계약_완료 = false;\n").unwrap();
-        let main = "import flags;\nstart 텐페니_타워;\nstage 텐페니_타워 {\n    rule 구울_입주_협상 when !텐페니_사망 && !타워_완료 { 타워_완료 = true; }\n    rule 텐페니_처형 when !텐페니_사망 && !계약_완료 { 텐페니_사망 = true; 계약_완료 = true; }\n}\nending 둘_다_완료 when 타워_완료 && 계약_완료;\n";
+        let main = "import flags;\nstart 텐페니_타워;\nstage 텐페니_타워 {\n    rule 구울_입주_협상 when(!텐페니_사망 && !타워_완료) { 타워_완료 = true; }\n    rule 텐페니_처형 when(!텐페니_사망 && !계약_완료) { 텐페니_사망 = true; 계약_완료 = true; }\n}\nending 둘_다_완료 when(타워_완료 && 계약_완료);\n";
         std::fs::write(directory.join("main.tap"), main).unwrap();
         let main_uri = uri_of(&normalize(&directory.join("main.tap")));
 
@@ -1397,13 +1397,13 @@ mod tests {
         assert!(refused.response_result.is_err());
 
         // Typing an unknown name shows up before saving.
-        let broken = main.replace("!타워_완료 {", "!모름 {");
+        let broken = main.replace("!타워_완료)", "!모름)");
         client.notify("textDocument/didChange", json!({ "textDocument": { "uri": main_uri, "version": 2 }, "contentChanges": [{ "text": broken }] }));
         client.wait_for(&main_uri, "unknown name `모름`");
 
         // A long search neither holds up an answer nor outlives the text it is for.
         let names: Vec<String> = (0..22).map(|i| format!("황무지_{i}")).collect();
-        let long = format!("enum 장소 {{ {} }}\nbool 방문[장소] = false;\nstart 메가톤;\nstage 메가톤 {{ rule 탐험(장소 x) when !방문[x] {{ 방문[x] = true; }} }}\nending 끝;\n", names.join(", "));
+        let long = format!("enum 장소 {{ {} }}\nbool 방문[장소] = false;\nstart 메가톤;\nstage 메가톤 {{ rule 탐험(장소 x) when(!방문[x]) {{ 방문[x] = true; }} }}\nending 끝;\n", names.join(", "));
         std::fs::write(directory.join("main.tap"), &long).unwrap();
         client.notify("textDocument/didChange", json!({ "textDocument": { "uri": main_uri, "version": 3 }, "contentChanges": [{ "text": long }] }));
         client.notify("textDocument/didSave", json!({ "textDocument": { "uri": main_uri } }));
@@ -1418,7 +1418,7 @@ mod tests {
         std::fs::create_dir_all(directory.join("공용")).unwrap();
         std::fs::write(directory.join("공용/가.tap"), "import 공용.나;\nconst int 둘 = 하나 + 1;\n").unwrap();
         std::fs::write(directory.join("공용/나.tap"), "export const int 하나 = 1;\n").unwrap();
-        std::fs::write(directory.join("second.tap"), "import flags;\nimport 공용.가;\nstart 곳;\nstage 곳 { }\nending 끝 when !텐페니_사망;\n").unwrap();
+        std::fs::write(directory.join("second.tap"), "import flags;\nimport 공용.가;\nstart 곳;\nstage 곳 { }\nending 끝 when(!텐페니_사망);\n").unwrap();
         std::fs::write(directory.join("flags.tap"), "export bool 텐페니_사망 = false;\nexport bool 타워_완료 = false;\nexport bool 계약_완료 = false;\nbool 비밀 = false;\n").unwrap();
         client.notify("workspace/didChangeWatchedFiles", json!({ "changes": [] }));
         let renamed = client.request("textDocument/rename", json!({ "textDocument": { "uri": main_uri }, "position": { "line": 3, "character": 26 }, "newName": "텐페니_없음" })).response_result.unwrap();
@@ -1442,7 +1442,7 @@ mod tests {
 
     #[test]
     fn completion_knows_what_is_in_scope() {
-        let source = "enum 동료 { 도그미트 }\nbool 떠남[동료] = false;\nstage 메가톤 { rule 이별(동료 누구) when all(동료 모두, 떠남[모두]) { const int 몫 = 1; foreach (동료 각자) { 떠남[각자] = true; } 떠남[누구] = ; } rule 다음 { } }";
+        let source = "enum 동료 { 도그미트 }\nbool 떠남[동료] = false;\nstage 메가톤 { rule 이별(동료 누구) when(all(동료 모두, 떠남[모두])) { const int 몫 = 1; foreach (동료 각자) { 떠남[각자] = true; } 떠남[누구] = ; } rule 다음 { } }";
         let (tokens, _) = lexer::tokenize(source, 0);
         let index = Index::new(&load::load(Path::new("main.tap"), &mut SourceMap::default(), &Only(source)).unwrap());
         let offered = |before: &str| -> Vec<&str> {

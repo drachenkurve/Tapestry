@@ -51,14 +51,14 @@ bool contract_done = false;
 start tenpenny_tower;
 
 stage tenpenny_tower {
-    rule ghoul_negotiation when !tenpenny_dead && !tower_done { tower_done = true; }
-    rule shoot_tenpenny when !tenpenny_dead && !contract_done {
+    rule ghoul_negotiation when(!tenpenny_dead && !tower_done) { tower_done = true; }
+    rule shoot_tenpenny when(!tenpenny_dead && !contract_done) {
         tenpenny_dead = true;
         contract_done = true;
     }
 }
 
-ending both_done when tower_done && contract_done;
+ending both_done when(tower_done && contract_done);
 ```
 
 ```
@@ -110,17 +110,17 @@ companion follower = dogmeat;               // holds one constant of the enum
 start megaton;                              // first stage of the main play
 
 stage megaton {
-    rule scavenge limit 3 { caps += 3; }    // at most 3 times
-    rule help(companion x) when !left[x] && affinity[x] < 2 { affinity[x] += 1; }
+    rule scavenge limit(3) { caps += 3; }    // at most 3 times
+    rule help(companion x) when(!left[x] && affinity[x] < 2) { affinity[x] += 1; }
 
-    rule send_away(companion x, companion y) limit 1 when x != y && friendly(y) && !left[x] {
+    rule send_away(companion x, companion y) limit(1) when(x != y && friendly(y) && !left[x]) {
         left[x] = true;
         follower = y;
         foreach (companion z) { affinity[z] = 0; }
     }
 
     optional rule slaver_deal { caps *= 2; }   // accept or decline, once
-    rule hire limit 1 when caps >= price[follower] {       // a value of an enum as an index and an argument
+    rule hire limit(1) when(caps >= price[follower]) {       // a value of an enum as an index and an argument
         caps -= price[follower];
         follower = other(follower);
     }
@@ -135,8 +135,8 @@ stage megaton {
 }
 
 stage tenpenny_tower {
-    rule ghoul_negotiation when tenpenny_alive && !tower_done { tower_done = true; }
-    rule shoot_tenpenny when tenpenny_alive && !contract_done {
+    rule ghoul_negotiation when(tenpenny_alive && !tower_done) { tower_done = true; }
+    rule shoot_tenpenny when(tenpenny_alive && !contract_done) {
         tenpenny_alive = false;
         contract_done = true;
     }
@@ -148,11 +148,11 @@ assert tower_story reaches(both_done) && fires(shoot_tenpenny);
 
 checkpoint rich_start { caps = 25; stage = tenpenny_tower; }    // extra starting state, checked too
 
-ending both_done when tower_done && contract_done {
+ending both_done when(tower_done && contract_done) {
     print($"{caps} caps, with {follower}");         // what this ending shows
 }
 
-ending with_fawkes when tower_done && follower == fawkes && count(companion x, friendly(x)) >= 1;
+ending with_fawkes when(tower_done && follower == fawkes && count(companion x, friendly(x)) >= 1);
 ending other;                               // no condition: always matches
 ```
 
@@ -250,7 +250,7 @@ declaration = "import" path ";"
             | [ "export" ] "const" type name [ indices ] "=" initial ";"
             | [ "export" ] type name "(" [ parameter { "," parameter } ] ")" block
             | [ "export" ] "stage" name "{" { rule } "}"
-            | [ "export" ] "ending" name [ "when" expression ] ( block | ";" )
+            | [ "export" ] "ending" name [ "when" "(" expression ")" ] ( block | ";" )
             | "checkpoint" name block
             | "assert" name claim ";" ;
 type        = "bool" | "int" | path ;
@@ -260,7 +260,7 @@ entry       = "[" path { "," path } "]" "=" expression ;
 parameters  = "(" parameter { "," parameter } ")" ;
 parameter   = type name ;    (* only a function takes "bool" or "int" *)
 rule        = [ "fallback" | "optional" ] "rule" name [ parameters ]
-              [ "limit" expression ] [ "total" expression ] [ "when" expression ] block ;
+              [ "limit" "(" expression ")" ] [ "total" "(" expression ")" ] [ "when" "(" expression ")" ] block ;
 
 block       = "{" { statement } "}" ;
 statement   = "stage" "=" path ";"
@@ -382,7 +382,7 @@ A rule is not a function that something calls: it is a choice the player may tak
 - A state is the current stage, every variable and the rule counters.
 - Statements run in order, also those after `stage = ...;`.
 - An `optional rule` is accepted or declined, once. Declining does not count as firing in `fires`.
-- A rule with parameters is one instance for each combination of constants. `limit` counts each instance on its own, and `total` all of them together: `rule hire(companion x) total 1` hires one companion, `limit 1` each of them once.
+- A rule with parameters is one instance for each combination of constants. `limit` counts each instance on its own, and `total` all of them together: `rule hire(companion x) total(1)` hires one companion, `limit(1)` each of them once.
 - `limit` and `total` only hold a rule back, and their counts cannot be read. To count, change a variable in the rule: `int[0, 4] boxes = 0;` and `boxes += 1;`. A fifth time is then an error with its trace, not a rule that silently stops.
 - An `int` outside its range is an error, unless it is `clamp`: then it stops at the bound.
 

@@ -51,14 +51,14 @@ bool 계약_완료 = false;
 start 텐페니_타워;
 
 stage 텐페니_타워 {
-    rule 구울_입주_협상 when !텐페니_사망 && !타워_완료 { 타워_완료 = true; }
-    rule 텐페니_처형 when !텐페니_사망 && !계약_완료 {
+    rule 구울_입주_협상 when(!텐페니_사망 && !타워_완료) { 타워_완료 = true; }
+    rule 텐페니_처형 when(!텐페니_사망 && !계약_완료) {
         텐페니_사망 = true;
         계약_완료 = true;
     }
 }
 
-ending 둘_다_완료 when 타워_완료 && 계약_완료;
+ending 둘_다_완료 when(타워_완료 && 계약_완료);
 ```
 
 ```
@@ -110,17 +110,17 @@ bool 떠남[동료] = false;                      // 상수마다 bool 하나, [
 start 메가톤;                                 // 메인 플레이의 첫 스테이지
 
 stage 메가톤 {
-    rule 약탈 limit 3 { 캡 += 3; }              // 최대 3번
-    rule 돕기(동료 x) when !떠남[x] && 호감[x] < 2 { 호감[x] += 1; }
+    rule 약탈 limit(3) { 캡 += 3; }              // 최대 3번
+    rule 돕기(동료 x) when(!떠남[x] && 호감[x] < 2) { 호감[x] += 1; }
 
-    rule 내보내기(동료 x, 동료 y) limit 1 when x != y && 친함(y) && !떠남[x] {
+    rule 내보내기(동료 x, 동료 y) limit(1) when(x != y && 친함(y) && !떠남[x]) {
         떠남[x] = true;
         동행 = y;
         foreach (동료 z) { 호감[z] = 0; }
     }
 
     optional rule 노예상과_거래 { 캡 *= 2; }     // 받거나 거절하거나, 한 번만
-    rule 고용 limit 1 when 캡 >= 몸값[동행] {      // enum 값을 인덱스와 인자로 씁니다
+    rule 고용 limit(1) when(캡 >= 몸값[동행]) {      // enum 값을 인덱스와 인자로 씁니다
         캡 -= 몸값[동행];
         동행 = 다른_동료(동행);
     }
@@ -135,8 +135,8 @@ stage 메가톤 {
 }
 
 stage 텐페니_타워 {
-    rule 구울_입주_협상 when 텐페니_생존 && !타워_완료 { 타워_완료 = true; }
-    rule 텐페니_처형 when 텐페니_생존 && !계약_완료 {
+    rule 구울_입주_협상 when(텐페니_생존 && !타워_완료) { 타워_완료 = true; }
+    rule 텐페니_처형 when(텐페니_생존 && !계약_완료) {
         텐페니_생존 = false;
         계약_완료 = true;
     }
@@ -148,11 +148,11 @@ assert 타워_이야기 reaches(둘_다_완료) && fires(텐페니_처형);
 
 checkpoint 부자로_시작 { 캡 = 25; stage = 텐페니_타워; }    // 추가 시작 상태, 이것도 검사합니다
 
-ending 둘_다_완료 when 타워_완료 && 계약_완료 {
+ending 둘_다_완료 when(타워_완료 && 계약_완료) {
     print($"캡 {캡}, 동행 {동행}");              // 이 엔딩에서 보여 줄 값
 }
 
-ending 파우크스와_함께 when 타워_완료 && 동행 == 파우크스 && count(동료 x, 친함(x)) >= 1;
+ending 파우크스와_함께 when(타워_완료 && 동행 == 파우크스 && count(동료 x, 친함(x)) >= 1);
 ending 그_외;                                 // 조건 없음: 항상 맞습니다
 ```
 
@@ -250,7 +250,7 @@ declaration = "import" path ";"
             | [ "export" ] "const" type name [ indices ] "=" initial ";"
             | [ "export" ] type name "(" [ parameter { "," parameter } ] ")" block
             | [ "export" ] "stage" name "{" { rule } "}"
-            | [ "export" ] "ending" name [ "when" expression ] ( block | ";" )
+            | [ "export" ] "ending" name [ "when" "(" expression ")" ] ( block | ";" )
             | "checkpoint" name block
             | "assert" name claim ";" ;
 type        = "bool" | "int" | path ;
@@ -260,7 +260,7 @@ entry       = "[" path { "," path } "]" "=" expression ;
 parameters  = "(" parameter { "," parameter } ")" ;
 parameter   = type name ;    (* "bool"과 "int"는 함수에만 *)
 rule        = [ "fallback" | "optional" ] "rule" name [ parameters ]
-              [ "limit" expression ] [ "total" expression ] [ "when" expression ] block ;
+              [ "limit" "(" expression ")" ] [ "total" "(" expression ")" ] [ "when" "(" expression ")" ] block ;
 
 block       = "{" { statement } "}" ;
 statement   = "stage" "=" path ";"
@@ -382,7 +382,7 @@ ending `둘_다_완료` prints:
 - 상태는 현재 스테이지, 모든 변수, 규칙 카운터로 이루어집니다.
 - 문장은 적힌 순서대로 실행됩니다. `stage = ...;` 뒤의 문장도 실행됩니다.
 - `optional rule`은 받거나 거절하고, 한 번만 결정합니다. 거절은 `fires`에서 발동으로 치지 않습니다.
-- 파라미터가 있는 규칙은 상수 조합마다 인스턴스가 하나씩입니다. `limit`은 인스턴스마다 따로 세고, `total`은 모두 합쳐 셉니다: `rule 고용(동료 x) total 1`은 동료 한 명만 고용하고, `limit 1`은 동료마다 한 번씩 고용합니다.
+- 파라미터가 있는 규칙은 상수 조합마다 인스턴스가 하나씩입니다. `limit`은 인스턴스마다 따로 세고, `total`은 모두 합쳐 셉니다: `rule 고용(동료 x) total(1)`은 동료 한 명만 고용하고, `limit(1)`은 동료마다 한 번씩 고용합니다.
 - `limit`과 `total`은 규칙을 막기만 하고 횟수를 읽을 수는 없습니다. 횟수를 세려면 규칙에서 변수를 바꿉니다: `int[0, 4] 상자_수 = 0;`과 `상자_수 += 1;`. 다섯 번째 발동이 가능하면 규칙이 조용히 멈추지 않고 재현 경로와 함께 오류가 납니다.
 - `int`가 범위를 벗어나면 오류입니다. `clamp`인 `int`는 경계에서 멈춥니다.
 

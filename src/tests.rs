@@ -121,13 +121,13 @@ fn what_is_settled_is_left_out_of_the_search_only() {
         bool 단골임(상점 x) { return x == 술집; }
         start 메가톤;
         stage 메가톤 {
-            rule 끊기 when 1 == 2 { 다리_끊김 = true; }
-            rule 닫기(상점 x) when 다리_끊김 { 폐업[x] = true; }
-            rule 거래(상점 x) when 캡 < 5 && !폐업[x] { 캡 += 1; if (단골임(x) && 다리_끊김) { 캡 = 0; } else { 소문 = true; } }
+            rule 끊기 when(1 == 2) { 다리_끊김 = true; }
+            rule 닫기(상점 x) when(다리_끊김) { 폐업[x] = true; }
+            rule 거래(상점 x) when(캡 < 5 && !폐업[x]) { 캡 += 1; if (단골임(x) && 다리_끊김) { 캡 = 0; } else { 소문 = true; } }
             fallback rule 떠나기 { stage = 끝; }
         }
         stage 끝 { }
-        ending 부자 when 캡 == 5;
+        ending 부자 when(캡 == 5);
         assert 헛소문 always(물값 == 3 || !소문);
         assert 가난 always(캡 < 4);";
     let model = model(source).1.unwrap();
@@ -146,7 +146,7 @@ fn what_is_settled_is_left_out_of_the_search_only() {
 
 #[test]
 fn a_profile_names_rules_and_asserts_and_changes_nothing() {
-    let source = "int[0, 3] caps = 0;\nstart town;\nstage town {\n    rule work limit 3 { caps += 1; }\n    fallback rule rest { stage = end; }\n}\nstage end { }\nending done when stage == end;\nassert poor always(caps <= 3);";
+    let source = "int[0, 3] caps = 0;\nstart town;\nstage town {\n    rule work limit(3) { caps += 1; }\n    fallback rule rest { stage = end; }\n}\nstage end { }\nending done when(stage == end);\nassert poor always(caps <= 3);";
     let model = model(source).1.unwrap();
     let (plain, plain_summary) = check::check(&model, 4, search::STATE_LIMIT, false);
     let (profiled, summary) = check::check(&model, 4, search::STATE_LIMIT, true);
@@ -183,10 +183,10 @@ fn valid_story_has_no_diagnostics() {
         int[0, 2] 남은_도선 = 2;
         start 메가톤;
         stage 메가톤 {
-            rule 도선_절단 when 남은_도선 > 0 { 남은_도선 -= 1; }
+            rule 도선_절단 when(남은_도선 > 0) { 남은_도선 -= 1; }
         }
 
-        ending 폭탄_해체 when 남은_도선 == 0;
+        ending 폭탄_해체 when(남은_도선 == 0);
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -203,13 +203,13 @@ fn three_dog_stash_dead_end_is_found() {
         bool 은닉처_발견 = false;
         start 황무지;
         stage 황무지 {
-            rule 메모_줍기 when !메모_획득 { 메모_획득 = true; }
-            rule 쓰리_독_살해 when !쓰리_독_사망 { 쓰리_독_사망 = true; }
-            rule 쓰리_독에게_질문 when 메모_획득 && !쓰리_독_사망 && !질문함 { 질문함 = true; }
-            rule 은닉처_찾기 when 질문함 && !은닉처_발견 { 은닉처_발견 = true; }
+            rule 메모_줍기 when(!메모_획득) { 메모_획득 = true; }
+            rule 쓰리_독_살해 when(!쓰리_독_사망) { 쓰리_독_사망 = true; }
+            rule 쓰리_독에게_질문 when(메모_획득 && !쓰리_독_사망 && !질문함) { 질문함 = true; }
+            rule 은닉처_찾기 when(질문함 && !은닉처_발견) { 은닉처_발견 = true; }
         }
 
-        ending 은닉처_완료 when 은닉처_발견;
+        ending 은닉처_완료 when(은닉처_발견);
     ";
     let trace = dead_end_trace(source);
     assert!(trace.contains("황무지.쓰리_독_살해"), "{trace}");
@@ -224,14 +224,14 @@ fn tenpenny_shared_character_dead_end_is_found() {
         bool 계약_완료 = false;
         start 수도_황무지;
         stage 수도_황무지 {
-            rule 구울_입주_협상 when !텐페니_사망 && !타워_완료 { 타워_완료 = true; }
-            rule 텐페니_처형 when !텐페니_사망 && !계약_완료 {
+            rule 구울_입주_협상 when(!텐페니_사망 && !타워_완료) { 타워_완료 = true; }
+            rule 텐페니_처형 when(!텐페니_사망 && !계약_완료) {
                 텐페니_사망 = true;
                 계약_완료 = true;
             }
         }
 
-        ending 둘_다_완료 when 타워_완료 && 계약_완료;
+        ending 둘_다_완료 when(타워_완료 && 계약_완료);
     ";
     let trace = dead_end_trace(source);
     assert_eq!(trace, "trace: start `수도_황무지` -> 수도_황무지.텐페니_처형");
@@ -243,11 +243,11 @@ fn unreachable_ending_is_reported() {
         int[0, 5] 캡 = 0;
         start 메가톤;
         stage 메가톤 {
-            rule 약탈 when 캡 < 2 { 캡 += 1; }
+            rule 약탈 when(캡 < 2) { 캡 += 1; }
         }
 
-        ending 부자 when 캡 >= 5;
-        ending 평범 when 캡 < 5;
+        ending 부자 when(캡 >= 5);
+        ending 평범 when(캡 < 5);
     ";
     assert!(has(&messages(source), "ending `부자` is unreachable"));
 }
@@ -258,10 +258,10 @@ fn out_of_range_effect_is_reported() {
         int[0, 3] 방사능 = 0;
         start 메가톤;
         stage 메가톤 {
-            rule 오염수_마시기 when 방사능 >= 0 { 방사능 += 2; }
+            rule 오염수_마시기 when(방사능 >= 0) { 방사능 += 2; }
         }
 
-        ending 끝 when 방사능 >= 0;
+        ending 끝 when(방사능 >= 0);
     ";
     assert!(has(&messages(source), "`방사능` goes out of range [0, 3]"));
 }
@@ -272,10 +272,10 @@ fn never_firing_rule_is_a_warning() {
         int[0, 3] 캡 = 0;
         start 황무지;
         stage 황무지 {
-            rule 불가능 when 캡 > 3 { 캡 = 0; }
+            rule 불가능 when(캡 > 3) { 캡 = 0; }
         }
 
-        ending 끝 when 캡 == 0;
+        ending 끝 when(캡 == 0);
     ";
     let (diagnostics, _) = run(source);
     assert!(diagnostics.iter().all(|d| !d.is_error()), "{diagnostics:?}");
@@ -288,7 +288,7 @@ fn name_errors_are_collected() {
         bool 핍보이 = false;
         start 없는_장소;
         stage 볼트101 {
-            rule 가 when 핍보이 >= 1 { 모름 += 1; }
+            rule 가 when(핍보이 >= 1) { 모름 += 1; }
         }
     ";
     let found = messages(source);
@@ -318,10 +318,10 @@ fn only_reserved_words_cannot_be_names() {
         int min() { return max; }
         start count;
         stage count {
-            rule all limit 1 when min() == 0 && !not { max += 1; move[sum] = true; }
+            rule all limit(1) when(min() == 0 && !not) { max += 1; move[sum] = true; }
         }
 
-        ending any when max == 1 && move[sum];
+        ending any when(max == 1 && move[sum]);
     ";
     assert_eq!(messages(source), Vec::<String>::new());
     for (declaration, word) in [
@@ -339,14 +339,14 @@ fn only_reserved_words_cannot_be_names() {
 
 #[test]
 fn the_lowest_int_is_written_with_its_sign() {
-    let story = |range: &str| messages(&format!("int[{range}] 빚 = 0; start 메가톤; stage 메가톤 {{ }} ending 끝 when 빚 - 2147483648 < 0;"));
+    let story = |range: &str| messages(&format!("int[{range}] 빚 = 0; start 메가톤; stage 메가톤 {{ }} ending 끝 when(빚 - 2147483648 < 0);"));
     assert!(story("-2147483648, 0").is_empty(), "{:?}", story("-2147483648, 0"));
     assert_eq!(story("0, 2147483648"), ["number is too large"]);
 }
 
 #[test]
 fn a_claim_inside_a_claim_is_named_after_a_call_too() {
-    let story = |claim: &str| messages(&format!("import math; int[0, 3] 캡 = math.min(0, 1); start 메가톤; stage 메가톤 {{ rule 줍기 limit 2 {{ 캡 += 1; }} }} ending 끝; assert 확인 {claim};"));
+    let story = |claim: &str| messages(&format!("import math; int[0, 3] 캡 = math.min(0, 1); start 메가톤; stage 메가톤 {{ rule 줍기 limit(2) {{ 캡 += 1; }} }} ending 끝; assert 확인 {claim};"));
     for claim in ["always(캡 >= 0 && sometimes(캡 > 1))", "always(math.max(캡, 0) >= 0 && sometimes(캡 > 1))"] {
         assert_eq!(story(claim), ["`sometimes` cannot stand inside another claim"], "{claim}");
     }
@@ -383,7 +383,7 @@ fn every_syntax_error_is_reported_at_once() {
         start 메가톤;
         stage 메가톤 {
             rule 약탈 limit { 캡 += 1; }
-            rule 줍기 when 캡 < 3 { 캡 + 1; 떠남 = ; if (떠남 { 캡 = 1; } else { 캡 = 2; } print($\"{캡 +}\"); 들름 = true; }
+            rule 줍기 when(캡 < 3) { 캡 + 1; 떠남 = ; if (떠남 { 캡 = 1; } else { 캡 = 2; } print($\"{캡 +}\"); 들름 = true; }
             rule 떠나기 { 캡 += 09; 캡 += 1 @ 2; }
             규칙 쉬기 { }
         }
@@ -393,7 +393,7 @@ fn every_syntax_error_is_reported_at_once() {
     assert_eq!(messages(source), [
         "expected `]`, found `캡`",
         "expected `;`, found `bool`",
-        "expected a value, found `{`",
+        "the value of `limit` goes in brackets",
         "expected `=`, `+=` or `-=`, found `+`",
         "expected a value, found `;`",
         "expected `)`, found `{`",
@@ -401,7 +401,7 @@ fn every_syntax_error_is_reported_at_once() {
         "invalid number `09`",
         "unexpected character `@`",
         "expected `rule`, `fallback rule`, `optional rule` or `}`, found `규칙`",
-        "expected a value, found `;`",
+        "the value of `when` goes in brackets",
         "expected a value, found `)`",
     ]);
 
@@ -422,14 +422,14 @@ fn a_condition_asks_what_is_still_ahead() {
             "enum 동료 {{ 도그미트, 포크스 }} bool 텐페니_사망 = false; bool 떠남[동료] = false; int[0, 9] 캡 = 0;
             start 텐페니_타워;
             stage 텐페니_타워 {{
-                rule 처형 when !텐페니_사망 {{ 텐페니_사망 = true; }}
-                rule 약탈 limit 2 {{ 캡 += 1; }}
-                rule 이별(동료 x) limit 1 when x == 도그미트 || 떠남[도그미트] {{ 떠남[x] = true; }}
+                rule 처형 when(!텐페니_사망) {{ 텐페니_사망 = true; }}
+                rule 약탈 limit(2) {{ 캡 += 1; }}
+                rule 이별(동료 x) limit(1) when(x == 도그미트 || 떠남[도그미트]) {{ 떠남[x] = true; }}
                 rule 협상 {{ stage = 결말; }}
             }}
             stage 결말 {{ }}
-            ending 평화 when stage == 결말 && !텐페니_사망;
-            ending 유혈 when stage == 결말 && 캡 >= 0 && !(떠남[도그미트] && 떠남[포크스] && 캡 > 9);
+            ending 평화 when(stage == 결말 && !텐페니_사망);
+            ending 유혈 when(stage == 결말 && 캡 >= 0 && !(떠남[도그미트] && 떠남[포크스] && 캡 > 9));
             assert 확인 {claim};"
         )
     };
@@ -463,15 +463,15 @@ fn a_condition_asks_what_is_still_ahead() {
 
 #[test]
 fn a_repeated_or_late_limit_is_named() {
-    let story = |head: &str| messages(&format!("bool 떠남 = false; start 메가톤; stage 메가톤 {{ rule 이별 {head} {{ 떠남 = true; }} }} ending 끝 when 떠남;"));
-    assert_eq!(story("limit 1 limit 2"), ["`limit` is given twice"]);
-    assert_eq!(story("when !떠남 limit 1"), ["`limit` stands before `total` and `when`"]);
-    assert_eq!(story("total 1 limit 1"), ["`limit` stands before `total` and `when`"]);
+    let story = |head: &str| messages(&format!("bool 떠남 = false; start 메가톤; stage 메가톤 {{ rule 이별 {head} {{ 떠남 = true; }} }} ending 끝 when(떠남);"));
+    assert_eq!(story("limit(1) limit(2)"), ["`limit` is given twice"]);
+    assert_eq!(story("when(!떠남) limit(1)"), ["`limit` stands before `total` and `when`"]);
+    assert_eq!(story("total(1) limit(1)"), ["`limit` stands before `total` and `when`"]);
 }
 
 #[test]
 fn the_hint_for_a_variable_nobody_reads_is_valid() {
-    let source = "bool 떠남 = false; start 메가톤; stage 메가톤 { rule 이별 limit 1 { 떠남 = true; } } ending 끝;";
+    let source = "bool 떠남 = false; start 메가톤; stage 메가톤 { rule 이별 limit(1) { 떠남 = true; } } ending 끝;";
     let (diagnostics, _) = run(source);
     let note = &diagnostics.iter().find(|d| d.message == "`떠남` is never read").expect("no warning").notes[0];
     let example = note.split('`').nth(3).expect(note);
@@ -495,7 +495,7 @@ fn a_panic_on_a_search_thread_ends_the_search() {
         }
     }
 
-    let source = "int[0, 9] 캡 = 0; int[0, 9] 물 = 0; int[0, 9] 약 = 0; start 메가톤; stage 메가톤 { rule 줍기 when 캡 < 9 { 캡 += 1; } rule 긷기 when 물 < 9 { 물 += 1; } rule 사기 when 약 < 9 { 약 += 1; } } ending 끝;";
+    let source = "int[0, 9] 캡 = 0; int[0, 9] 물 = 0; int[0, 9] 약 = 0; start 메가톤; stage 메가톤 { rule 줍기 when(캡 < 9) { 캡 += 1; } rule 긷기 when(물 < 9) { 물 += 1; } rule 사기 when(약 < 9) { 약 += 1; } } ending 끝;";
     let model = model(source).1.unwrap();
     let (mask, forgotten) = (vec![false; model.variables.len()], vec![store::Bits::default(); model.stages.len()]);
     for at in [0, 1, 500, 999] {
@@ -510,7 +510,7 @@ fn a_panic_on_a_search_thread_ends_the_search() {
 
 #[test]
 fn bools_are_compared_for_equality() {
-    let story = |claim: &str| format!("bool 떠남 = false; bool 무장 = true; int[0, 3] 캡 = 0; start 메가톤; stage 메가톤 {{ rule 이별 limit 1 {{ 떠남 = true; 무장 = false; 캡 += 1; }} }} ending 끝 when 캡 >= 0 && 무장 == 무장 && 떠남 == 떠남; assert 확인 {claim};");
+    let story = |claim: &str| format!("bool 떠남 = false; bool 무장 = true; int[0, 3] 캡 = 0; start 메가톤; stage 메가톤 {{ rule 이별 limit(1) {{ 떠남 = true; 무장 = false; 캡 += 1; }} }} ending 끝 when(캡 >= 0 && 무장 == 무장 && 떠남 == 떠남); assert 확인 {claim};");
     for holds in ["always(떠남 != 무장)", "always(떠남 == (캡 > 0))", "always((캡 == 0) == 무장 && 무장 == !떠남)", "always(떠남 == true || 떠남 == false)", "sometimes(떠남 == true)"] {
         assert!(messages(&story(holds)).is_empty(), "{holds}: {:?}", messages(&story(holds)));
     }
@@ -534,10 +534,10 @@ fn a_function_and_a_const_give_a_constant_of_an_enum() {
             {more}
             start 메가톤;
             stage 메가톤 {{
-                rule 교대(동료 x) limit 1 when 동행 == x && x != 카론 {{ const 동료 새 = 다음(x); 동행 = 새; }}
-                rule 돕기 when 호감[포크스] < 2 && 동행 == 첫_동료 {{ 호감[포크스] += 1; }}
+                rule 교대(동료 x) limit(1) when(동행 == x && x != 카론) {{ const 동료 새 = 다음(x); 동행 = 새; }}
+                rule 돕기 when(호감[포크스] < 2 && 동행 == 첫_동료) {{ 호감[포크스] += 1; }}
             }}
-            ending 단짝과 when 단짝() == 포크스 {{ print($\"{{단짝()}}, {{다음(카론)}}\"); }}
+            ending 단짝과 when(단짝() == 포크스) {{ print($\"{{단짝()}}, {{다음(카론)}}\"); }}
             ending 따로;"
         )
     };
@@ -575,25 +575,25 @@ fn a_value_of_an_enum_is_an_index_and_an_argument() {
             {more}
             start 황무지;
             stage 황무지 {{
-                rule 교대 limit 2 {{ 동행 = 다음(동행); }}
-                rule 이동 limit 1 {{ 여기 = 리벳_시티; }}
-                rule 돕기 when {help}
-                rule 이별 limit 1 when {friend}
-                rule 들르기 limit 2 {part}
+                rule 교대 limit(2) {{ 동행 = 다음(동행); }}
+                rule 이동 limit(1) {{ 여기 = 리벳_시티; }}
+                rule 돕기 {help}
+                rule 이별 limit(1) {friend}
+                rule 들르기 limit(2) {part}
             }}
-            ending 끝 when 떠남[포크스] && 들름[포크스, 리벳_시티];
+            ending 끝 when(떠남[포크스] && 들름[포크스, 리벳_시티]);
             ending 그_외;"
         )
     };
     let short = story(
-        "호감[동행] < 3 { 호감[동행] += 1; }",
-        "친함(동행) && 갑절(동행, 2) >= 4 { 떠남[동행] = true; }",
+        "when(호감[동행] < 3) { 호감[동행] += 1; }",
+        "when(친함(동행) && 갑절(동행, 2) >= 4) { 떠남[동행] = true; }",
         "{ 들름[동행, 여기] = true; }",
         "assert 따라감 always(!떠남[다음(동행)] || 호감[다음(동행)] >= 2);",
     );
     let long = story(
-        "any(동료 x, 동행 == x && 호감[x] < 3) { foreach (동료 x) { if (동행 == x) { 호감[x] += 1; } } }",
-        "any(동료 x, 동행 == x && 친함(x) && 갑절(x, 2) >= 4) { foreach (동료 x) { if (동행 == x) { 떠남[x] = true; } } }",
+        "when(any(동료 x, 동행 == x && 호감[x] < 3)) { foreach (동료 x) { if (동행 == x) { 호감[x] += 1; } } }",
+        "when(any(동료 x, 동행 == x && 친함(x) && 갑절(x, 2) >= 4)) { foreach (동료 x) { if (동행 == x) { 떠남[x] = true; } } }",
         "{ foreach (동료 x) { foreach (장소 y) { if (동행 == x && 여기 == y) { 들름[x, y] = true; } } } }",
         "assert 따라감 always(all(동료 x, 다음(동행) != x || !떠남[x] || 호감[x] >= 2));",
     );
@@ -603,11 +603,11 @@ fn a_value_of_an_enum_is_an_index_and_an_argument() {
     assert_eq!((short_summary.states, &short_summary.reached, &short_summary.end_states), (long_summary.states, &long_summary.reached, &long_summary.end_states));
     assert_eq!(short_summary.reached, ["끝", "그_외"]);
 
-    let wrong = |help: &str, more: &str| messages(&story(help, "친함(동행) { 떠남[동행] = true; }", "{ 들름[동행, 여기] = true; }", more));
-    assert_eq!(wrong("호감[여기] < 3 { 호감[동행] += 1; }", ""), ["`여기` is not a `동료`"]);
-    assert_eq!(wrong("호감[호감[동행]] < 3 { 호감[동행] += 1; }", ""), ["`호감` is an int, not a `동료`"]);
-    assert_eq!(wrong("호감[동행] < 3 { 친함(동행) = true; }", ""), ["`친함` is a function and cannot be changed"]);
-    assert_eq!(wrong("호감[동행] < 3 { 호감[동행] += 1; }", "int[0, 호감[동행]] 틀림 = 0;"), ["expected a constant number"]);
+    let wrong = |help: &str, more: &str| messages(&story(help, "when(친함(동행)) { 떠남[동행] = true; }", "{ 들름[동행, 여기] = true; }", more));
+    assert_eq!(wrong("when(호감[여기] < 3) { 호감[동행] += 1; }", ""), ["`여기` is not a `동료`"]);
+    assert_eq!(wrong("when(호감[호감[동행]] < 3) { 호감[동행] += 1; }", ""), ["`호감` is an int, not a `동료`"]);
+    assert_eq!(wrong("when(호감[동행] < 3) { 친함(동행) = true; }", ""), ["`친함` is a function and cannot be changed"]);
+    assert_eq!(wrong("when(호감[동행] < 3) { 호감[동행] += 1; }", "int[0, 호감[동행]] 틀림 = 0;"), ["expected a constant number"]);
 }
 
 #[test]
@@ -621,11 +621,11 @@ fn what_a_const_or_a_function_gives_is_an_argument_too() {
         동료 단짝() { const 동료 후보 = 다음(동행); if (호감[후보] >= 2) { return 후보; } return 첫_동료; }
         start 메가톤;
         stage 메가톤 {
-            rule 교대 limit 2 { const 동료 새 = 다음(동행); 동행 = 새; }
-            rule 돕기 when 호감[다음(첫_동료)] < 2 { 호감[다음(다음(카론))] += 1; }
+            rule 교대 limit(2) { const 동료 새 = 다음(동행); 동행 = 새; }
+            rule 돕기 when(호감[다음(첫_동료)] < 2) { 호감[다음(다음(카론))] += 1; }
         }
 
-        ending 끝 when 동행 == 카론 && 호감[포크스] == 2 && 단짝() == 다음(동행) { print($\"{호감[다음(첫_동료)]} {단짝()}\"); }
+        ending 끝 when(동행 == 카론 && 호감[포크스] == 2 && 단짝() == 다음(동행)) { print($\"{호감[다음(첫_동료)]} {단짝()}\"); }
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -641,8 +641,8 @@ fn single_instances_start_with_a_value_of_their_own() {
             enum 장소 {{ 메가톤, 리벳_시티 }}
             {declarations}
             start 황무지;
-            stage 황무지 {{ rule 돕기(동료 x) when 호감[x] < 3 {{ 호감[x] += 1; }} }}
-            ending 끝 when all(동료 x, 호감[x] == 3);"
+            stage 황무지 {{ rule 돕기(동료 x) when(호감[x] < 3) {{ 호감[x] += 1; }} }}
+            ending 끝 when(all(동료 x, 호감[x] == 3));"
         )
     };
     let plain = "int[0, 3] 호감[동료] = { [포크스] = 3, [도그미트] = 1, [카론] = 0, };
@@ -685,10 +685,10 @@ fn a_const_with_an_index_is_a_table() {
             {more}
             start 메가톤;
             stage 메가톤 {{
-                rule 이동(상점 x) limit 1 when 여기 != x {{ 여기 = x; }}
-                rule 사기 limit 1 when 캡 >= 값[여기] {{ 캡 -= 값[여기]; }}
+                rule 이동(상점 x) limit(1) when(여기 != x) {{ 여기 = x; }}
+                rule 사기 limit(1) when(캡 >= 값[여기]) {{ 캡 -= 값[여기]; }}
             }}
-            ending 끝 when 밤에_엶[여기] || 가격대[여기] == 비싼 {{ print($\"{{값[여기]}} {{가격대[여기]}}\"); }}
+            ending 끝 when(밤에_엶[여기] || 가격대[여기] == 비싼) {{ print($\"{{값[여기]}} {{가격대[여기]}}\"); }}
             ending 그_외;
             assert 표 always(값[고물상] == 3 && 값[술집] == 5 && 값[병원] == 10 && 밤에_엶[술집] && !밤에_엶[병원] && 가격대[고물상] == 싼);
             assert 남는_돈 always(캡 == 20 || 캡 == 17 || 캡 == 15 || 캡 == 10);"
@@ -723,8 +723,8 @@ fn a_claim_names_one_instance_of_a_rule() {
             bool 떠남[동료] = false;
             동료 동행 = 도그미트;
             start 메가톤;
-            stage 메가톤 {{ rule 이별(동료 x) limit 2 when {condition} {{ 떠남[x] = true; }} }}
-            ending 끝 when 동행 == 도그미트 && all(동료 x, 떠남[x] || !떠남[x]);
+            stage 메가톤 {{ rule 이별(동료 x) limit(2) when({condition}) {{ 떠남[x] = true; }} }}
+            ending 끝 when(동행 == 도그미트 && all(동료 x, 떠남[x] || !떠남[x]));
             assert 확인 {claim};"
         )
     };
@@ -745,9 +745,9 @@ fn a_claim_names_one_instance_of_a_rule() {
 #[test]
 fn print_shows_the_stage() {
     let source = "bool 떠남 = false; start 메가톤;
-        stage 메가톤 { rule 이별 limit 1 { print($\"{stage}에서\"); 떠남 = true; stage = 황무지; } rule 남기 limit 1 { 떠남 = false; } }
+        stage 메가톤 { rule 이별 limit(1) { print($\"{stage}에서\"); 떠남 = true; stage = 황무지; } rule 남기 limit(1) { 떠남 = false; } }
         stage 황무지 { }
-        ending 끝 when 떠남 == 떠남 { print($\"{stage}\"); }";
+        ending 끝 when(떠남 == 떠남) { print($\"{stage}\"); }";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(summary.unwrap().prints, [["황무지"]]);
@@ -776,7 +776,7 @@ fn a_value_and_a_constant_share_no_name() {
     assert_eq!(story("enum 동료 { 도그미트 } bool 도그미트 = false;"), ["`도그미트` is already a constant of an enum"]);
     assert_eq!(story("bool 도그미트() { return true; } enum 동료 { 도그미트 }"), ["`도그미트` is already a variable, a const or a function"]);
     // Another file's constant is hidden as a whole, so that is no mistake.
-    let files = [("main.tap", "import 동료들;\nbool 도그미트 = true;\nstart 메가톤;\nstage 메가톤 { }\nending 끝 when 도그미트;"), ("동료들.tap", "export enum 동료 { 도그미트 }")];
+    let files = [("main.tap", "import 동료들;\nbool 도그미트 = true;\nstart 메가톤;\nstage 메가톤 { }\nending 끝 when(도그미트);"), ("동료들.tap", "export enum 동료 { 도그미트 }")];
     assert_eq!(file_messages(&files), Vec::<String>::new());
 }
 
@@ -785,18 +785,18 @@ fn a_misspelled_name_gets_a_suggestion() {
     let story = |rule: &str, ending: &str| {
         let source = format!(
             "enum 동료 {{ 도그미트, 포크스 }} int[0, 9] 병뚜껑 = 0; int[0, 9] 호감[동료] = 0; start 메가톤;
-            stage 메가톤 {{ rule 줍기 limit 1 {{ 병뚜껑 += 1; }} {rule} }}
-            ending 부자 when 병뚜껑 > 0 && {ending};"
+            stage 메가톤 {{ rule 줍기 limit(1) {{ 병뚜껑 += 1; }} {rule} }}
+            ending 부자 when(병뚜껑 > 0 && {ending});"
         );
         let (diagnostics, _) = run(&source);
         (diagnostics[0].message.clone(), diagnostics[0].notes.clone())
     };
-    assert_eq!(story("rule 팔기 limit 1 { 병뚜겅 -= 1; }", "true"), ("unknown name `병뚜겅`".to_string(), vec!["did you mean `병뚜껑`?".to_string()]));
-    assert_eq!(story("rule 돕기(동료 누구) limit 1 { 호감[누가] += 1; }", "true"), ("unknown name `누가`".to_string(), vec!["did you mean `누구`?".to_string()]));
-    assert_eq!(story("rule 돕기 limit 1 { 호감[도그미토] += 1; }", "true"), ("unknown name `도그미토`".to_string(), vec!["did you mean `도그미트`?".to_string()]));
-    assert_eq!(story("rule 떠나기 limit 1 { stage = 메가토; }", "true"), ("unknown stage `메가토`".to_string(), vec!["did you mean `메가톤`?".to_string()]));
-    assert_eq!(story("", "true; assert 주움 fires(줍긔)"), ("unknown rule `줍긔`".to_string(), vec!["did you mean `줍기`?".to_string()]));
-    assert_eq!(story("rule 팔기 limit 1 { 은화 -= 1; }", "true"), ("unknown name `은화`".to_string(), Vec::new()));
+    assert_eq!(story("rule 팔기 limit(1) { 병뚜겅 -= 1; }", "true"), ("unknown name `병뚜겅`".to_string(), vec!["did you mean `병뚜껑`?".to_string()]));
+    assert_eq!(story("rule 돕기(동료 누구) limit(1) { 호감[누가] += 1; }", "true"), ("unknown name `누가`".to_string(), vec!["did you mean `누구`?".to_string()]));
+    assert_eq!(story("rule 돕기 limit(1) { 호감[도그미토] += 1; }", "true"), ("unknown name `도그미토`".to_string(), vec!["did you mean `도그미트`?".to_string()]));
+    assert_eq!(story("rule 떠나기 limit(1) { stage = 메가토; }", "true"), ("unknown stage `메가토`".to_string(), vec!["did you mean `메가톤`?".to_string()]));
+    assert_eq!(story("", "true); assert 주움 fires(줍긔"), ("unknown rule `줍긔`".to_string(), vec!["did you mean `줍기`?".to_string()]));
+    assert_eq!(story("rule 팔기 limit(1) { 은화 -= 1; }", "true"), ("unknown name `은화`".to_string(), Vec::new()));
 }
 
 #[test]
@@ -816,15 +816,15 @@ fn a_function_takes_a_bool() {
             bool 둘_다(bool a, bool b) {{ return a && b; }}
             int 값(bool 비쌈, int n) {{ if (비쌈) {{ return n * 2; }} return n; }}
             start 메가톤;
-            stage 메가톤 {{ rule 무장하기 limit 1 {{ 무장 = true; }} {rule} }}
-            ending 끝 when 캡 == 4;"
+            stage 메가톤 {{ rule 무장하기 limit(1) {{ 무장 = true; }} {rule} }}
+            ending 끝 when(캡 == 4);"
         )
     };
-    let (diagnostics, summary) = run(&story("rule 사기 limit 1 when 둘_다(무장, 캡 < 5) { 캡 += 값(무장 && 캡 == 0, 2); }"));
+    let (diagnostics, summary) = run(&story("rule 사기 limit(1) when(둘_다(무장, 캡 < 5)) { 캡 += 값(무장 && 캡 == 0, 2); }"));
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(summary.unwrap().reached, ["끝"]);
-    assert_eq!(messages(&story("rule 사기 limit 1 when 둘_다(캡, 무장) { 캡 += 4; }")), ["`캡` is an int, not a bool"]);
-    assert_eq!(messages(&story("rule 사기(bool 급함) limit 1 { 캡 += 4; }")), ["only a function takes a `bool` or an `int` parameter"]);
+    assert_eq!(messages(&story("rule 사기 limit(1) when(둘_다(캡, 무장)) { 캡 += 4; }")), ["`캡` is an int, not a bool"]);
+    assert_eq!(messages(&story("rule 사기(bool 급함) limit(1) { 캡 += 4; }")), ["only a function takes a `bool` or an `int` parameter"]);
 }
 
 #[test]
@@ -836,7 +836,7 @@ fn stuck_on_range_is_not_an_endless_loop() {
             rule 노출 { 방사능 += 2; }
         }
 
-        ending 끝 when 방사능 == 3;
+        ending 끝 when(방사능 == 3);
     ";
     let found = messages(source);
     assert!(has(&found, "`방사능` goes out of range [0, 3]"), "{found:?}");
@@ -865,11 +865,11 @@ fn endless_loop_is_reported() {
         bool 방송_중 = false;
         start 갤럭시_뉴스;
         stage 갤럭시_뉴스 {
-            rule 켜기 when !방송_중 { 방송_중 = true; }
-            rule 끄기 when 방송_중 { 방송_중 = false; }
+            rule 켜기 when(!방송_중) { 방송_중 = true; }
+            rule 끄기 when(방송_중) { 방송_중 = false; }
         }
 
-        ending 끝 when 방송_중;
+        ending 끝 when(방송_중);
     ";
     let (diagnostics, _) = run(source);
     let endless = diagnostics.iter().find(|d| d.message.starts_with("endless loop")).expect("endless loop not reported");
@@ -883,12 +883,12 @@ fn loop_with_an_exit_is_fine() {
         bool 떠남 = false;
         start 갤럭시_뉴스;
         stage 갤럭시_뉴스 {
-            rule 켜기 when !방송_중 && !떠남 { 방송_중 = true; }
-            rule 끄기 when 방송_중 && !떠남 { 방송_중 = false; }
-            rule 떠나기 when !떠남 { 떠남 = true; }
+            rule 켜기 when(!방송_중 && !떠남) { 방송_중 = true; }
+            rule 끄기 when(방송_중 && !떠남) { 방송_중 = false; }
+            rule 떠나기 when(!떠남) { 떠남 = true; }
         }
 
-        ending 끝 when 떠남;
+        ending 끝 when(떠남);
     ";
     let (diagnostics, _) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -901,14 +901,14 @@ fn broken_always_has_a_trace() {
         bool 노예상_협력 = false;
         start 파라다이스_폴스;
         stage 파라다이스_폴스 {
-            rule 노예상과_거래 when !노예상_협력 {
+            rule 노예상과_거래 when(!노예상_협력) {
                 노예상_협력 = true;
                 캡 += 3;
             }
         }
 
         assert 노예상이면_가난 always(!노예상_협력 || 캡 < 3);
-        ending 끝 when 노예상_협력;
+        ending 끝 when(노예상_협력);
     ";
     let (diagnostics, _) = run(source);
     let violated = diagnostics.iter().find(|d| d.message == "assert `노예상이면_가난` failed").expect("not reported");
@@ -923,12 +923,12 @@ fn asserts_combine_search_results() {
         bool 텐페니_사망 = false;
         start 텐페니_타워;
         stage 텐페니_타워 {
-            rule 텐페니_처형 when !텐페니_사망 { 텐페니_사망 = true; }
-            fallback rule 체납 limit 1 when 캡 > 5 { 캡 = 0; }
+            rule 텐페니_처형 when(!텐페니_사망) { 텐페니_사망 = true; }
+            fallback rule 체납 limit(1) when(캡 > 5) { 캡 = 0; }
         }
 
-        ending 처형 when 텐페니_사망;
-        ending 숨겨진_엔딩 when 캡 > 100;
+        ending 처형 when(텐페니_사망);
+        ending 숨겨진_엔딩 when(캡 > 100);
         assert 처형할_수_있다 reaches(처형) && sometimes(텐페니_사망);
         assert 체납은_미정 !fires(체납);
         assert 숨겨진_엔딩은_막힘 !reaches(숨겨진_엔딩);
@@ -947,10 +947,10 @@ fn failing_assert_reports_each_part() {
         bool 텐페니_사망 = false;
         start 텐페니_타워;
         stage 텐페니_타워 {
-            rule 텐페니_처형 when !텐페니_사망 { 텐페니_사망 = true; }
+            rule 텐페니_처형 when(!텐페니_사망) { 텐페니_사망 = true; }
         }
 
-        ending 처형 when 텐페니_사망;
+        ending 처형 when(텐페니_사망);
         assert 처형하지_않는다 !fires(텐페니_처형);
     ";
     let (diagnostics, _) = run(source);
@@ -980,14 +980,14 @@ fn fallback_rule_moves_on_when_the_stage_is_done() {
         int[0, 2] 남은_문 = 2;
         start 볼트101;
         stage 볼트101 {
-            rule 문_열기 when 남은_문 > 0 { 남은_문 -= 1; }
+            rule 문_열기 when(남은_문 > 0) { 남은_문 -= 1; }
             fallback rule 탈출 { stage = 황무지; }
         }
 
         stage 황무지 {
         }
 
-        ending 탈출_성공 when 남은_문 == 0;
+        ending 탈출_성공 when(남은_문 == 0);
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1004,20 +1004,20 @@ fn typed_rules_are_grounded_per_constant() {
         bool 친함(동료 x) { return 호감[x] >= 2; }
         start 황무지;
         stage 황무지 {
-            rule 돕기(동료 x) when 남은_날 > 0 && 호감[x] < 2 && !떠남[x] {
+            rule 돕기(동료 x) when(남은_날 > 0 && 호감[x] < 2 && !떠남[x]) {
                 남은_날 -= 1;
                 호감[x] += 1;
             }
 
-            rule 내보내기(동료 x, 동료 y) when 남은_날 > 0 && x != y && 친함(y) && !떠남[x] {
+            rule 내보내기(동료 x, 동료 y) when(남은_날 > 0 && x != y && 친함(y) && !떠남[x]) {
                 남은_날 -= 1;
                 떠남[x] = true;
                 foreach (동료 z) { 호감[z] = 0; }
             }
         }
 
-        ending 모두_동행 when all(동료 x, 친함(x));
-        ending 누군가_떠남 when any(동료 x, 떠남[x]);
+        ending 모두_동행 when(all(동료 x, 친함(x)));
+        ending 누군가_떠남 when(any(동료 x, 떠남[x]));
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1032,7 +1032,7 @@ fn type_errors_are_reported() {
         bool 떠남[동료] = false;
         start 황무지;
         stage 황무지 {
-            rule 가 when !떠남[누카_런처] { 떠남[도그미트, 도그미트] = true; }
+            rule 가 when(!떠남[누카_런처]) { 떠남[도그미트, 도그미트] = true; }
         }
     ";
     let found = messages(source);
@@ -1049,7 +1049,7 @@ fn recursive_definition_is_an_error() {
         stage 황무지 {
         }
 
-        ending 끝 when 선한_카르마();
+        ending 끝 when(선한_카르마());
     ";
     assert!(has(&messages(source), "function `선한_카르마` refers to itself"));
 }
@@ -1060,10 +1060,10 @@ fn limit_caps_a_rule() {
         int[0, 9] 캡 = 0;
         start 메가톤;
         stage 메가톤 {
-            rule 퀘스트_보상 limit 2 { 캡 += 1; }
+            rule 퀘스트_보상 limit(2) { 캡 += 1; }
         }
 
-        ending 끝 when 캡 == 2;
+        ending 끝 when(캡 == 2);
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1076,11 +1076,11 @@ fn checkpoint_dead_end_names_the_checkpoint() {
         int[0, 9] 캡 = 0;
         start 메가톤;
         stage 메가톤 {
-            rule 약탈 when 캡 < 3 { 캡 += 1; }
+            rule 약탈 when(캡 < 3) { 캡 += 1; }
         }
 
         checkpoint 부자로_시작 { 캡 = 9; }
-        ending 끝 when 캡 == 3;
+        ending 끝 when(캡 == 3);
     ";
     assert!(dead_end_trace(source).starts_with("trace: checkpoint `부자로_시작`"));
 }
@@ -1107,7 +1107,7 @@ fn file_messages(files: &[(&str, &str)]) -> Vec<String> {
     }
 }
 
-const LOOT: &str = "start 메가톤;\nstage 메가톤 {\n rule 약탈 when 캡 < 3 { 캡 += 1; }\n}\n\nending 끝 when 캡 == 3;\n";
+const LOOT: &str = "start 메가톤;\nstage 메가톤 {\n rule 약탈 when(캡 < 3) { 캡 += 1; }\n}\n\nending 끝 when(캡 == 3);\n";
 
 #[test]
 fn a_module_shares_only_what_it_exports() {
@@ -1157,8 +1157,8 @@ fn modules_may_use_each_other_and_are_read_once() {
 
 #[test]
 fn stages_rules_and_endings_cross_modules() {
-    let main = "import 볼트;\nstart 메가톤;\nstage 메가톤 { rule 떠나기 { stage = 볼트_안; } }\nending 여기 when stage == 볼트_안;\nassert 쉼 fires(볼트_안.쉬기) && fires(볼트.쉬기) && fires(쉬기) && !reaches(여기);";
-    let vault = "bool 쉬었음 = false;\nexport stage 볼트_안 { rule 쉬기 limit 1 { 쉬었음 = true; } }\nexport ending 먼저 when 쉬었음;";
+    let main = "import 볼트;\nstart 메가톤;\nstage 메가톤 { rule 떠나기 { stage = 볼트_안; } }\nending 여기 when(stage == 볼트_안);\nassert 쉼 fires(볼트_안.쉬기) && fires(볼트.쉬기) && fires(쉬기) && !reaches(여기);";
+    let vault = "bool 쉬었음 = false;\nexport stage 볼트_안 { rule 쉬기 limit(1) { 쉬었음 = true; } }\nexport ending 먼저 when(쉬었음);";
     let (_, model) = load_files(&[("main.tap", main), ("볼트.tap", vault)]);
     let (diagnostics, summary) = check::check(&model.unwrap().unwrap(), 4, search::STATE_LIMIT, false);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1179,7 +1179,7 @@ fn enum_of_only_duplicate_constants_reports_without_panicking() {
         bool 짖음(개 x) { return true; }
         start 황무지;
         stage 황무지 {
-            rule 산책 when 친구 { }
+            rule 산책 when(친구) { }
         }
     ";
 
@@ -1200,12 +1200,12 @@ fn random_runs_are_reproducible() {
         bool 결정함 = false;
         start 메가톤;
         stage 메가톤 {
-            rule 폭탄_해체 when !결정함 {
+            rule 폭탄_해체 when(!결정함) {
                 결정함 = true;
                 stage = 메가톤_보존;
             }
 
-            rule 폭탄_폭파 when !결정함 {
+            rule 폭탄_폭파 when(!결정함) {
                 결정함 = true;
                 stage = 텐페니_타워;
             }
@@ -1217,7 +1217,7 @@ fn random_runs_are_reproducible() {
         stage 텐페니_타워 {
         }
 
-        ending 끝 when 결정함;
+        ending 끝 when(결정함);
     ";
     let model = model(source).1.unwrap();
     let a = run::random(&model, 0, 200, &mut run::Random::new(7)).unwrap();
@@ -1229,8 +1229,8 @@ fn random_runs_are_reproducible() {
 #[test]
 fn a_failure_shows_only_what_changed() {
     let source = "enum 동료 { 도그미트, 포크스, 카론 } bool 떠남[동료] = false; int[0, 9] 캡 = 0; int[0, 9] 물 = 3; start 메가톤;
-        stage 메가톤 { rule 줍기 when 캡 < 3 { 캡 += 1; } fallback rule 이별 when !떠남[카론] { 떠남[도그미트] = true; 떠남[카론] = true; } }
-        ending 끝 when 물 > 3;";
+        stage 메가톤 { rule 줍기 when(캡 < 3) { 캡 += 1; } fallback rule 이별 when(!떠남[카론]) { 떠남[도그미트] = true; 떠남[카론] = true; } }
+        ending 끝 when(물 > 3);";
     let (diagnostics, _) = run(source);
     assert_eq!(diagnostics[0].notes, ["trace: start `메가톤` -> 메가톤.줍기 x3 -> 메가톤.이별", "state: stage `메가톤`, 떠남[{도그미트, 카론}] = true, 캡 = 3 (the rest as at the start)"]);
 }
@@ -1241,10 +1241,10 @@ fn play_follows_typed_choices() {
         int[0, 2] 캡 = 0;
         start 메가톤;
         stage 메가톤 {
-            rule 약탈 when 캡 < 2 { 캡 += 1; }
+            rule 약탈 when(캡 < 2) { 캡 += 1; }
         }
 
-        ending 끝 when 캡 == 2;
+        ending 끝 when(캡 == 2);
     ";
     let model = model(source).1.unwrap();
     let mut out = Vec::new();
@@ -1282,10 +1282,10 @@ fn flags_can_start_true() {
         bool 타워_완료 = false;
         start 텐페니_타워;
         stage 텐페니_타워 {
-            rule 구울_입주_협상 when 텐페니_생존 && !타워_완료 { 타워_완료 = true; }
+            rule 구울_입주_협상 when(텐페니_생존 && !타워_완료) { 타워_완료 = true; }
         }
 
-        ending 평화 when 타워_완료;
+        ending 평화 when(타워_완료);
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1301,13 +1301,13 @@ fn values_compare_with_values_and_numbers() {
         int[0, 9] 빚 = 1;
         start 메가톤;
         stage 메가톤 {
-            rule 집세_내기 limit 1 when 캡 >= 월세 + 빚 {
+            rule 집세_내기 limit(1) when(캡 >= 월세 + 빚) {
                 캡 -= 월세 + 빚;
                 빚 = 0;
             }
         }
 
-        ending 끝 when 캡 == 2 && 빚 < 캡;
+        ending 끝 when(캡 == 2 && 빚 < 캡);
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1322,12 +1322,12 @@ fn count_and_sum_aggregate_over_a_type() {
         int[0, 2] 호감[동료] = 0;
         start 황무지;
         stage 황무지 {
-            rule 돕기(동료 x) when !떠남[x] && 호감[x] < 2 && sum(동료 y, 호감[y]) < 3 { 호감[x] += 1; }
-            rule 다툼(동료 x) limit 1 when count(동료 y, 떠남[y]) < 2 { 떠남[x] = true; }
+            rule 돕기(동료 x) when(!떠남[x] && 호감[x] < 2 && sum(동료 y, 호감[y]) < 3) { 호감[x] += 1; }
+            rule 다툼(동료 x) limit(1) when(count(동료 y, 떠남[y]) < 2) { 떠남[x] = true; }
         }
 
-        ending 둘이_떠남 when count(동료 x, 떠남[x]) == 2 && sum(동료 x, 호감[x]) >= 3;
-        ending 그_외 when 1 == 1;
+        ending 둘이_떠남 when(count(동료 x, 떠남[x]) == 2 && sum(동료 x, 호감[x]) >= 3);
+        ending 그_외 when(1 == 1);
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.iter().all(|d| !d.is_error()), "{diagnostics:?}");
@@ -1340,10 +1340,10 @@ fn clamp_stops_at_the_bound() {
         clamp int[0, 3] 방사능 = 2;
         start 메가톤;
         stage 메가톤 {
-            rule 노출 limit 1 { 방사능 += 5; }
+            rule 노출 limit(1) { 방사능 += 5; }
         }
 
-        ending 끝 when 방사능 == 3;
+        ending 끝 when(방사능 == 3);
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1360,12 +1360,12 @@ fn stage_conditions_test_the_current_stage() {
         }
 
         stage 황무지 {
-            rule 약탈 limit 1 { 캡 += 3; }
+            rule 약탈 limit(1) { 캡 += 3; }
         }
 
         assert 볼트에서는_빈손 always(stage != 볼트101 || 캡 == 0);
         assert 황무지에서는_부자 always(stage == 볼트101 || 캡 > 0);
-        ending 끝 when 캡 == 3;
+        ending 끝 when(캡 == 3);
     ";
     let (diagnostics, _) = run(source);
     let found: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
@@ -1381,14 +1381,14 @@ fn conditional_effects_pick_a_branch() {
         start 메가톤;
         stage 메가톤 {
             optional rule 약탈 { 캡 += 5; }
-            fallback rule 집세 when !정산 {
+            fallback rule 집세 when(!정산) {
                 정산 = true;
                 if (캡 >= 3) { 캡 -= 3; } else { 빚짐 = true; }
             }
         }
 
-        ending 갚음 when 정산 && !빚짐 && 캡 == 2;
-        ending 못갚음 when 정산 && 빚짐 && 캡 == 0;
+        ending 갚음 when(정산 && !빚짐 && 캡 == 2);
+        ending 못갚음 when(정산 && 빚짐 && 캡 == 0);
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1404,8 +1404,8 @@ fn offers_can_be_accepted_or_declined_once() {
             optional rule 노예상과_거래 { 캡 += 5; }
         }
 
-        ending 거래함 when 캡 == 5;
-        ending 거절함 when 캡 == 0;
+        ending 거래함 when(캡 == 5);
+        ending 거절함 when(캡 == 0);
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1418,12 +1418,12 @@ fn random_plays_pick_every_choice_equally_often() {
         bool 결정함 = false;
         start 메가톤;
         stage 메가톤 {
-            rule 폭탄_해체 when !결정함 {
+            rule 폭탄_해체 when(!결정함) {
                 결정함 = true;
                 stage = 메가톤_보존;
             }
 
-            rule 폭탄_폭파 when !결정함 {
+            rule 폭탄_폭파 when(!결정함) {
                 결정함 = true;
                 stage = 텐페니_타워;
             }
@@ -1435,8 +1435,8 @@ fn random_plays_pick_every_choice_equally_often() {
         stage 텐페니_타워 {
         }
 
-        ending 보존 when stage == 메가톤_보존;
-        ending 폭파 when stage == 텐페니_타워;
+        ending 보존 when(stage == 메가톤_보존);
+        ending 폭파 when(stage == 텐페니_타워);
     ";
     let model = model(source).1.unwrap();
     let report = run::random(&model, 0, 4000, &mut run::Random::new(11)).unwrap();
@@ -1455,17 +1455,17 @@ fn unreachable_ending_parts_are_explained() {
         bool 방사능 = false;
         start 메가톤;
         stage 메가톤 {
-            rule 약탈 limit 2 { 캡 += 3; }
+            rule 약탈 limit(2) { 캡 += 3; }
         }
 
-        ending 부자 when 캡 >= 9 && !방사능;
+        ending 부자 when(캡 >= 9 && !방사능);
         ending 평범;
     ";
     let (diagnostics, _) = run(source);
     let information = diagnostics.iter().find(|d| d.level == Level::Information).expect("no explanation");
     assert_eq!(information.message, "this part never holds when a play from `start` ends");
     let (map, _) = model(source);
-    assert!(information.render(&map).contains("ending 부자 when 캡 >= 9"), "{}", information.render(&map));
+    assert!(information.render(&map).contains("ending 부자 when(캡 >= 9"), "{}", information.render(&map));
 }
 
 #[test]
@@ -1477,20 +1477,20 @@ fn state_nobody_reads_is_a_warning() {
         int[0, 3] 호감[동료] = 0;
         start 볼트101;
         stage 볼트101 {
-            rule 시작 when !결정함 {
+            rule 시작 when(!결정함) {
                 결정함 = true;
                 그림자_손 = true;
                 foreach (동료 x) { 호감[x] += 1; }
             }
         }
 
-        ending 끝 when 결정함;
+        ending 끝 when(결정함);
     ";
     let found = messages(source);
     assert_eq!(found, vec!["`그림자_손` is never read", "`호감` is never read"]);
 
     // Reading a marker bool in an assert also checks that it can be set.
-    let quiet = source.replace("ending 끝 when 결정함;", "ending 끝 when 결정함;\nassert 그림자를_본다 sometimes(그림자_손) && sometimes(호감[도그미트] == 1);");
+    let quiet = source.replace("ending 끝 when(결정함);", "ending 끝 when(결정함);\nassert 그림자를_본다 sometimes(그림자_손) && sometimes(호감[도그미트] == 1);");
     assert!(messages(&quiet).is_empty(), "{:?}", messages(&quiet));
 
     let (diagnostics, _) = run(source);
@@ -1501,29 +1501,29 @@ fn state_nobody_reads_is_a_warning() {
 fn random_plays_that_can_never_end_are_endless() {
     // Half the plays fall into a loop of 1000 states; the others end after one step.
     let source = "int[0, 999] 캡 = 0; bool 감금 = false; bool 자유 = false; start 볼트; stage 볼트 {
-            rule 탈출 when !감금 && !자유 { 자유 = true; }
-            rule 갇힘 when !감금 && !자유 { 감금 = true; }
-            rule 세기 when 감금 && 캡 < 999 { 캡 += 1; }
-            rule 다시 when 감금 && 캡 == 999 { 캡 = 0; }
-        } ending 끝 when 자유;";
+            rule 탈출 when(!감금 && !자유) { 자유 = true; }
+            rule 갇힘 when(!감금 && !자유) { 감금 = true; }
+            rule 세기 when(감금 && 캡 < 999) { 캡 += 1; }
+            rule 다시 when(감금 && 캡 == 999) { 캡 = 0; }
+        } ending 끝 when(자유);";
     let report = run::random(&model(source).1.unwrap(), 0, 100, &mut run::Random::new(1)).unwrap();
     assert!(report.contains("endless: no ending or dead end can be reached (") && report.contains("ending `끝` ("), "{report}");
     // Endless plays count for neither the average length nor the final values.
     assert!(report.contains("average length: 1.0 steps\n") && report.contains("캡: 0 / 0.00 / 0\n"), "{report}");
 
-    let always = source.replace("자유 = false", "자유 = false; bool 문 = false").replace("탈출 when", "탈출 when 문 &&");
+    let always = source.replace("자유 = false", "자유 = false; bool 문 = false").replace("탈출 when(", "탈출 when(문 && ");
     let report = run::random(&model(&always).1.unwrap(), 0, 100, &mut run::Random::new(1)).unwrap();
     assert_eq!(report, "100 random plays from `start`\n  100.00%  endless: no ending or dead end can be reached (100)\n");
 }
 
 #[test]
 fn a_long_random_play_may_finish() {
-    let source = "int[0, 150000] 캡 = 0; start 메가톤; stage 메가톤 { rule 줍기 when 캡 < 150000 { 캡 += 1; } } ending 끝 when 캡 == 150000;";
+    let source = "int[0, 150000] 캡 = 0; start 메가톤; stage 메가톤 { rule 줍기 when(캡 < 150000) { 캡 += 1; } } ending 끝 when(캡 == 150000);";
     let report = run::random(&model(source).1.unwrap(), 0, 2, &mut run::Random::new(1)).unwrap();
     assert!(report.contains("ending `끝` (2)") && report.contains("average length: 150000.0 steps"), "{report}");
 
     // Every choice of the last state fails, which stops a play too.
-    let stuck = source.replace(" when 캡 < 150000", "").replace("150000", "3000");
+    let stuck = source.replace(" when(캡 < 150000)", "").replace("150000", "3000");
     let report = run::random(&model(&stuck).1.unwrap(), 0, 2, &mut run::Random::new(1)).unwrap();
     assert!(report.contains("stuck: every choice goes out of range or fails (2)"), "{report}");
 }
@@ -1535,10 +1535,10 @@ fn enum_variables_hold_one_constant() {
         동료 동행 = 도그미트;
         start 메가톤;
         stage 메가톤 {
-            rule 바꾸기(동료 x) when 동행 == 도그미트 && x != 도그미트 { 동행 = x; }
+            rule 바꾸기(동료 x) when(동행 == 도그미트 && x != 도그미트) { 동행 = x; }
         }
 
-        ending 파우크스와 when 동행 == 파우크스;
+        ending 파우크스와 when(동행 == 파우크스);
         ending 그대로;
     ";
     let (diagnostics, summary) = run(source);
@@ -1561,17 +1561,17 @@ fn types_never_convert() {
         const int 월세 = 2;
         start 메가톤;
         stage 메가톤 {
-            rule 가 when 캡 {
+            rule 가 when(캡) {
                 떠남 += 1;
                 캡 = 떠남 && 떠남;
             }
 
-            rule 나 when 동행 == 누카_런처 && 동행 > 도그미트 {
+            rule 나 when(동행 == 누카_런처 && 동행 > 도그미트) {
                 동행 += 1;
                 월세 = 1;
             }
 
-            rule 다 when 떠남 == 1 && true + 1 > 캡 { 캡 = true; }
+            rule 다 when(떠남 == 1 && true + 1 > 캡) { 캡 = true; }
         }
     ";
     let found = messages(source);
@@ -1611,7 +1611,7 @@ fn statements_branch_and_assign_conditions() {
         }
 
         stage 끝 { }
-        ending 중간 when !부자 && !가난 && 캡 == 5;
+        ending 중간 when(!부자 && !가난 && 캡 == 5);
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1626,7 +1626,7 @@ fn brackets_index_variables_and_parentheses_call_functions() {
         bool 친함(동료 x) { return 호감[x] >= 2; }
         start 메가톤;
         stage 메가톤 {
-            rule 가 when 친함[도그미트] { 호감(도그미트) += 1; }
+            rule 가 when(친함[도그미트]) { 호감(도그미트) += 1; }
         }
     ";
     let found = messages(source);
@@ -1642,10 +1642,10 @@ fn comments_are_skipped() {
            over two lines */
         start 메가톤;
         stage 메가톤 {
-            rule 도선_절단 when 남은_도선 > 0 { 남은_도선 -= 1; /* inside a block */ }
+            rule 도선_절단 when(남은_도선 > 0) { 남은_도선 -= 1; /* inside a block */ }
         }
 
-        ending 폭탄_해체 when 남은_도선 == 0;
+        ending 폭탄_해체 when(남은_도선 == 0);
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1660,10 +1660,10 @@ fn functions_can_read_variables() {
         int 남는_캡() { return 캡 - 빚; }
         start 메가톤;
         stage 메가톤 {
-            rule 약탈 when 남는_캡() < 2 { 캡 += 1; }
+            rule 약탈 when(남는_캡() < 2) { 캡 += 1; }
         }
 
-        ending 끝 when 남는_캡() == 2;
+        ending 끝 when(남는_캡() == 2);
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1675,12 +1675,12 @@ fn end_states_are_counted_per_ending() {
         int[0, 2] 캡 = 0;
         start 메가톤;
         stage 메가톤 {
-            rule 약탈 when 캡 < 2 { 캡 += 1; }
+            rule 약탈 when(캡 < 2) { 캡 += 1; }
             rule 떠나기 { stage = 끝; }
         }
 
         stage 끝 { }
-        ending 부자 when 캡 == 2;
+        ending 부자 when(캡 == 2);
         ending 그_외;
     ";
     let (diagnostics, summary) = run(source);
@@ -1695,11 +1695,11 @@ fn end_states_ignore_rule_counters() {
         bool 떠남 = false;
         start 메가톤;
         stage 메가톤 {
-            rule 정문 limit 1 when !떠남 { 떠남 = true; }
-            rule 하수구 limit 1 when !떠남 { 떠남 = true; }
+            rule 정문 limit(1) when(!떠남) { 떠남 = true; }
+            rule 하수구 limit(1) when(!떠남) { 떠남 = true; }
         }
 
-        ending 떠났다 when 떠남;
+        ending 떠났다 when(떠남);
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1713,7 +1713,7 @@ fn costly_rule_counters_get_a_hint() {
         enum 상점 { a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q }
         start 메가톤;
         stage 메가톤 {
-            rule 거래(상점 x) limit 1 { }
+            rule 거래(상점 x) limit(1) { }
         }
 
         ending 끝;
@@ -1727,8 +1727,8 @@ fn costly_rule_counters_get_a_hint() {
 
 // A story of `water * caps` declared states, with or without a counter that splits each in two.
 fn counted_story(water: usize, caps: usize, limited: bool) -> String {
-    let trade = if limited { "rule 거래 limit 1 { }" } else { "" };
-    format!("int[1, {water}] 물 = 1; int[1, {caps}] 캡 = 1; start 메가톤; stage 메가톤 {{ {trade} rule 뜨기 when 물 < {water} {{ 물 += 1; }} rule 줍기 when 캡 < {caps} {{ 캡 += 1; }} }} ending 끝;")
+    let trade = if limited { "rule 거래 limit(1) { }" } else { "" };
+    format!("int[1, {water}] 물 = 1; int[1, {caps}] 캡 = 1; start 메가톤; stage 메가톤 {{ {trade} rule 뜨기 when(물 < {water}) {{ 물 += 1; }} rule 줍기 when(캡 < {caps}) {{ 캡 += 1; }} }} ending 끝;")
 }
 
 // What counts is how many states the counters add, not how many times they multiply them.
@@ -1747,8 +1747,8 @@ fn counters_get_a_hint_for_the_states_they_add() {
 #[test]
 fn counters_that_only_split_together_get_a_hint_too() {
     let stages = 10;
-    let rules = |i: usize| format!("rule 일{i} limit 1 when 합계 < 3 {{ 합계 += 1; }} rule 걷기{i} {{ stage = s{}; }} rule 떠나기{i} when 합계 == 3 {{ stage = 밖; }}", (i + 1) % stages);
-    let source = (0..stages).fold("int[0, 3] 합계 = 0; start s0; stage 밖 { } ending 끝 when stage == 밖;".to_string(), |all, i| all + &format!(" stage s{i} {{ {} }}", rules(i)));
+    let rules = |i: usize| format!("rule 일{i} limit(1) when(합계 < 3) {{ 합계 += 1; }} rule 걷기{i} {{ stage = s{}; }} rule 떠나기{i} when(합계 == 3) {{ stage = 밖; }}", (i + 1) % stages);
+    let source = (0..stages).fold("int[0, 3] 합계 = 0; start s0; stage 밖 { } ending 끝 when(stage == 밖);".to_string(), |all, i| all + &format!(" stage s{i} {{ {} }}", rules(i)));
     let model = model(&source).1.unwrap();
     let hints: Vec<_> = [1, 4].iter().map(|&threads| check::check(&model, threads, search::STATE_LIMIT, false).0).collect();
     assert_eq!(hints[0].len(), 1, "{:?}", hints[0]);
@@ -1764,8 +1764,8 @@ fn abstraction_drops_counters_that_change_nothing() {
         int[0, 3] 시간 = 0;
         start 낮;
         stage 낮 {
-            rule 고물 when 시간 < 3 { 시간 += 1; }
-            rule 거래(상점 x) limit 1 when 시간 < 3 { 시간 += 1; }
+            rule 고물 when(시간 < 3) { 시간 += 1; }
+            rule 거래(상점 x) limit(1) when(시간 < 3) { 시간 += 1; }
             fallback rule 저녁 { stage = 밤; }
         }
 
@@ -1783,12 +1783,12 @@ fn abstraction_keeps_a_limit_that_bounds_a_value() {
         int[0, 10] 캡 = 0;
         start 메가톤;
         stage 메가톤 {
-            rule 약탈 limit 3 { 캡 += 1; }
+            rule 약탈 limit(3) { 캡 += 1; }
             rule 떠나기 { stage = 끝; }
         }
 
         stage 끝 { }
-        ending 부자 when 캡 == 3;
+        ending 부자 when(캡 == 3);
         ending 그_외;
     ";
     let (diagnostics, summary) = run(source);
@@ -1806,9 +1806,9 @@ fn holds(condition: &str) -> bool {
         int[0, 9] 호감[동료] = 2;
         bool 떠남[동료] = false;
         start 메가톤;
-        stage 메가톤 {{ rule 이별 limit 1 {{ 떠남[도그미트] = true; stage = 끝; }} }}
+        stage 메가톤 {{ rule 이별 limit(1) {{ 떠남[도그미트] = true; stage = 끝; }} }}
         stage 끝 {{ }}
-        ending 참 when {condition};
+        ending 참 when({condition});
         ending 거짓;"
     );
     let (diagnostics, summary) = run(&source);
@@ -1835,7 +1835,7 @@ fn what_stands_in_front_binds_before_a_comparison() {
     }
 
     for condition in ["!캡 >= 4", "all(동료 x, 호감[x]) >= 2", "1 <= 캡 <= 3"] {
-        let source = format!("enum 동료 {{ 도그미트 }} int[0, 9] 캡 = 3; int[0, 9] 호감[동료] = 2; bool 떠남[동료] = false; start 메가톤; stage 메가톤 {{ }} ending 끝 when {condition};");
+        let source = format!("enum 동료 {{ 도그미트 }} int[0, 9] 캡 = 3; int[0, 9] 호감[동료] = 2; bool 떠남[동료] = false; start 메가톤; stage 메가톤 {{ }} ending 끝 when({condition});");
         assert_eq!(messages(&source), ["a condition cannot be compared with an int"], "{condition}");
     }
 }
@@ -1865,21 +1865,21 @@ fn constants_are_accepted_wherever_a_constant_is() {
         bool 열림 = 항상;
         int[0, 9] 캡 = 0;
         start 메가톤;
-        stage 메가톤 { rule 약탈 limit 두_번 + 1 when 열림 { 캡 += 1; } }
-        ending 셋 when 캡 == 3;
+        stage 메가톤 { rule 약탈 limit(두_번 + 1) when(열림) { 캡 += 1; } }
+        ending 셋 when(캡 == 3);
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(summary.unwrap().reached, ["셋"]);
 
-    let around = |declaration: &str, head: &str| messages(&format!("int[0, 3] 캡 = 0; {declaration} start 메가톤; stage 메가톤 {{ rule 약탈 {head} {{ 캡 = 1; }} }} ending 끝 when 캡 >= 0;"));
+    let around = |declaration: &str, head: &str| messages(&format!("int[0, 3] 캡 = 0; {declaration} start 메가톤; stage 메가톤 {{ rule 약탈 {head} {{ 캡 = 1; }} }} ending 끝 when(캡 >= 0);"));
     let first = |list: Vec<String>| list.into_iter().next().unwrap_or_default();
-    assert_eq!(first(around("bool 열림 = 캡 >= 1;", "limit 1")), "expected a constant number");
-    assert_eq!(first(around("bool 문 = false; bool 열림 = 문;", "limit 1")), "expected a constant bool");
-    assert_eq!(first(around("const bool 고리 = 고리; bool 열림 = 고리;", "limit 1")), "const `고리` refers to itself");
-    assert_eq!(first(around("", "limit 캡")), "expected a constant number");
-    assert_eq!(first(around("", "limit -1")), "`limit` must be at least 0");
-    assert_eq!(first(around("", "limit -1")), "`limit` must be at least 0");
+    assert_eq!(first(around("bool 열림 = 캡 >= 1;", "limit(1)")), "expected a constant number");
+    assert_eq!(first(around("bool 문 = false; bool 열림 = 문;", "limit(1)")), "expected a constant bool");
+    assert_eq!(first(around("const bool 고리 = 고리; bool 열림 = 고리;", "limit(1)")), "const `고리` refers to itself");
+    assert_eq!(first(around("", "limit(캡)")), "expected a constant number");
+    assert_eq!(first(around("", "limit(-1)")), "`limit` must be at least 0");
+    assert_eq!(first(around("", "limit(-1)")), "`limit` must be at least 0");
 }
 
 #[test]
@@ -1889,7 +1889,7 @@ fn claims_about_the_story_ignore_checkpoints() {
         start 메가톤;
         stage 메가톤 {
             rule 떠나기 { stage = 끝; }
-            rule 매수 when 캡 >= 5 { stage = 끝; }
+            rule 매수 when(캡 >= 5) { stage = 끝; }
         }
 
         stage 끝 { }
@@ -1904,7 +1904,7 @@ fn claims_about_the_story_ignore_checkpoints() {
     let source = "
         int[0, 5] 캡 = 0;
         start 메가톤;
-        stage 메가톤 { rule 약탈 when 캡 >= 5 { 캡 += 1; } }
+        stage 메가톤 { rule 약탈 when(캡 >= 5) { 캡 += 1; } }
         checkpoint 부자 { 캡 = 5; }
         ending 끝남;
         assert 약탈_없음 !fires(약탈);
@@ -1919,7 +1919,7 @@ fn declining_an_offer_is_not_firing_it() {
         int[0, 1] 캡 = 1;
         start 메가톤;
         stage 메가톤 { optional rule 거래 { 캡 += 1; } }
-        ending 끝 when 캡 == 1;
+        ending 끝 when(캡 == 1);
         assert 거래는_없다 !fires(거래) && always(캡 == 1);
     ";
     assert_eq!(messages(source), ["`캡` goes out of range [0, 1]"]);
@@ -1927,18 +1927,18 @@ fn declining_an_offer_is_not_firing_it() {
 
 #[test]
 fn a_parameter_hides_outer_names() {
-    let story = |rule: &str| format!("enum 동료 {{ 도그미트, 포크스 }} int[0, 3] x = 0; bool 떠남 = false; bool 개인가(동료 x) {{ return x == 도그미트; }} start 메가톤; stage 메가톤 {{ {rule} }} ending 끝 when 떠남; ending 남음 when x == 0;");
-    for rule in ["rule 이별(동료 x) limit 1 when x == 도그미트 { 떠남 = true; }", "rule 이별 limit 1 when any(동료 x, x == 도그미트) && x == 0 { 떠남 = true; }", "rule 이별 limit 1 when 개인가(도그미트) { 떠남 = true; }"] {
+    let story = |rule: &str| format!("enum 동료 {{ 도그미트, 포크스 }} int[0, 3] x = 0; bool 떠남 = false; bool 개인가(동료 x) {{ return x == 도그미트; }} start 메가톤; stage 메가톤 {{ {rule} }} ending 끝 when(떠남); ending 남음 when(x == 0);");
+    for rule in ["rule 이별(동료 x) limit(1) when(x == 도그미트) { 떠남 = true; }", "rule 이별 limit(1) when(any(동료 x, x == 도그미트) && x == 0) { 떠남 = true; }", "rule 이별 limit(1) when(개인가(도그미트)) { 떠남 = true; }"] {
         assert_eq!(run(&story(rule)).1.expect(rule).reached, ["끝"], "{rule}");
     }
 
-    assert_eq!(messages(&story("rule 이별(동료 x) limit 1 { x = 1; }")), ["`x` is a parameter and cannot be changed"]);
-    assert_eq!(messages(&story("rule 이별(동료 x, 동료 x) limit 1 { 떠남 = true; }")), ["parameter `x` is declared twice"]);
+    assert_eq!(messages(&story("rule 이별(동료 x) limit(1) { x = 1; }")), ["`x` is a parameter and cannot be changed"]);
+    assert_eq!(messages(&story("rule 이별(동료 x, 동료 x) limit(1) { 떠남 = true; }")), ["parameter `x` is declared twice"]);
 }
 
 #[test]
 fn numbers_stay_inside_an_int() {
-    let story = |n: &str| messages(&format!("const int 큰 = 2147483647; int[-큰 - 1, {n}] 캡 = 0; start 메가톤; stage 메가톤 {{ }} ending 끝 when 캡 + 큰 + 큰 > 큰;"));
+    let story = |n: &str| messages(&format!("const int 큰 = 2147483647; int[-큰 - 1, {n}] 캡 = 0; start 메가톤; stage 메가톤 {{ }} ending 끝 when(캡 + 큰 + 큰 > 큰);"));
     assert!(!story("큰").iter().any(|m| m.contains("number")), "{:?}", story("큰"));
     assert_eq!(story("큰 + 1"), ["number does not fit in an `int`"]);
     assert_eq!(story("2147483648"), ["number is too large"]);
@@ -1946,7 +1946,7 @@ fn numbers_stay_inside_an_int() {
         assert_eq!(story(wrong), [format!("invalid number `{wrong}`")]);
     }
 
-    assert_eq!(messages("int[0, 9] 캡 = 1; int[0, 캡] 짐 = 0; start 메가톤; stage 메가톤 { rule 줍기 when 짐 < 1 { 짐 += 1; } } ending 끝;"), ["expected a constant number"]);
+    assert_eq!(messages("int[0, 9] 캡 = 1; int[0, 캡] 짐 = 0; start 메가톤; stage 메가톤 { rule 줍기 when(짐 < 1) { 짐 += 1; } } ending 끝;"), ["expected a constant number"]);
 }
 
 #[test]
@@ -2002,7 +2002,7 @@ fn broken_sources_never_crash() {
 #[test]
 fn stage_is_the_current_stage_everywhere() {
     let story = |rule: &str, ending: &str| {
-        let source = format!("int[0, 3] 캡 = 0; start 메가톤; stage 메가톤 {{ rule 떠나기 limit 1 {{ {rule} }} }} stage 볼트 {{ }} ending 맞음 when {ending}; ending 틀림;");
+        let source = format!("int[0, 3] 캡 = 0; start 메가톤; stage 메가톤 {{ rule 떠나기 limit(1) {{ {rule} }} }} stage 볼트 {{ }} ending 맞음 when({ending}); ending 틀림;");
         run(&source).1.map(|s| s.reached).unwrap_or_else(|| messages(&source))
     };
 
@@ -2043,12 +2043,12 @@ fn what_nothing_reads_any_more_is_forgotten() {
         bool 들름 = false;
         start 메가톤;
         stage 메가톤 {{
-            rule 약탈 when 캡 < 9 {{ 캡 += 1; }}
+            rule 약탈 when(캡 < 9) {{ 캡 += 1; }}
             rule 떠나기 {{ stage = 황무지; }}
         }}
 
-        stage 황무지 {{ rule 쉬기 when !들름 {{ 들름 = true; }} }}
-        ending 끝 when 들름;
+        stage 황무지 {{ rule 쉬기 when(!들름) {{ 들름 = true; }} }}
+        ending 끝 when(들름);
         {last}
     ");
 
@@ -2064,7 +2064,7 @@ fn what_nothing_reads_any_more_is_forgotten() {
 
     // A report shows the values the play really has.
     let (diagnostics, _) = run(&source("assert 안_들름 always(!들름);"));
-    let source = source("assert 안_들름 always(!들름);").replace("rule 떠나기 {", "rule 떠나기 when 캡 >= 2 {");
+    let source = source("assert 안_들름 always(!들름);").replace("rule 떠나기 {", "rule 떠나기 when(캡 >= 2) {");
     let state = |list: &[Diagnostic]| list.iter().flat_map(|d| d.notes.clone()).find(|n| n.starts_with("state:")).unwrap();
     assert!(!state(&diagnostics).contains("캡"));
     assert!(state(&run(&source).0).contains("캡 = 2"), "{}", state(&run(&source).0));
@@ -2139,11 +2139,11 @@ fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
             let limit = kind != "optional " && pick(2) == 0;
             let mut head = format!("    {kind}rule {name}{}", if parameter { "(상점 x)" } else { "" });
             if limit {
-                head += &format!(" limit {}", pick(3) + 1);
+                head += &format!(" limit({})", pick(3) + 1);
             }
 
             if pick(3) > 0 {
-                head += &format!(" when {}", condition(&mut pick));
+                head += &format!(" when({})", condition(&mut pick));
             }
 
             let mut body = Vec::new();
@@ -2176,7 +2176,7 @@ fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
         out += "checkpoint c { a = 2; stage = s1; }\n";
     }
 
-    out += &format!("ending e1 when {} {{ print($\"{{a}} {{f}}\"); if (f) {{ print($\"{{b * 2}}\"); }} }}\nending e2 when {};\n", condition(&mut pick), condition(&mut pick));
+    out += &format!("ending e1 when({}) {{ print($\"{{a}} {{f}}\"); if (f) {{ print($\"{{b * 2}}\"); }} }}\nending e2 when({});\n", condition(&mut pick), condition(&mut pick));
     if pick(2) == 0 {
         out += "ending e3;\n";
     }
@@ -2239,7 +2239,7 @@ fn command_line_arguments_parse() {
 #[test]
 fn extreme_stories_give_errors_not_crashes() {
     let story = |declarations: &str, effect: &str, ending: &str| {
-        format!("bool 떠남 = false; {declarations} start 메가톤; stage 메가톤 {{ rule 이별 limit 1 {{ {effect} 떠남 = true; }} }} ending 끝 when {ending};")
+        format!("bool 떠남 = false; {declarations} start 메가톤; stage 메가톤 {{ rule 이별 limit(1) {{ {effect} 떠남 = true; }} }} ending 끝 when({ending});")
     };
     let nested = |open: &str, middle: &str, close: &str, n: usize| format!("{}{middle}{}", open.repeat(n), close.repeat(n));
     // Any depth works: nothing that reads, grounds or searches a story recurses.
@@ -2259,8 +2259,8 @@ fn extreme_stories_give_errors_not_crashes() {
         story("", &nested("if (!떠남) { ", "", "}", n), "떠남"),
         story("enum 상점 { 고물상 }", &nested("foreach (상점 x) { ", "", "}", n), "떠남"),
         story("", &format!("if (떠남) {{ }} {}", "else if (떠남) { } ".repeat(n)), "떠남"),
-        story("", "", "떠남; assert 확인 ").replace("확인 ;", &format!("확인 {};", nested("!", "reaches(끝)", "", n))),
-        story("", "", "떠남; assert 확인 ").replace("확인 ;", &format!("확인 {};", nested("(", "reaches(끝)", ")", n))),
+        story("", "", "떠남") + &format!(" assert 확인 {};", nested("!", "reaches(끝)", "", n)),
+        story("", "", "떠남") + &format!(" assert 확인 {};", nested("(", "reaches(끝)", ")", n)),
         story(&calls("떠남", ""), "", &format!("c{}()", n - 1)),
         story(&calls("!떠남", "!"), "", &format!("c{}()", n - 1)),
         story(&backward("true"), "", &format!("떠남 && !c{}", n - 1)),
@@ -2310,7 +2310,7 @@ fn a_long_chain_of_modules_works() {
 
 #[test]
 fn a_search_stops_at_its_limit() {
-    let source = "int[0, 1000] 캡 = 0; start 메가톤; stage 메가톤 { rule 줍기 when 캡 < 1000 { 캡 += 1; } } ending 끝 when 캡 == 1000;";
+    let source = "int[0, 1000] 캡 = 0; start 메가톤; stage 메가톤 { rule 줍기 when(캡 < 1000) { 캡 += 1; } } ending 끝 when(캡 == 1000);";
     let (diagnostics, _) = check::check(&model(source).1.unwrap(), 4, 100, false);
     assert_eq!(diagnostics.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["state space is larger than 100 states"]);
     // The limit itself still fits.
@@ -2323,13 +2323,13 @@ fn a_search_stops_at_its_limit() {
 
 #[test]
 fn every_mistake_in_a_sum_is_reported() {
-    let source = "start 메가톤; stage 메가톤 { } ending 끝 when 가 + 나 > 다 - 라;";
+    let source = "start 메가톤; stage 메가톤 { } ending 끝 when(가 + 나 > 다 - 라);";
     assert_eq!(messages(source), ["unknown name `가`", "unknown name `나`", "unknown name `다`", "unknown name `라`"]);
 }
 
 #[test]
 fn a_long_trace_is_shown_whole() {
-    let source = "int[0, 500] 걸음 = 0; start 황무지; stage 황무지 { rule 걷기 when 걸음 < 500 { 걸음 += 1; } }";
+    let source = "int[0, 500] 걸음 = 0; start 황무지; stage 황무지 { rule 걷기 when(걸음 < 500) { 걸음 += 1; } }";
     let trace = dead_end_trace(source);
     assert_eq!(trace, "trace: start `황무지` -> 황무지.걷기 x500");
 }
@@ -2338,8 +2338,8 @@ fn a_long_trace_is_shown_whole() {
 #[test]
 fn many_needed_counters_come_back_in_few_searches() {
     let stages = 300;
-    let source = (0..stages).fold("start s0;".to_string(), |all, i| all + &format!(" stage s{i} {{ rule 전진 limit 1 {{ stage = s{}; }} }}", i + 1));
-    assert_eq!(messages(&format!("{source} stage s{stages} {{ }} ending 끝 when stage == s{stages};")), Vec::<String>::new());
+    let source = (0..stages).fold("start s0;".to_string(), |all, i| all + &format!(" stage s{i} {{ rule 전진 limit(1) {{ stage = s{}; }} }}", i + 1));
+    assert_eq!(messages(&format!("{source} stage s{stages} {{ }} ending 끝 when(stage == s{stages});")), Vec::<String>::new());
 }
 
 #[test]
@@ -2355,21 +2355,21 @@ fn a_value_of_no_bits_fits_after_a_full_word() {
 #[test]
 fn what_a_later_stage_reads_is_kept_around_loops_too() {
     let source = "bool 열쇠 = false; start 메가톤;
-        stage 메가톤 { rule 줍기 when !열쇠 { 열쇠 = true; } rule 나가기 { stage = 황무지; } }
+        stage 메가톤 { rule 줍기 when(!열쇠) { 열쇠 = true; } rule 나가기 { stage = 황무지; } }
         stage 황무지 { rule 돌아가기 { stage = 메가톤; } rule 들어가기 { stage = 볼트; } }
-        stage 볼트 { rule 열기 when 열쇠 { stage = 안; } fallback rule 포기 { stage = 황무지; } }
+        stage 볼트 { rule 열기 when(열쇠) { stage = 안; } fallback rule 포기 { stage = 황무지; } }
         stage 안 { }
-        ending 끝 when stage == 안;";
+        ending 끝 when(stage == 안);";
     assert_eq!(messages(source), Vec::<String>::new());
 }
 
 // More rules than a hint names: the estimate still has to find the ones that split the states the most.
 #[test]
 fn the_costliest_of_many_counters_are_found() {
-    let offers: String = (0..18).map(|i| format!(" optional rule 제안{i} when 단계 == {i} {{ 단계 += 1; }}")).collect();
+    let offers: String = (0..18).map(|i| format!(" optional rule 제안{i} when(단계 == {i}) {{ 단계 += 1; }}")).collect();
     let source = format!("int[0, 18] 단계 = 0; int[0, 15] 물 = 0; start 메가톤; stage 메가톤 {{
-        optional rule 큰_제안(상점 x) {{ }} rule 마시기 {{ 물 = 0; }} rule 뜨기 when 물 < 15 {{ 물 += 1; }} {offers}
-        }} enum 상점 {{ {} }} ending 끝 when 물 == 0;", (0..5).map(|i| format!("상점{i}")).collect::<Vec<_>>().join(", "));
+        optional rule 큰_제안(상점 x) {{ }} rule 마시기 {{ 물 = 0; }} rule 뜨기 when(물 < 15) {{ 물 += 1; }} {offers}
+        }} enum 상점 {{ {} }} ending 끝 when(물 == 0);", (0..5).map(|i| format!("상점{i}")).collect::<Vec<_>>().join(", "));
     let (_, result) = model(&source);
     let (diagnostics, _) = check::check(&result.unwrap(), 4, search::STATE_LIMIT, false);
     let hint = diagnostics.iter().find(|d| d.message.starts_with("rule counters multiply")).unwrap();
@@ -2379,7 +2379,7 @@ fn the_costliest_of_many_counters_are_found() {
 // Whether this condition holds in a story with 캡 = 7 and 빚 = -7.
 fn verdict(condition: &str) -> Result<bool, Vec<String>> {
     let source = format!("import math; int[0, 9] 캡 = 7; int[-9, 9] 빚 = -7; enum 상점 {{ 고물상, 술집, 병원 }} int[0, 9] 값[상점] = 3;
-        int 이자(int 원금) {{ return 원금 / 2; }} int 합(int x, int y) {{ return x + 이자(y) * 2; }} start 메가톤; stage 메가톤 {{ rule 사기 limit 1 {{ 값[술집] = 8; }} }}
+        int 이자(int 원금) {{ return 원금 / 2; }} int 합(int x, int y) {{ return x + 이자(y) * 2; }} start 메가톤; stage 메가톤 {{ rule 사기 limit(1) {{ 값[술집] = 8; }} }}
         ending 끝; assert 읽음 always(캡 + 빚 + 값[고물상] >= 0); assert 맞음 sometimes(값[술집] == 8 && ({condition}));");
     let messages = messages(&source);
     match messages.as_slice() {
@@ -2413,23 +2413,23 @@ fn arithmetic_follows_c_sharp() {
 
 #[test]
 fn what_can_fail_in_play_is_found_with_a_trace() {
-    let source = |body: &str| format!("int[0, 3] 사람 = 2; int[0, 100] 몫 = 0; start 메가톤; stage 메가톤 {{ rule 떠나기 when 사람 > 0 {{ 사람 -= 1; }} {body} }} ending 끝 when 몫 >= 0;");
-    let (diagnostics, _) = run(&source("rule 나누기 limit 1 { 몫 = 100 / 사람; }"));
+    let source = |body: &str| format!("int[0, 3] 사람 = 2; int[0, 100] 몫 = 0; start 메가톤; stage 메가톤 {{ rule 떠나기 when(사람 > 0) {{ 사람 -= 1; }} {body} }} ending 끝 when(몫 >= 0);");
+    let (diagnostics, _) = run(&source("rule 나누기 limit(1) { 몫 = 100 / 사람; }"));
     assert_eq!(diagnostics.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["division by zero"]);
     assert_eq!(diagnostics[0].notes[0], "trace: start `메가톤` -> 메가톤.떠나기 x2 -> 메가톤.나누기");
 
     // A condition fails as a statement does.
-    assert_eq!(messages(&source("rule 나누기 limit 1 when 100 / 사람 > 60 { 몫 = 1; }")), ["division by zero"]);
-    assert_eq!(messages(&source("rule 나누기 limit 1 when 사람 != 0 && 100 / 사람 > 60 { 몫 = 1; }")), Vec::<String>::new());
-    assert_eq!(messages(&source("rule 나누기 limit 1 { 몫 = 1; 몫 /= 사람; }")), ["division by zero"]);
+    assert_eq!(messages(&source("rule 나누기 limit(1) when(100 / 사람 > 60) { 몫 = 1; }")), ["division by zero"]);
+    assert_eq!(messages(&source("rule 나누기 limit(1) when(사람 != 0 && 100 / 사람 > 60) { 몫 = 1; }")), Vec::<String>::new());
+    assert_eq!(messages(&source("rule 나누기 limit(1) { 몫 = 1; 몫 /= 사람; }")), ["division by zero"]);
     assert_eq!(messages(&source("").replace("몫 >= 0", "몫 / 사람 >= 0")), ["division by zero", "ending `끝` is unreachable", "its condition never holds when a play from `start` ends"]);
     assert_eq!(messages(&(source("") + " assert 나눔 always(6 / 사람 > 1);")), ["division by zero"]);
 }
 
 #[test]
 fn compound_assignments_work() {
-    let source = "int[0, 100] 캡 = 7; int[0, 100] 물 = 50; clamp int[0, 10] 방사능 = 3; start 메가톤; stage 메가톤 { rule 거래 limit 1 { 캡 *= 6; 물 /= 캡 / 6; 캡 %= 5; 방사능 *= 9; } }
-        ending 끝 when 캡 == 2 && 물 == 7 && 방사능 == 10;";
+    let source = "int[0, 100] 캡 = 7; int[0, 100] 물 = 50; clamp int[0, 10] 방사능 = 3; start 메가톤; stage 메가톤 { rule 거래 limit(1) { 캡 *= 6; 물 /= 캡 / 6; 캡 %= 5; 방사능 *= 9; } }
+        ending 끝 when(캡 == 2 && 물 == 7 && 방사능 == 10);";
     assert_eq!(messages(source), Vec::<String>::new());
     assert_eq!(messages(&source.replace("캡 %= 5", "캡 %= 0"))[0], "division by zero");
     assert_eq!(messages(&source.replace("캡 *= 6", "캡 *= 60"))[0], "`캡` goes out of range [0, 100]");
@@ -2437,12 +2437,12 @@ fn compound_assignments_work() {
 
 #[test]
 fn a_local_const_keeps_its_value() {
-    let source = "int[0, 9] 캡 = 7; int[0, 9] 물 = 1; bool 부자 = false; start 메가톤; stage 메가톤 { rule 교환 limit 1 {
+    let source = "int[0, 9] 캡 = 7; int[0, 9] 물 = 1; bool 부자 = false; start 메가톤; stage 메가톤 { rule 교환 limit(1) {
             const int 전 = 캡;
             캡 = 물;
             물 = 전;
             if (전 > 5) { const bool 많음 = 전 * 2 > 10; const int 남음 = 전 - 5; 부자 = 많음; 캡 += 남음; }
-        } } ending 끝 when 캡 == 3 && 물 == 7 && 부자;";
+        } } ending 끝 when(캡 == 3 && 물 == 7 && 부자);";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(summary.unwrap().states, 2);
@@ -2456,14 +2456,14 @@ fn a_local_const_keeps_its_value() {
 #[test]
 fn endings_print_ranges_and_rules_print_in_traces() {
     let source = "enum 동료 { 도그미트, 폭스 } 동료 친구 = 도그미트; int[0, 9] 캡 = 2; bool 끝남 = false; start 메가톤; stage 메가톤 {
-            rule 줍기 when !끝남 && 캡 < 5 { 캡 += 1; print($\"캡 {캡}\"); }
-            rule 떠나기(동료 x) when !끝남 { 친구 = x; 끝남 = true; }
-        } ending 끝 when 끝남 { print($\"캡 {캡} {{둘}} {캡 * 2}, {친구}, {끝남}\"); if (캡 > 4) { print(\"부자\"); } foreach (동료 x) { print($\"{x}\"); } }";
+            rule 줍기 when(!끝남 && 캡 < 5) { 캡 += 1; print($\"캡 {캡}\"); }
+            rule 떠나기(동료 x) when(!끝남) { 친구 = x; 끝남 = true; }
+        } ending 끝 when(끝남) { print($\"캡 {캡} {{둘}} {캡 * 2}, {친구}, {끝남}\"); if (캡 > 4) { print(\"부자\"); } foreach (동료 x) { print($\"{x}\"); } }";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(summary.unwrap().prints, [["캡 [2, 5] {둘} [4, 10], {도그미트, 폭스}, true", "부자", "도그미트", "폭스"]]);
 
-    let trace = dead_end_trace(&source.replace("ending 끝 when 끝남", "ending 끝 when 끝남 && 캡 != 4"));
+    let trace = dead_end_trace(&source.replace("ending 끝 when(끝남)", "ending 끝 when(끝남 && 캡 != 4)"));
     assert_eq!(trace, "trace: start `메가톤` -> 메가톤.줍기 (\"캡 3\") -> 메가톤.줍기 (\"캡 4\") -> 메가톤.떠나기(도그미트)");
 
     let model = model(source).1.unwrap();
@@ -2479,7 +2479,7 @@ fn endings_print_ranges_and_rules_print_in_traces() {
     }
 
     // What is only printed is still searched as if it were not there, and does not count as unread.
-    let printed = "int[0, 9] 캡 = 0; start 메가톤; stage 메가톤 { rule 줍기 limit 9 { 캡 += 1; print($\"{캡}\"); } } ending 끝;";
+    let printed = "int[0, 9] 캡 = 0; start 메가톤; stage 메가톤 { rule 줍기 limit(9) { 캡 += 1; print($\"{캡}\"); } } ending 끝;";
     let (diagnostics, _) = run(printed);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
@@ -2491,8 +2491,8 @@ fn functions_work_out_a_value() {
         int 등급() { const int 두_배 = 캡 * 2; const bool 많음 = 두_배 > 10; if (많음 && 물 == 0) { return 두_배 - 1; } else if (많음) { return 2; } else { return 1; } }
         bool 비쌈(상점 곳) { foreach (상점 x) { if (x != 곳 && 값[x] >= 값[곳]) { return false; } } return true; }
         bool 아무거나() { if (캡 > 100) { return false; } if (math.max(캡, 물) > 100) { return false; } return 등급() == 13; }
-        start 메가톤; stage 메가톤 { rule 사기 limit 1 { 값[술집] = 8; const int 나눔 = 몫(9, 물); 끝남 = 나눔 == 0 && 등급() == 13; } }
-        ending 끝 when 끝남 && 비쌈(술집) && !비쌈(병원) && 몫(캡, 2) == 3 && 몫(캡, 물) == 0 && 아무거나();";
+        start 메가톤; stage 메가톤 { rule 사기 limit(1) { 값[술집] = 8; const int 나눔 = 몫(9, 물); 끝남 = 나눔 == 0 && 등급() == 13; } }
+        ending 끝 when(끝남 && 비쌈(술집) && !비쌈(병원) && 몫(캡, 2) == 3 && 몫(캡, 물) == 0 && 아무거나());";
     let source = format!("import math; {source}");
     assert_eq!(messages(&source), Vec::<String>::new());
 
@@ -2515,7 +2515,7 @@ fn functions_work_out_a_value() {
 
 #[test]
 fn a_const_never_follows_the_state() {
-    let story = |declarations: &str| messages(&format!("int[0, 9] 캡 = 0; {declarations} start 메가톤; stage 메가톤 {{ rule 줍기 when 캡 < 9 {{ 캡 += 1; }} }} ending 끝 when 캡 == 9;"));
+    let story = |declarations: &str| messages(&format!("int[0, 9] 캡 = 0; {declarations} start 메가톤; stage 메가톤 {{ rule 줍기 when(캡 < 9) {{ 캡 += 1; }} }} ending 끝 when(캡 == 9);"));
     assert_eq!(story("int 두_배(int x) { if (x > 3) { return 9; } return x * 2; } const int 여섯 = 두_배(3); int[여섯 - 6, 두_배(여섯)] 물 = 여섯; assert 그대로 always(물 == 6);"), Vec::<String>::new());
     assert_eq!(story("const int 돈 = 캡 + 1;"), ["expected a constant number"]);
     assert_eq!(story("const bool 부자 = 캡 > 3;"), ["expected a constant number"]);
@@ -2561,7 +2561,7 @@ fn sums_and_comparisons_are_exact() {
 // An ending that an assert names inside `always` or `sometimes` is left to the assert, like one it names on its own.
 #[test]
 fn an_ending_named_inside_a_condition_is_left_to_the_assert() {
-    let source = "start 메가톤; stage 메가톤 {} ending 불가능 when false; ending 보통; assert 금지 always(!reaches(불가능));";
+    let source = "start 메가톤; stage 메가톤 {} ending 불가능 when(false); ending 보통; assert 금지 always(!reaches(불가능));";
     let found = messages(source);
     assert!(found.iter().all(|message| !message.contains("unreachable")), "{found:?}");
 }
@@ -2585,27 +2585,27 @@ fn an_ending_print_is_checked_from_a_checkpoint() {
 fn arguments_keep_their_failures_and_nest_deeply() {
     let failing = "enum 동료 { 도그미트 } int[0, 1] 캡 = 0; bool 떠남[동료] = true;
         동료 고르기() { if (1 / 캡 > 0) { return 도그미트; } return 도그미트; }
-        start 메가톤; stage 메가톤 {} ending 끝 when 떠남[고르기()];";
+        start 메가톤; stage 메가톤 {} ending 끝 when(떠남[고르기()]);";
     assert!(has(&messages(failing), "division by zero"), "{:?}", messages(failing));
-    let assigned = failing.replace("ending 끝 when 떠남[고르기()];", "stage 메가톤_끝 {} ending 끝; checkpoint 바꿈 { 떠남[고르기()] = false; }");
+    let assigned = failing.replace("ending 끝 when(떠남[고르기()]);", "stage 메가톤_끝 {} ending 끝; checkpoint 바꿈 { 떠남[고르기()] = false; }");
     assert!(has(&messages(&assigned), "division by zero"), "{:?}", messages(&assigned));
 
     let n = 20_000;
-    let deep_enum = format!("enum 동료 {{ 도그미트 }} 동료 그대로(동료 x) {{ return x; }} bool 떠남[동료] = true; start 메가톤; stage 메가톤 {{}} ending 끝 when 떠남[{}도그미트{}];", "그대로(".repeat(n), ")".repeat(n));
+    let deep_enum = format!("enum 동료 {{ 도그미트 }} 동료 그대로(동료 x) {{ return x; }} bool 떠남[동료] = true; start 메가톤; stage 메가톤 {{}} ending 끝 when(떠남[{}도그미트{}]);", "그대로(".repeat(n), ")".repeat(n));
     assert_eq!(messages(&deep_enum), Vec::<String>::new());
-    let deep_int = format!("int 그대로(int x) {{ return x; }} start 메가톤; stage 메가톤 {{}} ending 끝 when {}1{} == 1;", "그대로(".repeat(n), ")".repeat(n));
+    let deep_int = format!("int 그대로(int x) {{ return x; }} start 메가톤; stage 메가톤 {{}} ending 끝 when({}1{} == 1);", "그대로(".repeat(n), ")".repeat(n));
     assert_eq!(messages(&deep_int), Vec::<String>::new());
 
     // Each function passes on what the next one gives, so the chain goes through the bodies.
     let chain: String = (0..n).map(|i| format!("동료 고리_{i}() {{ return 그대로(고리_{}()); }} ", i + 1)).collect();
-    let deep_calls = format!("enum 동료 {{ 도그미트 }} 동료 그대로(동료 x) {{ return x; }} {chain}동료 고리_{n}() {{ return 도그미트; }} start 메가톤; stage 메가톤 {{}} ending 끝 when 고리_0() == 도그미트;");
+    let deep_calls = format!("enum 동료 {{ 도그미트 }} 동료 그대로(동료 x) {{ return x; }} {chain}동료 고리_{n}() {{ return 도그미트; }} start 메가톤; stage 메가톤 {{}} ending 끝 when(고리_0() == 도그미트);");
     assert_eq!(messages(&deep_calls), Vec::<String>::new());
 }
 
 // An argument for a parameter that the function never reads still has to have its type.
 #[test]
 fn an_unread_argument_is_checked() {
-    let source = "int 답(int 무시) { return 42; } start 메가톤; stage 메가톤 {} ending 끝 when 답(true) == 42;";
+    let source = "int 답(int 무시) { return 42; } start 메가톤; stage 메가톤 {} ending 끝 when(답(true) == 42);";
     assert_eq!(messages(source), ["`true` is a bool, not an int"]);
     let inside = source.replace("답(true)", "답(true + 1)");
     assert_eq!(messages(&inside), ["`true` is a bool, not an int"]);
@@ -2614,7 +2614,7 @@ fn an_unread_argument_is_checked() {
 // An ending that loses to different endings in different plays is not said to lose to one of them always.
 #[test]
 fn an_unreachable_ending_names_every_ending_that_wins() {
-    let source = "bool 고름 = false; start 메가톤; stage 메가톤 { optional rule 고르기 { 고름 = true; } } ending 예 when 고름; ending 아니오 when !고름; ending 그_밖;";
+    let source = "bool 고름 = false; start 메가톤; stage 메가톤 { optional rule 고르기 { 고름 = true; } } ending 예 when(고름); ending 아니오 when(!고름); ending 그_밖;";
     let (diagnostics, _) = run(source);
     assert!(diagnostics.iter().any(|d| d.message == "where its condition holds, an earlier ending matches first: `예`, `아니오`"), "{diagnostics:?}");
 }
@@ -2623,7 +2623,7 @@ fn an_unreachable_ending_names_every_ending_that_wins() {
 #[test]
 fn a_fault_shows_its_shortest_trace() {
     let source = "enum 동료 { 도그미트, 파우더 } 동료 곁 = 파우더; int[0, 1] 캡 = 0;
-        start 메가톤; stage 메가톤 { rule 쓰기(동료 x) when 곁 == x { 캡 -= 1; } rule 바꾸기 when 곁 == 파우더 { 곁 = 도그미트; } } ending 끝;";
+        start 메가톤; stage 메가톤 { rule 쓰기(동료 x) when(곁 == x) { 캡 -= 1; } rule 바꾸기 when(곁 == 파우더) { 곁 = 도그미트; } } ending 끝;";
     let (diagnostics, _) = run(source);
     assert!(diagnostics.iter().any(|d| d.notes.iter().any(|note| note == "trace: start `메가톤` -> 메가톤.쓰기(파우더)")), "{diagnostics:?}");
 }
@@ -2631,7 +2631,7 @@ fn a_fault_shows_its_shortest_trace() {
 // An earlier ending that could not be worked out is reported, and the later one is not said to lose to itself.
 #[test]
 fn an_ending_does_not_win_over_itself() {
-    let source = "int[0, 1] 캡 = 0; start 메가톤; stage 메가톤 {} ending 고장 when 1 / 캡 > 0; ending 끝;";
+    let source = "int[0, 1] 캡 = 0; start 메가톤; stage 메가톤 {} ending 고장 when(1 / 캡 > 0); ending 끝;";
     let (diagnostics, _) = run(source);
     assert!(!diagnostics.iter().any(|d| d.message.contains("matches first")), "{diagnostics:?}");
 }
@@ -2652,11 +2652,11 @@ fn total_counts_every_instance_together() {
             stage 메가톤 {{ rule 고용하기(동료 x) {clauses} {{ 고용[x] += 1; }} }} ending 끝; assert 고용_수 {claim};")
     };
     let holds = |clauses: &str, claim: &str| messages(&story(clauses, claim)).is_empty();
-    assert!(holds("total 1", "always(sum(동료 x, 고용[x]) <= 1) && sometimes(sum(동료 x, 고용[x]) == 1)"));
-    assert!(holds("limit 1", "sometimes(sum(동료 x, 고용[x]) == 3)"));
-    assert!(holds("limit 2 total 3", "always(sum(동료 x, 고용[x]) <= 3) && sometimes(고용[도그미트] == 2) && !sometimes(고용[포크스] == 3)"));
-    assert!(!holds("total 1", "sometimes(sum(동료 x, 고용[x]) == 2)"));
-    assert!(messages(&story("when true total 1", "always(true)")).iter().any(|m| m == "`total` stands before `when`"));
-    let optional = story("total 1", "always(true)").replace("rule 고용하기", "optional rule 고용하기");
+    assert!(holds("total(1)", "always(sum(동료 x, 고용[x]) <= 1) && sometimes(sum(동료 x, 고용[x]) == 1)"));
+    assert!(holds("limit(1)", "sometimes(sum(동료 x, 고용[x]) == 3)"));
+    assert!(holds("limit(2) total(3)", "always(sum(동료 x, 고용[x]) <= 3) && sometimes(고용[도그미트] == 2) && !sometimes(고용[포크스] == 3)"));
+    assert!(!holds("total(1)", "sometimes(sum(동료 x, 고용[x]) == 2)"));
+    assert!(messages(&story("when(true) total(1)", "always(true)")).iter().any(|m| m == "`total` stands before `when`"));
+    let optional = story("total(1)", "always(true)").replace("rule 고용하기", "optional rule 고용하기");
     assert!(messages(&optional).iter().any(|m| m == "an `optional rule` is decided once and takes no `total`"));
 }

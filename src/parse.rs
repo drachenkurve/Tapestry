@@ -560,7 +560,7 @@ impl Parser<'_> {
             }
             "ending" => {
                 let name = self.name()?;
-                let condition = if self.eat_keyword("when") { Some(self.expression()?) } else { None };
+                let condition = self.clause("when")?;
                 let statements = if self.is_symbol("{") {
                     self.block()?
                 } else {
@@ -686,7 +686,7 @@ impl Parser<'_> {
         Ok(entries)
     }
 
-    // `rule name(T x) limit N when condition { statements }`, with `fallback` or `optional` in front.
+    // `rule name(T x) limit(N) total(M) when(condition) { statements }`, with `fallback` or `optional` in front.
     fn rule(&mut self) -> Result<Rule, Diagnostic> {
         let mut kind = RuleKind::Normal;
         for (word, k) in [("fallback", RuleKind::Fallback), ("optional", RuleKind::Optional)] {
@@ -721,26 +721,33 @@ impl Parser<'_> {
 
     // What stands between the name of a rule and its block.
     fn clauses(&mut self, rule: &mut Rule) -> Result<(), Diagnostic> {
-        if self.eat_keyword("limit") {
-            rule.limit = Some(self.expression()?);
-        }
-
-        if self.eat_keyword("total") {
-            rule.total = Some(self.expression()?);
-        }
-
-        if self.eat_keyword("when") {
-            rule.condition = Some(self.expression()?);
-        }
+        rule.limit = self.clause("limit")?;
+        rule.total = self.clause("total")?;
+        rule.condition = self.clause("when")?;
 
         for (word, given, after) in [("limit", rule.limit.is_some(), "`total` and `when`"), ("total", rule.total.is_some(), "`when`")] {
             if self.is_word_at(0, word) {
                 let message = if given { format!("`{word}` is given twice") } else { format!("`{word}` stands before {after}") };
-                return Err(Diagnostic::error(message, self.span(), "here").note("write `rule name limit N total M when condition { ... }`"));
+                return Err(Diagnostic::error(message, self.span(), "here").note("write `rule name limit(N) total(M) when(condition) { ... }`"));
             }
         }
 
         if self.is_symbol("{") { Ok(()) } else { Err(self.unexpected("`{`")) }
+    }
+
+    // `word(expression)`, if the word stands here.
+    fn clause(&mut self, word: &str) -> Result<Option<usize>, Diagnostic> {
+        if !self.eat_keyword(word) {
+            return Ok(None);
+        }
+
+        if !self.eat_symbol("(") {
+            return Err(Diagnostic::error(format!("the value of `{word}` goes in brackets"), self.span(), "expected `(`").note(format!("write `{word}(...)`")));
+        }
+
+        let value = self.expression()?;
+        self.expect_symbol(")")?;
+        Ok(Some(value))
     }
 
     // `{ statement; ... }`, possibly empty; a statement with a mistake is left out.
