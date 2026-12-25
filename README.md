@@ -178,7 +178,7 @@ ending other;                               // no condition: always matches
 | Expressions | values | integers, `true`, `false`, names |
 | | operators | logic, comparison, arithmetic, the folds `all`, `any`, `count`, `sum`, `min`, `max` |
 | | functions | `math.min`, `math.max`, `math.clamp`, your own functions |
-| | claims | `always`, `possibly`, `reaches`, `fires` |
+| | claims | `always`, `possibly`, `inevitably`, `reaches`, `fires` |
 
 What each block holds:
 
@@ -229,6 +229,7 @@ An enum cannot be called `bool` or `int`, which stand where a type is written.
 | `stage` | condition, on either side of `==` or `!=` | compares the current stage with a stage name |
 | `always` | assert, before `(` | the condition holds in every state reached from `start` |
 | `possibly` | assert, before `(` | some state reached from `start` satisfies the condition |
+| `inevitably` | assert, before `(` | every play from `start` comes to a state where the condition holds; inside `always` and `possibly`, every play that goes on from that state |
 | `reaches` | assert, before `(` | some play from `start` ends in the ending; inside `always` and `possibly`, one that goes on from that state |
 | `fires` | assert, before `(` | some play from `start` fires the rule, or with arguments that one instance; inside `always` and `possibly`, one that goes on from that state |
 | `stage` | statement, before `=` | goes on in another stage; the statements after it still run |
@@ -288,7 +289,8 @@ operand     = integer
             | fold "(" path name "," expression ")"
             | "math" "." ( "min" | "max" ) "(" expression "," expression ")"
             | "math" "." "clamp" "(" expression "," expression "," expression ")"
-            | ( "reaches" | "fires" ) "(" reference ")" ;    (* only in a claim, also inside its condition *)
+            | ( "reaches" | "fires" ) "(" reference ")"    (* only in a claim, also inside its condition *)
+            | "inevitably" "(" expression ")" ;            (* only in a claim; no claim inside it *)
 reference   = path [ "[" expression { "," expression } "]" | "(" [ expression { "," expression } ] ")" ] ;
 variable    = path [ "[" expression { "," expression } "]" ] ;
 path        = name { "." name } ;
@@ -297,7 +299,7 @@ claim       = claim_and { "||" claim_and } ;
 claim_and   = claim_not { "&&" claim_not } ;
 claim_not   = "!" claim_not
             | "(" claim ")"
-            | ( "always" | "possibly" ) "(" expression ")"
+            | ( "always" | "possibly" | "inevitably" ) "(" expression ")"
             | ( "reaches" | "fires" ) "(" reference ")" ;
 ```
 
@@ -401,6 +403,21 @@ assert never_closed always(reaches(peace));    // from every state, peace can st
 ```
 
 If the first fails, the trace ends with the choice that closed the ending. Where a play has ended in another ending, `reaches(peace)` does not hold.
+
+The claims ask about every play or about some play:
+
+| | in every state on the way | in some state on the way |
+| --- | --- | --- |
+| every play | `always(c)` | `inevitably(c)` |
+| some play | | `possibly(c)` |
+
+`inevitably(c)` fails where a play ends, or can go around forever, before `c` holds. Its trace is that play.
+`always(reaches(peace))` only says that peace stays possible. Whether every play gets there, also one that keeps putting it off, only `inevitably(...)` asks.
+Inside `always` it asks from every state, so "after a loan, it is always paid back" is:
+
+```
+assert loan_is_repaid always(!loan_taken || inevitably(loan_paid));
+```
 
 The claims of an assert, and the "unreachable" and "never fires" diagnostics, look only at plays from `start`.
 

@@ -2660,3 +2660,20 @@ fn total_counts_every_instance_together() {
     let optional = story("total(1)", "always(true)").replace("rule 고용하기", "optional rule 고용하기");
     assert!(messages(&optional).iter().any(|m| m == "an `optional rule` is decided once and takes no `total`"));
 }
+
+// `inevitably` holds only if no play ends, or goes around forever, before the condition; a limit that ends the loop counts.
+#[test]
+fn inevitably_asks_every_play() {
+    let notes = |rules: &str, claim: &str| {
+        let source = format!("bool 밖 = false; start 방; stage 방 {{ {rules} fallback rule 나가기 {{ 밖 = true; stage = 바깥; }} }} stage 바깥 {{}} ending 탈출; assert 확인 {claim};");
+        let (diagnostics, _) = run(&source);
+        diagnostics.into_iter().find(|d| d.message == "assert `확인` failed").map(|d| d.notes)
+    };
+    assert_eq!(notes("rule 기다리기 limit(3) {}", "inevitably(밖)"), None);
+    assert_eq!(notes("", "always(!밖 || inevitably(stage == 바깥)) && inevitably(밖)"), None);
+    let around = notes("rule 기다리기 {}", "inevitably(밖)").unwrap();
+    assert_eq!(around[..2], ["`inevitably` is broken: this play can go around forever without it", "trace: start `방` -> 방.기다리기"]);
+    let ends = notes("rule 멈추기 { stage = 바깥; }", "inevitably(밖)").unwrap();
+    assert_eq!(ends[..2], ["`inevitably` is broken: this play ends without it", "trace: start `방` -> 방.멈추기"]);
+    assert_eq!(messages("bool 밖 = false; start 방; stage 방 {} ending 끝; assert 확인 always(inevitably(possibly(밖)));"), ["`possibly` cannot stand inside `inevitably`"]);
+}

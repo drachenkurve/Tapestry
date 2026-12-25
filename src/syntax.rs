@@ -152,6 +152,8 @@ pub enum ExpressionKind {
     // Claims about the whole search, only in an `assert`: the condition holds in every reachable state, or in some.
     Always(usize),
     Possibly(usize),
+    // Every play from the state comes to a state where the condition holds.
+    Inevitably(usize),
     // Some play ends in this ending, or fires this rule.
     Reaches(Reference),
     Fires(Reference),

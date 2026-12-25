@@ -186,7 +186,7 @@ impl Index {
                     ExpressionKind::Arithmetic(_, left, right) => inside.extend([*left, *right].map(Visit::Expression)),
                     ExpressionKind::Clamp(parts) => inside.extend(expressions(parts)),
                     ExpressionKind::And(parts) | ExpressionKind::Or(parts) => inside.extend(expressions(parts)),
-                    ExpressionKind::Negate(inner) | ExpressionKind::Not(inner) | ExpressionKind::Always(inner) | ExpressionKind::Possibly(inner) => {
+                    ExpressionKind::Negate(inner) | ExpressionKind::Not(inner) | ExpressionKind::Always(inner) | ExpressionKind::Possibly(inner) | ExpressionKind::Inevitably(inner) => {
                         inside.push(Visit::Expression(*inner));
                     }
                     ExpressionKind::Fold(_, parameter, body) => {

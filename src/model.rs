@@ -387,6 +387,8 @@ pub struct Model {
     // Conditions under `always(...)` and `possibly(...)`, indexed by Check.
     pub always: Vec<Code>,
     pub possibly: Vec<Code>,
+    // Conditions under `inevitably(...)`, by `Goal::Inevitably`.
+    pub inevitable: Vec<Code>,
     // What `reaches` and `fires` inside those ask about.
     // Whether a play can still get there from a state is known once the search is done, and then stands behind the variables of the state.
     pub ahead: Vec<Goal>,
@@ -401,6 +403,8 @@ pub enum Goal {
     Ending(usize),
     Fires(usize),
     Instance(usize),
+    // A state where this condition of `Model::inevitable` holds, which every play has to come to.
+    Inevitably(usize),
 }
 
 // One step of a grounded `assert`: a claim about the search results, or what joins the claims before it.
@@ -412,6 +416,8 @@ pub enum Check {
     // Some instance of a rule fires, or the one watched instance does.
     Fires(usize),
     Instance(usize),
+    // The goal of an `inevitably`, from `start`.
+    Inevitably(usize),
     Not,
     // This many claims before it.
     And(usize),

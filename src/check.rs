@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::Hasher;
 use std::time::{Duration, Instant};
 
@@ -7,7 +8,7 @@ use crate::memory;
 use crate::model::{Assert, Change, Check, Code, Fault, Goal, Model, Part, Rule, State, StepBuffers, ValueKind};
 use crate::profile::{self, Judged};
 use crate::report::Report;
-use crate::search::{Choices, Graph, Search, Stop, Visit, explore, on_threads, real_state};
+use crate::search::{Choices, Graph, Search, Stop, Visit, explore, forget, on_threads, real_state};
 use crate::slim::slim;
 use crate::store::{Bits, FxHasher, SHARDS, States, held};
 use crate::syntax::{Arithmetic, Span};
@@ -121,32 +122,9 @@ impl Edges {
         }
 
         // The rest needs the edges by the state they lead to.
-        // First where those of each state end; every one put in place moves that back, down to where they start.
-        let mut start = vec![0usize; terminal.len() + 1];
-        for from in 0..terminal.len() {
-            if from.is_multiple_of(BLOCK) && stop(0) {
-                return can_stop;
-            }
-
-            self.of(from).iter().filter(|to| follows(**to)).for_each(|to| start[(to & !SURE) as usize] += 1);
-        }
-
-        for i in 0..terminal.len() {
-            start[i + 1] += start[i];
-        }
-
-        let mut back = vec![0u32; start[terminal.len()]];
-        for from in 0..terminal.len() {
-            if from.is_multiple_of(BLOCK) && stop(0) {
-                return can_stop;
-            }
-
-            for to in self.of(from).iter().filter(|to| follows(**to)) {
-                let place = &mut start[(to & !SURE) as usize];
-                *place -= 1;
-                back[*place] = from as u32;
-            }
-        }
+        let Some((start, back)) = self.back(terminal.len(), follows, stop) else {
+            return can_stop;
+        };
 
         let mut queue: Vec<usize> = (0..terminal.len()).filter(|&i| can_stop[i]).collect();
         let mut done = 0usize;
@@ -166,6 +144,136 @@ impl Edges {
 
         can_stop
     }
+
+    // The states each edge comes from, by the state it leads to: those of state `s` are `back[start[s]..start[s + 1]]`.
+    // None once `stop` calls it off.
+    fn back(&self, states: usize, follows: impl Fn(u32) -> bool, stop: &Stop) -> Option<(Vec<usize>, Vec<u32>)> {
+        // First where those of each state end; every one put in place moves that back, down to where they start.
+        let mut start = vec![0usize; states + 1];
+        for from in 0..states {
+            if from.is_multiple_of(BLOCK) && stop(0) {
+                return None;
+            }
+
+            self.of(from).iter().filter(|to| follows(**to)).for_each(|to| start[(to & !SURE) as usize] += 1);
+        }
+
+        for i in 0..states {
+            start[i + 1] += start[i];
+        }
+
+        let mut back = vec![0u32; start[states]];
+        for from in 0..states {
+            if from.is_multiple_of(BLOCK) && stop(0) {
+                return None;
+            }
+
+            for to in self.of(from).iter().filter(|to| follows(**to)) {
+                let place = &mut start[(to & !SURE) as usize];
+                *place -= 1;
+                back[*place] = from as u32;
+            }
+        }
+
+        Some((start, back))
+    }
+
+    // Which states every play from them takes to a target, without ending or going around forever on the way.
+    // What it gives once `stop` calls it off means nothing; the caller asks too.
+    fn inevitable(&self, target: &[bool], stop: &Stop) -> Vec<bool> {
+        let mut inevitable = target.to_vec();
+        let Some((start, back)) = self.back(target.len(), |_| true, stop) else {
+            return inevitable;
+        };
+
+        // How many edges of each state still lead to one not known to get there; at 0 it gets there too.
+        let mut left = self.count.clone();
+        let mut queue: Vec<usize> = (0..target.len()).filter(|&i| target[i]).collect();
+        let mut done = 0usize;
+        while let Some(state) = queue.pop() {
+            done += 1;
+            if done.is_multiple_of(BLOCK) && stop(0) {
+                return inevitable;
+            }
+
+            for &previous in &back[start[state]..start[state + 1]] {
+                let previous = previous as usize;
+                if !inevitable[previous] {
+                    left[previous] -= 1;
+                    if left[previous] == 0 {
+                        inevitable[previous] = true;
+                        queue.push(previous);
+                    }
+                }
+            }
+        }
+
+        inevitable
+    }
+}
+
+// The shortest way from `start` through states that do not get to a target, to one where the play ends.
+// Without one, every such state has a next one like it, so the way goes around once, back to a state on it; the flag says which.
+fn missed_way(edges: &Edges, inevitable: &[bool]) -> (Vec<usize>, bool) {
+    let mut parent = HashMap::from([(0usize, 0usize)]);
+    let mut queue = VecDeque::from([0usize]);
+    let mut around = None;
+    let way = |parent: &HashMap<usize, usize>, mut at: usize| {
+        let mut way = vec![at];
+        while at != 0 {
+            at = parent[&at];
+            way.push(at);
+        }
+
+        way.reverse();
+        way
+    };
+    while let Some(state) = queue.pop_front() {
+        let next: Vec<usize> = edges.of(state).iter().map(|&to| (to & !SURE) as usize).filter(|&to| !inevitable[to]).collect();
+        if next.is_empty() {
+            return (way(&parent, state), true);
+        }
+
+        for to in next {
+            match parent.entry(to) {
+                Entry::Occupied(_) => {
+                    around.get_or_insert((state, to));
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(state);
+                    queue.push_back(to);
+                }
+            }
+        }
+    }
+
+    let (last, back) = around.unwrap_or((0, 0));
+    let mut around = way(&parent, last);
+    around.push(back);
+    (around, false)
+}
+
+// The rules that go from state to state along a way of the search, found by playing each one.
+fn rules_of(model: &Model, search: &Search, graph: &Graph, way: &[usize]) -> Vec<usize> {
+    let mut real = model.checkpoints[0].state.clone();
+    let mut rules = Vec::new();
+    for pair in way.windows(2) {
+        let wanted = graph.states.get(pair[1]);
+        let found = (0..model.rules.len()).find_map(|rule| {
+            let next = model.step(&real, rule)?.ok()?;
+            let mut seen = next.clone();
+            forget(model, search, &mut seen);
+            (seen == wanted).then_some((rule, next))
+        });
+        let Some((rule, next)) = found else {
+            break;
+        };
+
+        rules.push(rule);
+        real = next;
+    }
+
+    rules
 }
 
 // The first fault of each place, with the state where it came up.
@@ -207,6 +315,8 @@ struct Findings<'a> {
     goals: Vec<Vec<(usize, bool)>>,
     // States from `start` where the play is over, whatever ending they reach.
     ends_from_start: Vec<usize>,
+    // For each goal of `Model::ahead` that is an `inevitably` not met from `start`, the way of a play that misses it, and whether that play ends.
+    missed: Vec<Option<(Vec<usize>, bool)>>,
 }
 
 impl<'a> Findings<'a> {
@@ -241,6 +351,7 @@ impl<'a> Findings<'a> {
             from_start: 0,
             goals: vec![Vec::new(); model.ahead.len()],
             ends_from_start: Vec::new(),
+            missed: vec![None; model.ahead.len()],
         }
     }
 
@@ -293,6 +404,14 @@ impl Visit for Findings<'_> {
 
         self.edges.add(choices);
         self.from_start += usize::from(from_start);
+        for (goal, there) in model.ahead.iter().enumerate().filter(|_| from_start) {
+            if let Goal::Inevitably(i) = *there
+                && self.judge(at, model.inevitable[i].holds(state)) == Some(true)
+            {
+                self.goals[goal].push((at, true));
+            }
+        }
+
         for (goal, there) in model.ahead.iter().zip(&mut self.goals).filter(|_| from_start) {
             let fires = |rule: usize| !model.rules[rule].declines && matches!(*goal, Goal::Fires(schema) if schema == model.rules[rule].schema) || *goal == Goal::Instance(rule);
             let sure = choices.iter().filter(|(rule, _, next)| next.is_ok() && fires(*rule)).map(|(_, sure, _)| *sure).reduce(|a, b| a || b);
@@ -413,6 +532,11 @@ pub fn trace(model: &Model, graph: &Graph, at: usize) -> String {
 fn trace_and(model: &Model, graph: &Graph, at: usize, last: Option<usize>) -> String {
     let (root, mut steps) = path(graph, at);
     steps.extend(last);
+    trace_of(model, root, steps)
+}
+
+// The rules from a checkpoint on, with what they print.
+fn trace_of(model: &Model, root: usize, steps: Vec<usize>) -> String {
     let checkpoint = &model.checkpoints[root];
     let mut out = if root == 0 {
         format!("trace: start `{}`", model.stages[checkpoint.state[0] as usize].name)
@@ -631,9 +755,21 @@ fn look_ahead(model: &Model, graph: &Graph, findings: &mut Findings, search: &Se
     let (count, states) = (findings.from_start, graph.states.len());
     let abstracted = findings.edges.to.iter().any(|to| to & SURE == 0);
     let mut ahead = Vec::with_capacity(model.ahead.len());
-    for there in &findings.goals {
+    for (goal, there) in model.ahead.iter().zip(&findings.goals) {
         if (search.stop)(0) {
             return false;
+        }
+
+        // Every play is about the real edges: an abstract state could have more or fewer.
+        if let Goal::Inevitably(_) = goal {
+            if abstracted {
+                return false;
+            }
+
+            let mut target = vec![false; states];
+            there.iter().for_each(|&(at, _)| target[at] = true);
+            ahead.push(findings.edges.inevitable(&target, search.stop));
+            continue;
         }
 
         let reaches = |only_sure: bool| {
@@ -647,6 +783,12 @@ fn look_ahead(model: &Model, graph: &Graph, findings: &mut Findings, search: &Se
         }
 
         ahead.push(may);
+    }
+
+    for (at, (goal, inevitable)) in model.ahead.iter().zip(&ahead).enumerate() {
+        if matches!(goal, Goal::Inevitably(_)) && count > 0 && !inevitable[0] {
+            findings.missed[at] = Some(missed_way(&findings.edges, inevitable));
+        }
     }
 
     // The states go by in blocks, each shared out among the threads, and between blocks it asks whether to go on.
@@ -855,6 +997,7 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
             Goal::Ending(ending) => {
                 asserted_endings.insert(ending);
             }
+            Goal::Inevitably(_) => {}
         }
     }
 
@@ -866,6 +1009,7 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
                 Check::Reaches(e) => findings.ending_at[*e].is_some(),
                 Check::Fires(s) => findings.fired[*s].is_some(),
                 Check::Instance(place) => findings.fired_instance[*place].is_some(),
+                Check::Inevitably(goal) => findings.missed[*goal].is_none(),
                 _ => unreachable!(),
             };
 
@@ -901,6 +1045,15 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
                             None => diagnostic.note(format!("rule `{}` never fires in a play from `start`", model.rule_label(rule))),
                         }
                     }
+                    Check::Inevitably(goal) => match &findings.missed[*goal] {
+                        Some((way, ends)) => {
+                            let rules = rules_of(model, search, &graph, way);
+                            let state = rules.iter().fold(whole.checkpoints[0].state.clone(), |state, &rule| whole.step(&state, rule).and_then(Result::ok).unwrap_or(state));
+                            let broken = if *ends { "`inevitably` is broken: this play ends without it" } else { "`inevitably` is broken: this play can go around forever without it" };
+                            diagnostic.note(broken).note(trace_of(model, 0, rules)).note(format!("state: {}", whole.describe_changed(&state)))
+                        }
+                        None => diagnostic.note("`inevitably` holds: every play from `start` comes to it"),
+                    },
                     _ => diagnostic,
                 };
             }
@@ -1144,7 +1297,7 @@ fn change_codes(change: &Change) -> impl Iterator<Item = (&Code, bool)> {
 // The conditions of endings and asserts, and what endings print.
 fn judging(model: &Model) -> impl Iterator<Item = &Code> {
     let reports = model.endings.iter().flat_map(|e| &e.report).flat_map(change_codes).map(|(code, _)| code);
-    model.endings.iter().map(|e| &e.condition).chain(&model.always).chain(&model.possibly).chain(reports)
+    model.endings.iter().map(|e| &e.condition).chain(&model.always).chain(&model.possibly).chain(&model.inevitable).chain(reports)
 }
 
 // Variables that nothing reads: no condition, effect amount, ending, assert or `print` looks at them.

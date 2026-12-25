@@ -44,7 +44,13 @@ const BRACKETS: [(&str, Brackets, &str); 2] = [("[", Brackets::Square, "]"), ("(
 
 const FOLDS: [(&str, Fold); 6] = [("all", Fold::All), ("any", Fold::Any), ("count", Fold::Count), ("sum", Fold::Sum), ("min", Fold::Min), ("max", Fold::Max)];
 
-const CLAIMS: [(&str, Function); 4] = [("always", Function::Always), ("possibly", Function::Possibly), ("reaches", Function::Reaches), ("fires", Function::Fires)];
+const CLAIMS: [(&str, Function); 5] = [
+    ("always", Function::Always),
+    ("possibly", Function::Possibly),
+    ("inevitably", Function::Inevitably),
+    ("reaches", Function::Reaches),
+    ("fires", Function::Fires),
+];
 
 const ASSIGNMENTS: [(&str, Option<Arithmetic>); 6] = [
     ("=", None),
@@ -59,8 +65,10 @@ const ASSIGNMENTS: [(&str, Option<Arithmetic>); 6] = [
 #[derive(Clone, Copy, PartialEq)]
 enum Claims {
     None,
-    // Inside `always` and `possibly`, about the state: `reaches` and `fires`.
+    // Inside `always` and `possibly`, about the state: `reaches`, `fires` and `inevitably`.
     Ahead,
+    // Inside `inevitably`: a condition and no claim.
+    Plain,
     All,
 }
 
@@ -114,6 +122,7 @@ enum Function {
     Clamp,
     Always,
     Possibly,
+    Inevitably,
     Reaches,
     Fires,
 }
@@ -1035,6 +1044,8 @@ impl Parser<'_> {
                 let claims = self.claims;
                 if matches!(function, Function::Always | Function::Possibly) {
                     self.claims = Claims::Ahead;
+                } else if function == Function::Inevitably {
+                    self.claims = Claims::Plain;
                 }
 
                 Some(Open::Call { function, start: span.start, first: operands.len(), claims })
@@ -1054,6 +1065,7 @@ impl Parser<'_> {
             if let Some((word, function)) = CLAIMS.into_iter().find(|(word, _)| self.is_word_at(0, word)) {
                 let message = match (self.claims, function) {
                     (Claims::Ahead, _) => format!("`{word}` cannot stand inside another claim"),
+                    (Claims::Plain, _) => format!("`{word}` cannot stand inside `inevitably`"),
                     (Claims::None, Function::Reaches | Function::Fires) => format!("`{word}` stands only in an `assert`"),
                     _ => format!("`{word}` stands only in an `assert`, around a condition"),
                 };
@@ -1096,8 +1108,8 @@ impl Parser<'_> {
         }
 
         let stands = |claims: Claims, function: Function| match claims {
-            Claims::None => false,
-            Claims::Ahead => matches!(function, Function::Reaches | Function::Fires),
+            Claims::None | Claims::Plain => false,
+            Claims::Ahead => matches!(function, Function::Reaches | Function::Fires | Function::Inevitably),
             Claims::All => true,
         };
         Ok(CLAIMS.into_iter().find(|(word, function)| stands(self.claims, *function) && self.eat_keyword(word)).map(|(_, function)| function))
@@ -1131,6 +1143,7 @@ impl Parser<'_> {
         Ok(match (function, &inside.kind) {
             (Function::Always, _) => ExpressionKind::Always(argument),
             (Function::Possibly, _) => ExpressionKind::Possibly(argument),
+            (Function::Inevitably, _) => ExpressionKind::Inevitably(argument),
             (Function::Reaches, ExpressionKind::Name(reference)) => ExpressionKind::Reaches(reference.clone()),
             (Function::Fires, ExpressionKind::Name(reference)) => ExpressionKind::Fires(reference.clone()),
             _ => {

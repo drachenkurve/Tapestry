@@ -299,6 +299,8 @@ struct Grounder<'a> {
     // The place of each ending, by its symbol, and what conditions in asserts ask to be still ahead.
     ending_index: HashMap<usize, usize>,
     ahead: Vec<Goal>,
+    // The conditions that `inevitably` names, each once.
+    inevitable: Vec<Code>,
     // Set once there is no more room; from then on nothing more is grounded, and this is the one error reported.
     too_large: Option<Diagnostic>,
     // Arguments of an enum whose steps can fail.
@@ -365,6 +367,7 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
         stop,
         ending_index: HashMap::new(),
         ahead: Vec::new(),
+        inevitable: Vec::new(),
         too_large: None,
         failing: HashSet::new(),
         found: None,
@@ -489,6 +492,7 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
         always: assertions.always,
         possibly: assertions.possibly,
         ahead: g.ahead,
+        inevitable: g.inevitable,
         watched: assertions.watched,
         checkpoints: vec![Checkpoint { name: "start".to_string(), state: state.clone(), printed: Vec::new() }],
     };
@@ -1341,7 +1345,7 @@ impl<'a> Grounder<'a> {
 
                     gives
                 }
-                ExpressionKind::Always(_) | ExpressionKind::Possibly(_) | ExpressionKind::Reaches(_) | ExpressionKind::Fires(_) => ValueKind::Bool,
+                ExpressionKind::Always(_) | ExpressionKind::Possibly(_) | ExpressionKind::Inevitably(_) | ExpressionKind::Reaches(_) | ExpressionKind::Fires(_) => ValueKind::Bool,
             };
 
             if let Some(wanted) = wanted
@@ -1434,6 +1438,7 @@ impl<'a> Grounder<'a> {
     // One try: None, with what it did taken back, if it asked for enum arguments that are not worked out yet.
     fn code_round(&mut self, whole: &Span, tasks: Vec<Task<'a>>) -> Option<Code> {
         let (errors, bytes, settled, remembered) = (self.errors.len(), self.bytes, self.settled.len(), self.remembered.len());
+        let (ahead, inevitable) = (self.ahead.len(), self.inevitable.len());
         let code = self.code_once(whole, tasks);
         if self.asked.is_empty() {
             return Some(code);
@@ -1442,6 +1447,8 @@ impl<'a> Grounder<'a> {
         // What it found came with errors that are taken back, so none of it is kept.
         self.errors.truncate(errors);
         self.bytes = bytes;
+        self.ahead.truncate(ahead);
+        self.inevitable.truncate(inevitable);
         for key in self.settled.drain(settled..) {
             self.constant_values.remove(&key);
         }
@@ -1796,6 +1803,10 @@ impl<'a> Grounder<'a> {
                 let place = self.variables.len() + place_of(&mut self.ahead, goal);
                 tasks.push(Task::Emit(Op::TestVariable(place as u32, Operator::Equal, 1)));
             }
+            ExpressionKind::Inevitably(condition) => {
+                let place = self.variables.len() + self.inevitably(*condition, &bindings);
+                tasks.push(Task::Emit(Op::TestVariable(place as u32, Operator::Equal, 1)));
+            }
             ExpressionKind::Always(_) | ExpressionKind::Possibly(_) => self.errors.push(not_a_claim(&tree.expressions[expression].span)),
             _ => {
                 let error = self.wrong_type(ValueKind::Int, ValueKind::Bool, expression);
@@ -1970,10 +1981,12 @@ impl<'a> Grounder<'a> {
                     out.possibly.push(self.condition(*condition, &Bindings::default()));
                     (Check::Possibly(out.possibly.len() - 1), &[])
                 }
+                ExpressionKind::Inevitably(condition) => (Check::Inevitably(self.inevitably(*condition, &Bindings::default())), &[]),
                 ExpressionKind::Reaches(_) | ExpressionKind::Fires(_) => match self.goal(&claim.kind, &Bindings::default()) {
                     Goal::Ending(ending) => (Check::Reaches(ending), &[]),
                     Goal::Fires(schema) => (Check::Fires(schema), &[]),
                     Goal::Instance(rule) => (Check::Instance(place_of(&mut out.watched, rule)), &[]),
+                    Goal::Inevitably(_) => unreachable!("`goal` only names endings and rules"),
                 },
                 ExpressionKind::Not(inner) => (Check::Not, std::slice::from_ref(inner)),
                 ExpressionKind::And(parts) => (Check::And(parts.len()), parts),
@@ -1989,6 +2002,13 @@ impl<'a> Grounder<'a> {
         }
 
         checks
+    }
+
+    // The place in `ahead` of `inevitably(condition)`.
+    fn inevitably(&mut self, condition: usize, bindings: &Bindings<'a>) -> usize {
+        let code = self.condition(condition, bindings);
+        let goal = Goal::Inevitably(place_of(&mut self.inevitable, code));
+        place_of(&mut self.ahead, goal)
     }
 
     // What `reaches(ending)` or `fires(rule)` names.
@@ -2432,7 +2452,7 @@ fn binds_first(error: Diagnostic) -> Diagnostic {
 
 fn not_a_claim(span: &Span) -> Diagnostic {
     Diagnostic::error("an `assert` is made of claims about the story", span.clone(), "not a claim")
-        .note("claims are `always(...)`, `possibly(...)`, `reaches(...)` and `fires(...)`, joined by `!`, `&&` and `||`; a condition stands inside `always` or `possibly`")
+        .note("claims are `always(...)`, `possibly(...)`, `inevitably(...)`, `reaches(...)` and `fires(...)`, joined by `!`, `&&` and `||`; a condition stands inside `always` or `possibly`")
 }
 
 // The steps of one expression while they are put together.
