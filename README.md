@@ -142,8 +142,8 @@ stage tenpenny_tower {
     }
 }
 
-assert debt_means_poor always(debt == 0 || caps == 0);
-assert affinity_budget always(sum(companion x, affinity[x]) <= 4);
+assert debt_means_poor invariably(debt == 0 || caps == 0);
+assert affinity_budget invariably(sum(companion x, affinity[x]) <= 4);
 assert tower_story reaches(both_done) && fires(shoot_tenpenny);
 
 checkpoint rich_start { caps = 25; stage = tenpenny_tower; }    // extra starting state, checked too
@@ -178,7 +178,7 @@ ending other;                               // no condition: always matches
 | Expressions | values | integers, `true`, `false`, names |
 | | operators | logic, comparison, arithmetic, the folds `all`, `any`, `count`, `sum`, `min`, `max` |
 | | functions | `math.min`, `math.max`, `math.clamp`, your own functions |
-| | claims | `always`, `possibly`, `inevitably`, `reaches`, `fires` |
+| | claims | `invariably`, `possibly`, `inevitably`, `reaches`, `fires` |
 
 What each block holds:
 
@@ -193,7 +193,7 @@ What each block holds:
 
 ### Keywords
 
-These words are reserved and cannot be names: `import`, `export`, `enum`, `const`, `clamp`, `start`, `ending`, `assert`, `checkpoint`, `rule`, `fallback`, `optional`, `limit`, `total`, `when`, `if`, `else`, `foreach`, `return`, `always`, `possibly`, `inevitably`, `reaches`, `fires`.
+These words are reserved and cannot be names: `import`, `export`, `enum`, `const`, `clamp`, `start`, `ending`, `assert`, `checkpoint`, `rule`, `fallback`, `optional`, `limit`, `total`, `when`, `if`, `else`, `foreach`, `return`, `invariably`, `possibly`, `inevitably`, `reaches`, `fires`.
 `stage` is reserved too: it is a built-in value, the stage the play is in.
 The folds `all`, `any`, `count`, `sum`, `min`, `max` and `print` are keywords only where their grammar fits, so they can also be names.
 An enum cannot be called `bool` or `int`, which stand where a type is written.
@@ -227,11 +227,11 @@ An enum cannot be called `bool` or `int`, which stand where a type is written.
 | `math.min`, `math.max` | integer, before `(` | the lesser or greater of two integers |
 | `math.clamp` | integer, before `(` | `math.clamp(value, low, high)`: the value, kept between two bounds |
 | `stage` | condition, on either side of `==` or `!=` | compares the current stage with a stage name |
-| `always` | assert, before `(` | the condition holds in every state reached from `start` |
+| `invariably` | assert, before `(` | the condition holds in every state reached from `start` |
 | `possibly` | assert, before `(` | some state reached from `start` satisfies the condition |
-| `inevitably` | assert, before `(` | every play from `start` comes to a state where the condition holds; inside `always` and `possibly`, every play that goes on from that state |
-| `reaches` | assert, before `(` | some play from `start` ends in the ending; inside `always` and `possibly`, one that goes on from that state |
-| `fires` | assert, before `(` | some play from `start` fires the rule, or with arguments that one instance; inside `always` and `possibly`, one that goes on from that state |
+| `inevitably` | assert, before `(` | every play from `start` comes to a state where the condition holds; inside `invariably` and `possibly`, every play that goes on from that state |
+| `reaches` | assert, before `(` | some play from `start` ends in the ending; inside `invariably` and `possibly`, one that goes on from that state |
+| `fires` | assert, before `(` | some play from `start` fires the rule, or with arguments that one instance; inside `invariably` and `possibly`, one that goes on from that state |
 | `stage` | statement, before `=` | goes on in another stage; the statements after it still run |
 | `if`, `else` | statement | runs one block or the other |
 | `foreach` | statement, before `(T x)` | runs a block once per constant |
@@ -301,7 +301,7 @@ claim       = claim_and { "||" claim_and } ;
 claim_and   = claim_not { "&&" claim_not } ;
 claim_not   = "!" claim_not
             | "(" claim ")"
-            | ( "always" | "possibly" | "inevitably" ) "(" expression ")"
+            | ( "invariably" | "possibly" | "inevitably" ) "(" expression ")"
             | target ;
 target      = "reaches" "(" path ")"
             | "fires" "(" path [ "(" expression { "," expression } ")" ] ")" ;    (* constants only *)
@@ -404,15 +404,15 @@ A rule is not a function that something calls: it is a choice the player may tak
 `reaches` and `fires` also ask what is still possible in the middle of a play. In a story with an ending `peace` and a last stage `finale`:
 
 ```
-assert only_shooting_ends_it always(tenpenny_dead || stage == finale || reaches(peace));    // nothing else closes the ending
-assert can_be_missed possibly(!reaches(peace));                                            // it can close at all
+assert only_shooting_ends_it invariably(tenpenny_dead || stage == finale || reaches(peace));    // nothing else closes the ending
+assert can_be_missed possibly(!reaches(peace));                                                // it can close at all
 ```
 
-On its own a claim is about the start; inside `always` it is about every state on the way:
+On its own a claim is about the start; inside `invariably` it is about every state on the way:
 
 ```
-assert possible reaches(peace);                // some play from the start reaches peace
-assert never_closed always(reaches(peace));    // from every state, peace can still be reached
+assert possible reaches(peace);                    // some play from the start reaches peace
+assert never_closed invariably(reaches(peace));    // from every state, peace can still be reached
 ```
 
 If the first fails, the trace ends with the choice that closed the ending. Where a play has ended in another ending, `reaches(peace)` does not hold.
@@ -421,15 +421,15 @@ The claims ask about every play or about some play:
 
 | | in every state on the way | in some state on the way |
 | --- | --- | --- |
-| every play | `always(c)` | `inevitably(c)` |
+| every play | `invariably(c)` | `inevitably(c)` |
 | some play | | `possibly(c)` |
 
 `inevitably(c)` fails where a play ends, or can go around forever, before `c` holds. Its trace is that play.
-`always(reaches(peace))` only says that peace stays possible. Whether every play gets there, also one that keeps putting it off, only `inevitably(...)` asks.
-Inside `always` it asks from every state, so "after a loan, it is always paid back" is:
+`invariably(reaches(peace))` only says that peace stays possible. Whether every play gets there, also one that keeps putting it off, only `inevitably(...)` asks.
+Inside `invariably` it asks from every state, so "after a loan, it is always paid back" is:
 
 ```
-assert loan_is_repaid always(!loan_taken || inevitably(loan_paid));
+assert loan_is_repaid invariably(!loan_taken || inevitably(loan_paid));
 ```
 
 Each claim of an assert is about plays of its own: `reaches(both_done) && fires(shoot_tenpenny)` holds when one play reaches the ending and another fires the rule.

@@ -288,8 +288,8 @@ struct Findings<'a> {
     ending_at: Vec<Option<usize>>,
     // Different end states from `start` per ending, told apart only by what the endings read.
     end_states: Vec<Option<States>>,
-    // First state from `start` that breaks each `always`, and that satisfies each `possibly`.
-    always_broken: Vec<Option<usize>>,
+    // First state from `start` that breaks each `invariably`, and that satisfies each `possibly`.
+    invariably_broken: Vec<Option<usize>>,
     possibly_at: Vec<Option<usize>>,
     // First state from `start` where a rule schema fires, and the rule instance.
     fired: Vec<Option<(usize, usize)>>,
@@ -298,7 +298,7 @@ struct Findings<'a> {
     faults: Vec<Option<(usize, Box<Fault>)>>,
     // The same for endings and their prints, by where it is written.
     judging_faults: BTreeMap<usize, (usize, Box<Fault>)>,
-    // The faults of each `always` and `possibly` condition, the first of each place.
+    // The faults of each `invariably` and `possibly` condition, the first of each place.
     // One is kept only if no state before it settled the condition, as when one thread goes through the states in order.
     condition_faults: [Vec<Faults>; 2],
     report: Report,
@@ -307,7 +307,7 @@ struct Findings<'a> {
     terminal: Vec<bool>,
     // The rules left open where some real state behind an abstract one might stop while it cannot tell; the mask is too coarse there.
     unsure: HashSet<usize>,
-    // The `always` and `possibly` conditions that ask what is still ahead; they are judged after the search.
+    // The `invariably` and `possibly` conditions that ask what is still ahead; they are judged after the search.
     later: [Vec<bool>; 2],
     // How many states come from `start`, which have the first numbers.
     from_start: usize,
@@ -336,18 +336,18 @@ impl<'a> Findings<'a> {
             dead_end: None,
             ending_at: vec![None; model.endings.len()],
             end_states: model.endings.iter().map(|_| None).collect(),
-            always_broken: vec![None; model.always.len()],
+            invariably_broken: vec![None; model.invariably.len()],
             possibly_at: vec![None; model.possibly.len()],
             fired: vec![None; model.schemas.len()],
             fired_instance: vec![None; model.watched.len()],
             faults: vec![None; model.rules.len()],
             judging_faults: BTreeMap::new(),
-            condition_faults: [model.always.len(), model.possibly.len()].map(|count| vec![Vec::new(); count]),
+            condition_faults: [model.invariably.len(), model.possibly.len()].map(|count| vec![Vec::new(); count]),
             report: Report::default(),
             applied: vec![None; model.schemas.len()],
             terminal: Vec::new(),
             unsure: HashSet::new(),
-            later: [&model.always, &model.possibly].map(|codes| codes.iter().map(|code| code.reads().any(|place| place >= model.variables.len())).collect()),
+            later: [&model.invariably, &model.possibly].map(|codes| codes.iter().map(|code| code.reads().any(|place| place >= model.variables.len())).collect()),
             from_start: 0,
             goals: vec![Vec::new(); model.ahead.len()],
             ends_from_start: Vec::new(),
@@ -360,14 +360,14 @@ impl<'a> Findings<'a> {
         answer.map_err(|fault| self.judging_faults.entry(fault.span.start).or_insert((at, fault))).ok()
     }
 
-    // The same for condition `i` of the `always` (0) or `possibly` (1) conditions.
+    // The same for condition `i` of the `invariably` (0) or `possibly` (1) conditions.
     fn judge_condition(&mut self, kind: usize, i: usize, at: usize, answer: Result<bool, Box<Fault>>) -> Option<bool> {
         answer.map_err(|fault| keep_fault(&mut self.condition_faults[kind][i], at, fault)).ok()
     }
 
     // Moves the faults of the conditions to the others, leaving out those after the state that settled each condition.
     fn settle_condition_faults(&mut self) {
-        for (kind, settled) in [&self.always_broken, &self.possibly_at].into_iter().enumerate() {
+        for (kind, settled) in [&self.invariably_broken, &self.possibly_at].into_iter().enumerate() {
             for (faults, settled) in self.condition_faults[kind].iter_mut().zip(settled) {
                 for (at, fault) in faults.drain(..).filter(|(at, _)| settled.is_none_or(|settled| *at < settled)) {
                     let kept = self.judging_faults.entry(fault.span.start).or_insert((at, fault.clone()));
@@ -390,9 +390,9 @@ impl Visit for Findings<'_> {
             self.unsure.extend(choices.iter().filter(|(_, sure, _)| !sure).map(|(rule, ..)| *rule));
         }
 
-        for (i, condition) in model.always.iter().enumerate() {
-            if from_start && !self.later[0][i] && self.always_broken[i].is_none() && self.judge_condition(0, i, at, condition.holds(state)) == Some(false) {
-                self.always_broken[i] = Some(at);
+        for (i, condition) in model.invariably.iter().enumerate() {
+            if from_start && !self.later[0][i] && self.invariably_broken[i].is_none() && self.judge_condition(0, i, at, condition.holds(state)) == Some(false) {
+                self.invariably_broken[i] = Some(at);
             }
         }
 
@@ -500,7 +500,7 @@ impl Visit for Findings<'_> {
             }
         }
 
-        firsts(&mut self.always_broken, later.always_broken);
+        firsts(&mut self.invariably_broken, later.invariably_broken);
         firsts(&mut self.possibly_at, later.possibly_at);
         firsts(&mut self.fired, later.fired);
         firsts(&mut self.fired_instance, later.fired_instance);
@@ -792,7 +792,7 @@ fn look_ahead(model: &Model, graph: &Graph, findings: &mut Findings, search: &Se
     }
 
     // The states go by in blocks, each shared out among the threads, and between blocks it asks whether to go on.
-    let codes = [&model.always, &model.possibly];
+    let codes = [&model.invariably, &model.possibly];
     // No more threads than the search itself uses, and none without a block of states to judge.
     let threads = threads.min(SHARDS).min(count.div_ceil(BLOCK)).max(1);
     let mut shares: Vec<Share> = (0..threads).map(|_| Share { range: 0..0, hits: codes.map(|codes| vec![None; codes.len()]), faults: Vec::new() }).collect();
@@ -813,7 +813,7 @@ fn look_ahead(model: &Model, graph: &Graph, findings: &mut Findings, search: &Se
 
     // Each share has the first state of its own; the first of all is the least.
     for share in shares {
-        for (found, hits) in [&mut findings.always_broken, &mut findings.possibly_at].into_iter().zip(share.hits) {
+        for (found, hits) in [&mut findings.invariably_broken, &mut findings.possibly_at].into_iter().zip(share.hits) {
             found.iter_mut().zip(hits).for_each(|(found, hit)| *found = match (*found, hit) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
@@ -850,7 +850,7 @@ fn look_ahead_block(shares: &mut [Share], graph: &Graph, ahead: &[Vec<bool>], co
                     }
 
                     match code.holds(&state) {
-                        // `always` is decided by a state where it does not hold, `possibly` by one where it does.
+                        // `invariably` is decided by a state where it does not hold, `possibly` by one where it does.
                         Ok(holds) if holds == (kind == 1) => share.hits[kind][i] = Some(at),
                         Ok(_) => {}
                         Err(fault) if share.faults.iter().any(|(k, c, _, known)| (*k, *c) == (kind, i) && known.span == fault.span) => {}
@@ -978,7 +978,7 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
     }
 
     // Rules and endings an assert talks about keep quiet about never firing or being unreachable; the assert decides.
-    // Names inside `always` and `possibly` conditions are the goals of `Model::ahead`.
+    // Names inside `invariably` and `possibly` conditions are the goals of `Model::ahead`.
     let (mut asserted_rules, mut asserted_endings) = (HashSet::new(), HashSet::new());
     let leaves = model.asserts.iter().flat_map(|assert| &assert.checks).filter_map(|leaf| match leaf {
         Check::Fires(schema) => Some(Goal::Fires(*schema)),
@@ -1004,7 +1004,7 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
     if graph.truncated.is_none() {
         for assert in &model.asserts {
             let holds = |leaf: &Check| match leaf {
-                Check::Always(i) => findings.always_broken[*i].is_none(),
+                Check::Invariably(i) => findings.invariably_broken[*i].is_none(),
                 Check::Possibly(i) => findings.possibly_at[*i].is_some(),
                 Check::Reaches(e) => findings.ending_at[*e].is_some(),
                 Check::Fires(s) => findings.fired[*s].is_some(),
@@ -1020,9 +1020,9 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
             let mut diagnostic = Diagnostic::error(format!("assert `{}` failed", assert.name), assert.span.clone(), "does not hold");
             for leaf in &assert.checks {
                 diagnostic = match leaf {
-                    Check::Always(i) => match findings.always_broken[*i] {
-                        Some(at) => diagnostic.note("`always` is broken").note(trace(model, &graph, at)).note(describe(at)),
-                        None => diagnostic.note("`always` holds in every state reached from `start`"),
+                    Check::Invariably(i) => match findings.invariably_broken[*i] {
+                        Some(at) => diagnostic.note("`invariably` is broken").note(trace(model, &graph, at)).note(describe(at)),
+                        None => diagnostic.note("`invariably` holds in every state reached from `start`"),
                     },
                     Check::Possibly(i) => match findings.possibly_at[*i] {
                         Some(at) => diagnostic.note("`possibly` holds").note(trace(model, &graph, at)),
@@ -1117,8 +1117,8 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
 fn judged(model: &Model, graph: &Graph, findings: &Findings) -> Vec<Judged> {
     let states = |settled: Option<usize>| settled.map_or(graph.states.len(), |at| at + 1);
     let of = |assert: &Assert, check: &Check| match check {
-        Check::Always(i) => Some(Judged { name: assert.name.clone(), always: true, condition: *i, states: states(findings.always_broken[*i]) }),
-        Check::Possibly(i) => Some(Judged { name: assert.name.clone(), always: false, condition: *i, states: states(findings.possibly_at[*i]) }),
+        Check::Invariably(i) => Some(Judged { name: assert.name.clone(), invariably: true, condition: *i, states: states(findings.invariably_broken[*i]) }),
+        Check::Possibly(i) => Some(Judged { name: assert.name.clone(), invariably: false, condition: *i, states: states(findings.possibly_at[*i]) }),
         _ => None,
     };
     model.asserts.iter().flat_map(|assert| assert.checks.iter().filter_map(move |check| of(assert, check))).collect()
@@ -1297,7 +1297,7 @@ fn change_codes(change: &Change) -> impl Iterator<Item = (&Code, bool)> {
 // The conditions of endings and asserts, and what endings print.
 fn judging(model: &Model) -> impl Iterator<Item = &Code> {
     let reports = model.endings.iter().flat_map(|e| &e.report).flat_map(change_codes).map(|(code, _)| code);
-    model.endings.iter().map(|e| &e.condition).chain(&model.always).chain(&model.possibly).chain(&model.inevitable).chain(reports)
+    model.endings.iter().map(|e| &e.condition).chain(&model.invariably).chain(&model.possibly).chain(&model.inevitable).chain(reports)
 }
 
 // Variables that nothing reads: no condition, effect amount, ending, assert or `print` looks at them.

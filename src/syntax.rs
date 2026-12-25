@@ -150,7 +150,7 @@ pub enum ExpressionKind {
     // `math.clamp(value, low, high)`.
     Clamp([usize; 3]),
     // Claims about the whole search, only in an `assert`: the condition holds in every reachable state, or in some.
-    Always(usize),
+    Invariably(usize),
     Possibly(usize),
     // Every play from the state comes to a state where the condition holds.
     Inevitably(usize),

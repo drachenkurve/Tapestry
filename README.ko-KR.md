@@ -142,8 +142,8 @@ stage 텐페니_타워 {
     }
 }
 
-assert 빚지면_가난 always(빚 == 0 || 캡 == 0);
-assert 호감_예산 always(sum(동료 x, 호감[x]) <= 4);
+assert 빚지면_가난 invariably(빚 == 0 || 캡 == 0);
+assert 호감_예산 invariably(sum(동료 x, 호감[x]) <= 4);
 assert 타워_이야기 reaches(둘_다_완료) && fires(텐페니_처형);
 
 checkpoint 부자로_시작 { 캡 = 25; stage = 텐페니_타워; }    // 추가 시작 상태, 이것도 검사합니다
@@ -178,7 +178,7 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 | 표현식 | 값 | 정수, `true`, `false`, 이름 |
 | | 연산자 | 논리, 비교, 산술, 묶음 연산자 `all`, `any`, `count`, `sum`, `min`, `max` |
 | | 함수 | `math.min`, `math.max`, `math.clamp`, 직접 선언한 함수 |
-| | 주장 | `always`, `possibly`, `inevitably`, `reaches`, `fires` |
+| | 주장 | `invariably`, `possibly`, `inevitably`, `reaches`, `fires` |
 
 블록마다 넣을 수 있는 것이 다릅니다.
 
@@ -193,7 +193,7 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 
 ### 키워드
 
-다음 단어는 예약어라서 이름으로 쓸 수 없습니다: `import`, `export`, `enum`, `const`, `clamp`, `start`, `ending`, `assert`, `checkpoint`, `rule`, `fallback`, `optional`, `limit`, `total`, `when`, `if`, `else`, `foreach`, `return`, `always`, `possibly`, `inevitably`, `reaches`, `fires`.
+다음 단어는 예약어라서 이름으로 쓸 수 없습니다: `import`, `export`, `enum`, `const`, `clamp`, `start`, `ending`, `assert`, `checkpoint`, `rule`, `fallback`, `optional`, `limit`, `total`, `when`, `if`, `else`, `foreach`, `return`, `invariably`, `possibly`, `inevitably`, `reaches`, `fires`.
 `stage`도 예약어입니다. 현재 스테이지를 뜻하는 내장 값입니다.
 fold인 `all`, `any`, `count`, `sum`, `min`, `max`와 `print`는 문법이 맞는 자리에서만 키워드라서 이름으로도 쓸 수 있습니다.
 enum 이름으로는 타입 자리에 오는 `bool`, `int`를 쓸 수 없습니다.
@@ -227,11 +227,11 @@ enum 이름으로는 타입 자리에 오는 `bool`, `int`를 쓸 수 없습니�
 | `math.min`, `math.max` | 정수, `(` 앞 | 두 정수 중 작은 값, 큰 값 |
 | `math.clamp` | 정수, `(` 앞 | `math.clamp(값, 하한, 상한)`: 두 경계 사이로 맞춘 값 |
 | `stage` | 조건, `==`나 `!=`의 어느 쪽이든 | 현재 스테이지를 스테이지 이름과 비교합니다 |
-| `always` | assert, `(` 앞 | `start`에서 도달할 수 있는 모든 상태에서 조건이 참입니다 |
+| `invariably` | assert, `(` 앞 | `start`에서 도달할 수 있는 모든 상태에서 조건이 참입니다 |
 | `possibly` | assert, `(` 앞 | `start`에서 도달할 수 있는 어떤 상태에서 조건이 참입니다 |
-| `inevitably` | assert, `(` 앞 | `start`에서 시작한 모든 플레이가 조건이 참인 상태에 닿습니다. `always`와 `possibly` 안에서는 그 상태에서 이어지는 모든 플레이가 닿습니다 |
-| `reaches` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이가 그 엔딩으로 끝납니다. `always`와 `possibly` 안에서는 그 상태에서 이어지는 플레이를 뜻합니다 |
-| `fires` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이에서 그 규칙이 발동합니다. 인자가 있으면 그 인스턴스 하나를 뜻합니다. `always`와 `possibly` 안에서는 그 상태에서 이어지는 플레이를 뜻합니다 |
+| `inevitably` | assert, `(` 앞 | `start`에서 시작한 모든 플레이가 조건이 참인 상태에 닿습니다. `invariably`와 `possibly` 안에서는 그 상태에서 이어지는 모든 플레이가 닿습니다 |
+| `reaches` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이가 그 엔딩으로 끝납니다. `invariably`와 `possibly` 안에서는 그 상태에서 이어지는 플레이를 뜻합니다 |
+| `fires` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이에서 그 규칙이 발동합니다. 인자가 있으면 그 인스턴스 하나를 뜻합니다. `invariably`와 `possibly` 안에서는 그 상태에서 이어지는 플레이를 뜻합니다 |
 | `stage` | 문장, `=` 앞 | 다른 스테이지로 옮깁니다. 뒤의 문장도 그대로 실행됩니다 |
 | `if`, `else` | 문장 | 조건에 따라 한쪽 블록만 실행합니다 |
 | `foreach` | 문장, `(T x)` 앞 | 상수마다 블록을 한 번씩 실행합니다 |
@@ -301,7 +301,7 @@ claim       = claim_and { "||" claim_and } ;
 claim_and   = claim_not { "&&" claim_not } ;
 claim_not   = "!" claim_not
             | "(" claim ")"
-            | ( "always" | "possibly" | "inevitably" ) "(" expression ")"
+            | ( "invariably" | "possibly" | "inevitably" ) "(" expression ")"
             | target ;
 target      = "reaches" "(" path ")"
             | "fires" "(" path [ "(" expression { "," expression } ")" ] ")" ;    (* 인자는 상수만 *)
@@ -404,15 +404,15 @@ ending `둘_다_완료` prints:
 `reaches`와 `fires`는 플레이 도중에 아직 가능한 것도 물을 수 있습니다. 엔딩 `평화`와 마지막 스테이지 `결말`이 있는 이야기의 예시입니다.
 
 ```
-assert 처형만_막는다 always(텐페니_사망 || stage == 결말 || reaches(평화));    // 다른 이유로는 엔딩이 막히지 않음
-assert 놓칠_수_있다 possibly(!reaches(평화));                               // 엔딩이 막히는 일이 있음
+assert 처형만_막는다 invariably(텐페니_사망 || stage == 결말 || reaches(평화));    // 다른 이유로는 엔딩이 막히지 않음
+assert 놓칠_수_있다 possibly(!reaches(평화));                                   // 엔딩이 막히는 일이 있음
 ```
 
-주장 하나만 쓰면 시작 상태에 대한 말이고, `always` 안에 쓰면 가는 길의 모든 상태에 대한 말입니다.
+주장 하나만 쓰면 시작 상태에 대한 말이고, `invariably` 안에 쓰면 가는 길의 모든 상태에 대한 말입니다.
 
 ```
-assert 가능 reaches(평화);                 // 시작에서 평화에 닿는 플레이가 있음
-assert 안_막힘 always(reaches(평화));      // 어느 상태에서든 아직 평화에 닿을 수 있음
+assert 가능 reaches(평화);                     // 시작에서 평화에 닿는 플레이가 있음
+assert 안_막힘 invariably(reaches(평화));      // 어느 상태에서든 아직 평화에 닿을 수 있음
 ```
 
 첫 번째가 실패하면 재현 경로가 엔딩을 막은 선택에서 끝납니다. 플레이가 다른 엔딩으로 끝난 상태에서는 `reaches(평화)`가 거짓입니다.
@@ -421,15 +421,15 @@ assert 안_막힘 always(reaches(평화));      // 어느 상태에서든 아직
 
 | | 가는 길의 모든 상태에서 | 가는 길의 어떤 상태에서 |
 | --- | --- | --- |
-| 모든 플레이 | `always(c)` | `inevitably(c)` |
+| 모든 플레이 | `invariably(c)` | `inevitably(c)` |
 | 어떤 플레이 | | `possibly(c)` |
 
 `inevitably(c)`는 `c`가 참이 되기 전에 끝나거나 영원히 돌 수 있는 플레이가 있으면 실패합니다. 재현 경로가 그 플레이입니다.
-`always(reaches(평화))`는 평화에 아직 닿을 수 있다는 뜻일 뿐입니다. 그 선택을 끝내 하지 않는 플레이까지 반드시 닿는지는 `inevitably(...)`로만 물을 수 있습니다.
-`always` 안에 쓰면 모든 상태에서 묻기 때문에, "빚을 지면 반드시 갚는다"는 이렇게 씁니다.
+`invariably(reaches(평화))`는 평화에 아직 닿을 수 있다는 뜻일 뿐입니다. 그 선택을 끝내 하지 않는 플레이까지 반드시 닿는지는 `inevitably(...)`로만 물을 수 있습니다.
+`invariably` 안에 쓰면 모든 상태에서 묻기 때문에, "빚을 지면 반드시 갚는다"는 이렇게 씁니다.
 
 ```
-assert 빚은_갚는다 always(!빚짐 || inevitably(빚_갚음));
+assert 빚은_갚는다 invariably(!빚짐 || inevitably(빚_갚음));
 ```
 
 assert의 주장은 저마다 자기 플레이에 대해 말합니다: `reaches(둘_다_완료) && fires(텐페니_처형)`은 한 플레이가 엔딩에 닿고 다른 플레이가 규칙을 발동하면 성립합니다.

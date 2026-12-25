@@ -33,7 +33,7 @@ const TYPE_WORDS: [&str; 4] = ["bool", "int", "clamp", "const"];
 // `stage` is reserved too, as the current stage, and the folds and `print` are keywords only where their grammar fits.
 const RESERVED: [&str; 24] = [
     "import", "export", "enum", "const", "clamp", "start", "ending", "assert", "checkpoint", "rule", "fallback", "optional", "limit", "total", "when", "if", "else", "foreach", "return",
-    "always", "possibly", "inevitably", "reaches", "fires",
+    "invariably", "possibly", "inevitably", "reaches", "fires",
 ];
 
 const DECLARATION_WORDS: [&str; 11] = ["import", "enum", "bool", "int", "clamp", "const", "start", "stage", "ending", "assert", "checkpoint"];
@@ -45,7 +45,7 @@ const BRACKETS: [(&str, Brackets, &str); 2] = [("[", Brackets::Square, "]"), ("(
 const FOLDS: [(&str, Fold); 6] = [("all", Fold::All), ("any", Fold::Any), ("count", Fold::Count), ("sum", Fold::Sum), ("min", Fold::Min), ("max", Fold::Max)];
 
 const CLAIMS: [(&str, Function); 5] = [
-    ("always", Function::Always),
+    ("invariably", Function::Invariably),
     ("possibly", Function::Possibly),
     ("inevitably", Function::Inevitably),
     ("reaches", Function::Reaches),
@@ -65,7 +65,7 @@ const ASSIGNMENTS: [(&str, Option<Arithmetic>); 6] = [
 #[derive(Clone, Copy, PartialEq)]
 enum Claims {
     None,
-    // Inside `always` and `possibly`, about the state: `reaches`, `fires` and `inevitably`.
+    // Inside `invariably` and `possibly`, about the state: `reaches`, `fires` and `inevitably`.
     Ahead,
     // Inside `inevitably`: a condition and no claim.
     Plain,
@@ -120,7 +120,7 @@ enum Function {
     Min,
     Max,
     Clamp,
-    Always,
+    Invariably,
     Possibly,
     Inevitably,
     Reaches,
@@ -601,9 +601,9 @@ impl Parser<'_> {
                 ItemKind::Ending(name, condition, statements)
             }
             "assert" => {
-                // `assert always(...)`: without this, the claim would be read as the name.
+                // `assert invariably(...)`: without this, the claim would be read as the name.
                 if self.is_symbol_at(1, "(") && CLAIMS.iter().any(|(word, _)| self.is_word_at(0, word)) {
-                    return Err(self.unexpected("a name for the assert").note("for example `assert solvent always(caps > 0);`"));
+                    return Err(self.unexpected("a name for the assert").note("for example `assert solvent invariably(caps > 0);`"));
                 }
 
                 let name = self.name()?;
@@ -1071,7 +1071,7 @@ impl Parser<'_> {
             } else if let Some(function) = self.built_in()? {
                 self.expect_symbol("(")?;
                 let claims = self.claims;
-                if matches!(function, Function::Always | Function::Possibly) {
+                if matches!(function, Function::Invariably | Function::Possibly) {
                     self.claims = Claims::Ahead;
                 } else if function == Function::Inevitably {
                     self.claims = Claims::Plain;
@@ -1098,7 +1098,7 @@ impl Parser<'_> {
                     (Claims::None, Function::Reaches | Function::Fires) => format!("`{word}` stands only in an `assert`"),
                     _ => format!("`{word}` stands only in an `assert`, around a condition"),
                 };
-                return Err(Diagnostic::error(message, span, "a claim").note("for example `assert escape_stays_open always(reaches(escape));`"));
+                return Err(Diagnostic::error(message, span, "a claim").note("for example `assert escape_stays_open invariably(reaches(escape));`"));
             }
 
             if [STAGE, "true", "false"].iter().any(|word| self.is_word_at(0, word)) {
@@ -1176,7 +1176,7 @@ impl Parser<'_> {
         }
 
         Ok(match (function, &inside.kind) {
-            (Function::Always, _) => ExpressionKind::Always(argument),
+            (Function::Invariably, _) => ExpressionKind::Invariably(argument),
             (Function::Possibly, _) => ExpressionKind::Possibly(argument),
             (Function::Inevitably, _) => ExpressionKind::Inevitably(argument),
             (Function::Reaches, ExpressionKind::Name(reference)) => ExpressionKind::Reaches(reference.clone()),

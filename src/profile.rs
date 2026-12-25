@@ -11,10 +11,10 @@ const SAMPLE: usize = 2048;
 // How many rules and asserts to list.
 const LISTED: usize = 10;
 
-// An assert condition: where it is among the `always` or `possibly` ones, and how many states had it worked out.
+// An assert condition: where it is among the `invariably` or `possibly` ones, and how many states had it worked out.
 pub struct Judged {
     pub name: String,
-    pub always: bool,
+    pub invariably: bool,
     pub condition: usize,
     pub states: usize,
 }
@@ -114,8 +114,8 @@ pub fn describe(model: &Model, search: &Search, graph: &Graph, kept: (usize, usi
     // What a condition asks to be ahead stands behind the variables.
     let mut states = states;
     states.iter_mut().for_each(|state| state.resize(state.len() + model.ahead.len(), 0));
-    for Judged { name, always, condition, states: seen } in judged {
-        let code = if *always { &model.always[*condition] } else { &model.possibly[*condition] };
+    for Judged { name, invariably, condition, states: seen } in judged {
+        let code = if *invariably { &model.invariably[*condition] } else { &model.possibly[*condition] };
         let started = Instant::now();
         states.iter().for_each(|state| {
             black_box(code.holds(state).is_ok());

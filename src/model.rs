@@ -384,8 +384,8 @@ pub struct Model {
     pub rules: Vec<Rule>,
     pub endings: Vec<Ending>,
     pub asserts: Vec<Assert>,
-    // Conditions under `always(...)` and `possibly(...)`, indexed by Check.
-    pub always: Vec<Code>,
+    // Conditions under `invariably(...)` and `possibly(...)`, indexed by Check.
+    pub invariably: Vec<Code>,
     pub possibly: Vec<Code>,
     // Conditions under `inevitably(...)`, by `Goal::Inevitably`.
     pub inevitable: Vec<Code>,
@@ -410,7 +410,7 @@ pub enum Goal {
 // One step of a grounded `assert`: a claim about the search results, or what joins the claims before it.
 #[derive(Debug, Clone)]
 pub enum Check {
-    Always(usize),
+    Invariably(usize),
     Possibly(usize),
     Reaches(usize),
     // Some instance of a rule fires, or the one watched instance does.

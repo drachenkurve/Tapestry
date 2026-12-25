@@ -22,11 +22,11 @@ const UNKNOWN: u32 = u32::MAX;
 // How many instances without a value an error names.
 const MISSING_SHOWN: usize = 5;
 
-// Grounded asserts plus the state conditions their `always` and `possibly` refer to.
+// Grounded asserts plus the state conditions their `invariably` and `possibly` refer to.
 #[derive(Default)]
 struct Assertions {
     asserts: Vec<Assert>,
-    always: Vec<Code>,
+    invariably: Vec<Code>,
     possibly: Vec<Code>,
     // The rule instances that `fires` names.
     watched: Vec<usize>,
@@ -489,7 +489,7 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
         rules,
         endings,
         asserts: assertions.asserts,
-        always: assertions.always,
+        invariably: assertions.invariably,
         possibly: assertions.possibly,
         ahead: g.ahead,
         inevitable: g.inevitable,
@@ -1345,7 +1345,7 @@ impl<'a> Grounder<'a> {
 
                     gives
                 }
-                ExpressionKind::Always(_) | ExpressionKind::Possibly(_) | ExpressionKind::Inevitably(_) | ExpressionKind::Reaches(_) | ExpressionKind::Fires(_) => ValueKind::Bool,
+                ExpressionKind::Invariably(_) | ExpressionKind::Possibly(_) | ExpressionKind::Inevitably(_) | ExpressionKind::Reaches(_) | ExpressionKind::Fires(_) => ValueKind::Bool,
             };
 
             if let Some(wanted) = wanted
@@ -1807,7 +1807,7 @@ impl<'a> Grounder<'a> {
                 let place = self.variables.len() + self.inevitably(*condition, &bindings);
                 tasks.push(Task::Emit(Op::TestVariable(place as u32, Operator::Equal, 1)));
             }
-            ExpressionKind::Always(_) | ExpressionKind::Possibly(_) => self.errors.push(not_a_claim(&tree.expressions[expression].span)),
+            ExpressionKind::Invariably(_) | ExpressionKind::Possibly(_) => self.errors.push(not_a_claim(&tree.expressions[expression].span)),
             _ => {
                 let error = self.wrong_type(ValueKind::Int, ValueKind::Bool, expression);
                 self.errors.push(if operand { binds_first(error) } else { error });
@@ -1973,9 +1973,9 @@ impl<'a> Grounder<'a> {
             };
 
             let (after, inside): (Check, &[usize]) = match &claim.kind {
-                ExpressionKind::Always(condition) => {
-                    out.always.push(self.condition(*condition, &Bindings::default()));
-                    (Check::Always(out.always.len() - 1), &[])
+                ExpressionKind::Invariably(condition) => {
+                    out.invariably.push(self.condition(*condition, &Bindings::default()));
+                    (Check::Invariably(out.invariably.len() - 1), &[])
                 }
                 ExpressionKind::Possibly(condition) => {
                     out.possibly.push(self.condition(*condition, &Bindings::default()));
@@ -2504,7 +2504,7 @@ fn binds_first(error: Diagnostic) -> Diagnostic {
 
 fn not_a_claim(span: &Span) -> Diagnostic {
     Diagnostic::error("an `assert` is made of claims about the story", span.clone(), "not a claim")
-        .note("claims are `always(...)`, `possibly(...)`, `inevitably(...)`, `reaches(...)` and `fires(...)`, joined by `!`, `&&` and `||`; a condition stands inside `always` or `possibly`")
+        .note("claims are `invariably(...)`, `possibly(...)`, `inevitably(...)`, `reaches(...)` and `fires(...)`, joined by `!`, `&&` and `||`; a condition stands inside `invariably` or `possibly`")
 }
 
 // The steps of one expression while they are put together.
