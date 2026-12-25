@@ -717,7 +717,7 @@ fn a_const_with_an_index_is_a_table() {
     }
 
     let block = story("").replace("{ 캡 -= 값[여기]; }", "{ const int 틀림[상점] = 1; 캡 -= 값[여기]; }");
-    assert_eq!(messages(&block), ["a `const` in a block takes no index"]);
+    assert_eq!(messages(&block), ["a value in a block takes no index"]);
 }
 
 #[test]
@@ -2488,7 +2488,7 @@ fn endings_print_ranges_and_rules_print_in_traces() {
     assert!(output.contains("> 캡 3\n") && output.ends_with("ending `끝`\n캡 3 {둘} 6, 폭스, true\n도그미트\n폭스\n"), "{output}");
 
     for change in ["캡 = 1;", "stage = 메가톤;"] {
-        assert_eq!(messages(&source.replace("print(\"부자\");", change))[0], "an ending cannot change anything");
+        assert_eq!(messages(&source.replace("print(\"부자\");", change))[0], "an ending cannot change the story");
     }
 
     // What is only printed is still searched as if it were not there, and does not count as unread.
@@ -2783,4 +2783,22 @@ fn math_has_the_integer_functions() {
     assert!(story("math.divide_and_round_up(3, 캡) == 0")[0].starts_with("division by zero"));
     assert_eq!(story("math.wrap(1, 5, 2) == 1"), ["`math.wrap` has its low bound above its high bound"]);
     assert_eq!(story("math.sign(1, 2) == 1"), ["this function takes 1 argument(s), got 2"]);
+}
+
+// A value of a block written without `const` can change in the statements after it, in a rule, a checkpoint and an ending.
+#[test]
+fn a_value_of_a_block_can_change() {
+    let source = "enum 동료 { 도그미트, 포크스 } int[0, 20] 캡 = 0; bool 떠남[동료] = false; start 메가톤;
+        stage 메가톤 { rule 세기 limit(1) { int 합 = 1; foreach (동료 x) { if (!떠남[x]) { 합 += 2; } } 합 *= 2; 캡 = 합; } }
+        ending 끝 when(캡 == 10) { int 보임 = 캡; 보임 -= 1; print($\"{보임}\"); }
+        ending 그_외;";
+    let (diagnostics, summary) = run(source);
+    assert!(diagnostics.iter().all(|d| d.level != Level::Error || d.message.contains("unreachable")), "{diagnostics:?}");
+    let summary = summary.unwrap();
+    assert_eq!(summary.reached, ["끝"]);
+    assert_eq!(summary.prints, [vec!["9".to_string()]]);
+    // Both places that change it are named.
+    assert_eq!(messages(&source.replace("int 합 = 1;", "const int 합 = 1;")), ["`합` is a const and cannot be changed", "`합` is a const and cannot be changed"]);
+    assert_eq!(messages(&source.replace("int 합 = 1;", "int[0, 9] 합 = 1;")), ["a value in a block has no range"]);
+    assert_eq!(messages(&source.replace("합 *= 2;", "합 = true;")), ["`true` is a bool, not an int"]);
 }

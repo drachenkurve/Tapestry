@@ -49,8 +49,8 @@ enum Bound<'a> {
     Constant(usize),
     // The argument of an `int` parameter or the value of a const in a function, with the names in scope where it is written.
     Written(usize, ValueKind, Bindings<'a>),
-    // A place after the variables.
-    Local(usize, ValueKind),
+    // A place after the variables, and whether statements may change it.
+    Local(usize, ValueKind, bool),
     // A value of this type that only a call gives.
     Unknown(ValueKind),
 }
@@ -930,7 +930,7 @@ impl<'a> Grounder<'a> {
             let bound = match node.bound {
                 Bound::Constant(constant) => (0, constant, None, 0),
                 Bound::Written(expression, kind, _) => (1, expression, Some(kind), within),
-                Bound::Local(place, kind) => (2, place, Some(kind), 0),
+                Bound::Local(place, kind, _) => (2, place, Some(kind), 0),
                 Bound::Unknown(kind) => (3, 0, Some(kind), 0),
             };
             let next = self.shape_numbers.len() + 1;
@@ -1079,7 +1079,7 @@ impl<'a> Grounder<'a> {
                     Found::Constant(c.enumeration, c.position)
                 }
                 Bound::Written(value, kind, around) => Found::Written(*value, *kind, around.clone()),
-                Bound::Local(place, kind) => Found::Variable(*place, *kind),
+                Bound::Local(place, kind, _) => Found::Variable(*place, *kind),
                 Bound::Unknown(kind) => Found::Unknown(*kind),
             });
         }
@@ -2241,13 +2241,21 @@ impl<'a> Grounder<'a> {
                     out.push(Change::Keep(place, code));
                 }
 
-                left.push(Step::Block(rest, bindings.with(&name.text, Bound::Local(place, kind)), locals + 1));
+                left.push(Step::Block(rest, bindings.with(&name.text, Bound::Local(place, kind, declaration.changes)), locals + 1));
                 continue;
             }
 
             left.push(Step::Block(rest, bindings.clone(), locals));
+            // A value of the block can change; only the story cannot.
+            if let Statement::Assign(reference, arithmetic, value, span) = statement
+                && let Some(&Bound::Local(place, kind, true)) = reference.path.alone().and_then(|name| bindings.get(name)).filter(|_| reference.brackets == Brackets::None)
+            {
+                out.extend(self.change_local((place, kind), *arithmetic, *value, span, &bindings));
+                continue;
+            }
+
             if only_looks && let Statement::Move(Path { name: Name { span, .. }, .. }) | Statement::Assign(.., span) = statement {
-                self.errors.push(Diagnostic::error("an ending cannot change anything", span.clone(), "a change").note("its block only prints: use `print`, `if`, `foreach` and `const`"));
+                self.errors.push(Diagnostic::error("an ending cannot change the story", span.clone(), "a change").note("its block only prints and works out values of its own: use `print`, `if`, `foreach` and values of the block"));
                 continue;
             }
 
@@ -2281,6 +2289,32 @@ impl<'a> Grounder<'a> {
         out
     }
 
+    // `x = value` or `x += n` for a value of the block, kept in its place after the variables.
+    fn change_local(&mut self, (place, kind): (usize, ValueKind), arithmetic: Option<Arithmetic>, value: usize, span: &'a Span, bindings: &Bindings<'a>) -> Option<Change> {
+        let code = match arithmetic {
+            None => self.typed(value, kind, bindings),
+            Some(_) if kind != ValueKind::Int => {
+                let n = self.name_of(value).map_or("it", |name| name.path.name.text.as_str()).to_string();
+                self.errors.push(Diagnostic::error(format!("`+=` and the like take an int, and this value is {}", self.describe(kind)), span.clone(), "not an int").note(format!("write `{n} = ...;`")));
+                None
+            }
+            Some(arithmetic) => {
+                let tasks = vec![Task::Begin, Task::Emit(Op::Add(1, place as u32)), Task::Begin, Task::Number(value, bindings.clone(), 1), Task::Combine(arithmetic, span, false), Task::Join(1)];
+                Some(self.code(span, tasks))
+            }
+        };
+
+        let code = code?;
+        // Any 64-bit number, if it can fail; it only grows, so what was read before keeps a bound that holds.
+        let largest = self.largest(&code.steps).unwrap_or(1 << 63);
+        let local = place - self.variables.len();
+        if let Some(bound) = self.locals.get_mut(local) {
+            *bound = (*bound).max(largest);
+        }
+
+        Some(Change::Keep(place, code))
+    }
+
     // `x = value` for any variable, `x += n` and the like for an int.
     // With an index that follows the state, the one variable it names then is changed.
     fn assign(&mut self, reference: &'a Reference, arithmetic: Option<Arithmetic>, value: usize, span: &Span, bindings: &Bindings<'a>, out: &mut Vec<Change>) {
@@ -2305,7 +2339,7 @@ impl<'a> Grounder<'a> {
         };
 
         let fixed = match (reference.path.alone().and_then(|name| bindings.get(name)), first) {
-            (Some(Bound::Local(..)), _) | (None, Found::Definition(_, Definition::Const(_), ..)) => Some("const"),
+            (Some(Bound::Local(.., false)), _) | (None, Found::Definition(_, Definition::Const(_), ..)) => Some("const"),
             (None, Found::Definition(..)) => Some("function"),
             (Some(_), _) => Some("parameter"),
             (None, Found::Constant(..)) => Some("constant"),

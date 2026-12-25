@@ -696,7 +696,7 @@ impl Parser<'_> {
         let (body, entries) = self.initializer(&name, !indices.is_empty(), &example)?;
         let whole = self.tree.expressions[body].span.start..self.previous_end();
         self.semicolon()?;
-        Ok(ConstDeclaration { name, type_name, indices, body, entries, whole })
+        Ok(ConstDeclaration { name, type_name, indices, body, entries, whole, changes: false })
     }
 
     // `{ [도그미트] = 2, [포크스] = 0 }`: a value for each instance, at least one.
@@ -913,12 +913,20 @@ impl Parser<'_> {
             return Ok(Statement::Print(pieces));
         }
 
-        if self.eat_keyword("const") {
-            let declaration = self.constant()?;
+        if self.is_word_at(0, "int") && self.is_symbol_at(1, "[") {
+            let note = "write `int name = ...;`: only a variable of the story is kept in a range";
+            return Err(Diagnostic::error("a value in a block has no range", self.span(), "here").note(note));
+        }
+
+        // `int 합 = 0;`: a value of the block that the statements after it can change.
+        let changes = self.is_local_at();
+        if changes || self.eat_keyword("const") {
+            let mut declaration = self.constant()?;
             if !declaration.indices.is_empty() {
-                return Err(Diagnostic::error("a `const` in a block takes no index", declaration.name.span, "here").note("declare the table outside the stages"));
+                return Err(Diagnostic::error("a value in a block takes no index", declaration.name.span, "here").note("declare the table outside the stages"));
             }
 
+            declaration.changes = changes;
             return Ok(Statement::Local(declaration));
         }
 
@@ -962,6 +970,25 @@ impl Parser<'_> {
         let span = start..self.previous_end();
         self.semicolon()?;
         Ok(Statement::Assign(target, arithmetic, value, span))
+    }
+
+    // Whether a value of a block is declared here: a type, then a name.
+    fn is_local_at(&self) -> bool {
+        if self.is_word_at(0, "bool") || self.is_word_at(0, "int") {
+            return self.is_name_at(1);
+        }
+
+        // A statement that starts with a keyword is that statement.
+        if RESERVED.iter().chain(&[STAGE]).any(|word| self.is_word_at(0, word)) {
+            return false;
+        }
+
+        let mut n = 0;
+        while self.is_name_at(n) && self.is_symbol_at(n + 1, ".") {
+            n += 2;
+        }
+
+        self.is_name_at(n) && self.is_name_at(n + 1)
     }
 
     // `"text"` or `$"text {expression} text"`.

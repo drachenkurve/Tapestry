@@ -287,6 +287,8 @@ pub struct ConstDeclaration {
     pub entries: Vec<Entry>,
     // From its first value to the end of the last.
     pub whole: Span,
+    // A value of a block written without `const`, which statements after it can change.
+    pub changes: bool,
 }
 
 // `bool 친함(동료 x) { return 호감[x] >= 2; }`: worked out at every call.
