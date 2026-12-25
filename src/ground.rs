@@ -2015,20 +2015,12 @@ impl<'a> Grounder<'a> {
     fn goal(&mut self, claim: &'a ExpressionKind, bindings: &Bindings<'a>) -> Goal {
         if let ExpressionKind::Reaches(reference) = claim {
             let symbol = self.known(self.names.find(&reference.path, &[Space::Ending], "ending"));
-            if !reference.arguments.is_empty() {
-                self.errors.push(Diagnostic::error("an ending takes no arguments", reference.span.clone(), "drop the arguments"));
-            }
-
             return Goal::Ending(symbol.and_then(|symbol| self.ending_index.get(&symbol)).copied().unwrap_or(0));
         }
 
         let ExpressionKind::Fires(reference) = claim else {
             unreachable!("only these two name a goal");
         };
-
-        if reference.brackets == Brackets::Square {
-            self.errors.push(Diagnostic::error("an instance of a rule is written with `( )`", reference.span.clone(), "not `[ ]`"));
-        }
 
         let schema = self.schema(reference);
         // With arguments it is about that one instance.

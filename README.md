@@ -258,8 +258,8 @@ type        = "bool" | "int" | path ;
 indices     = "[" path { "," path } "]" ;
 initial     = expression | "{" entry { "," entry } [ "," ] "}" ;    (* the second only after indices *)
 entry       = "[" path { "," path } "]" "=" expression ;
-parameters  = "(" parameter { "," parameter } ")" ;
-parameter   = type name ;    (* only a function takes "bool" or "int" *)
+parameters  = "(" path name { "," path name } ")" ;    (* a rule goes through the constants of enums *)
+parameter   = type name ;
 rule        = [ "fallback" ] "rule" name [ parameters ]
               [ "limit" "(" expression ")" ] [ "total" "(" expression ")" ] [ "when" "(" expression ")" ] block
             | [ "fallback" ] "optional" "rule" name [ parameters ] [ "when" "(" expression ")" ] block ;
@@ -290,7 +290,7 @@ operand     = integer
             | fold "(" path name "," expression ")"
             | "math" "." ( "min" | "max" ) "(" expression "," expression ")"
             | "math" "." "clamp" "(" expression "," expression "," expression ")"
-            | ( "reaches" | "fires" ) "(" reference ")"    (* only in a claim, also inside its condition *)
+            | target    (* only in a claim, also inside its condition *)
             | "inevitably" "(" expression ")" ;            (* only in a claim; no claim inside it *)
 reference   = path [ "[" expression { "," expression } "]" | "(" [ expression { "," expression } ] ")" ] ;
 variable    = path [ "[" expression { "," expression } "]" ] ;
@@ -301,7 +301,9 @@ claim_and   = claim_not { "&&" claim_not } ;
 claim_not   = "!" claim_not
             | "(" claim ")"
             | ( "always" | "possibly" | "inevitably" ) "(" expression ")"
-            | ( "reaches" | "fires" ) "(" reference ")" ;
+            | target ;
+target      = "reaches" "(" path ")"
+            | "fires" "(" path [ "(" expression { "," expression } ")" ] ")" ;    (* constants only *)
 ```
 
 ### Values and types
@@ -341,6 +343,7 @@ From tightest to loosest; `( )` groups any of them.
 - A function is worked out at every call. It is called with `( )`, also without parameters.
 - It gives a `bool`, an `int` or a constant of an enum, by the type in front of its name.
 - It cannot change the state, print or call itself, and every way through it has to reach a `return`.
+  An `if` counts when both of its blocks do; a `foreach` counts when its block does, since every enum has a constant.
 - A function takes enums, `int`s and `bool`s; a rule takes only enums, with one choice for each constant.
 - A parameter or a `const` in a block cannot be changed. It may hide a variable outside, but not a parameter or `const` around it.
 

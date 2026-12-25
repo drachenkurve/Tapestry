@@ -258,8 +258,8 @@ type        = "bool" | "int" | path ;
 indices     = "[" path { "," path } "]" ;
 initial     = expression | "{" entry { "," entry } [ "," ] "}" ;    (* 두 번째는 indices 뒤에만 *)
 entry       = "[" path { "," path } "]" "=" expression ;
-parameters  = "(" parameter { "," parameter } ")" ;
-parameter   = type name ;    (* "bool"과 "int"는 함수에만 *)
+parameters  = "(" path name { "," path name } ")" ;    (* 규칙은 enum의 상수를 하나씩 돕니다 *)
+parameter   = type name ;
 rule        = [ "fallback" ] "rule" name [ parameters ]
               [ "limit" "(" expression ")" ] [ "total" "(" expression ")" ] [ "when" "(" expression ")" ] block
             | [ "fallback" ] "optional" "rule" name [ parameters ] [ "when" "(" expression ")" ] block ;
@@ -290,7 +290,7 @@ operand     = integer
             | fold "(" path name "," expression ")"
             | "math" "." ( "min" | "max" ) "(" expression "," expression ")"
             | "math" "." "clamp" "(" expression "," expression "," expression ")"
-            | ( "reaches" | "fires" ) "(" reference ")"    (* 주장 안에서만, 그 조건 안에서도 *)
+            | target    (* 주장 안에서만, 그 조건 안에서도 *)
             | "inevitably" "(" expression ")" ;            (* 주장 안에서만, 안에는 주장을 넣을 수 없음 *)
 reference   = path [ "[" expression { "," expression } "]" | "(" [ expression { "," expression } ] ")" ] ;
 variable    = path [ "[" expression { "," expression } "]" ] ;
@@ -301,7 +301,9 @@ claim_and   = claim_not { "&&" claim_not } ;
 claim_not   = "!" claim_not
             | "(" claim ")"
             | ( "always" | "possibly" | "inevitably" ) "(" expression ")"
-            | ( "reaches" | "fires" ) "(" reference ")" ;
+            | target ;
+target      = "reaches" "(" path ")"
+            | "fires" "(" path [ "(" expression { "," expression } ")" ] ")" ;    (* 인자는 상수만 *)
 ```
 
 ### 값과 타입
@@ -341,6 +343,7 @@ claim_not   = "!" claim_not
 - 함수는 부를 때마다 계산합니다. 파라미터가 없어도 `( )`로 부릅니다.
 - 함수는 이름 앞의 타입에 따라 `bool`, `int`, enum의 상수 중 하나를 돌려줍니다.
 - 함수는 상태를 바꾸거나 출력하거나 자기 자신을 부를 수 없고, 어느 길로 가도 `return`에 닿아야 합니다.
+  `if`는 두 블록이 모두 닿을 때, `foreach`는 블록이 닿을 때 닿은 것으로 칩니다. 모든 enum에는 상수가 있기 때문입니다.
 - 함수의 파라미터는 enum, `int`, `bool`이고, 규칙의 파라미터는 enum뿐입니다. 규칙은 상수마다 선택지가 하나씩 생깁니다.
 - 파라미터와 블록 안의 `const`는 바꿀 수 없습니다. 바깥의 변수는 가릴 수 있지만, 자신을 둘러싼 파라미터나 `const`와는 이름이 달라야 합니다.
 

@@ -393,12 +393,21 @@ impl Parser<'_> {
         Ok(Parameter { type_name, name: self.value_name()? })
     }
 
+    // `동료 x`: a parameter that goes through the constants of an enum, of a rule, a `foreach` or a fold.
+    fn enum_parameter(&mut self) -> Result<Parameter, Diagnostic> {
+        if ["int", "bool"].iter().any(|word| self.is_word_at(0, word)) {
+            return Err(Diagnostic::error("only a function takes a `bool` or an `int` parameter", self.span(), "not an enum").note("name an enum: it goes through each of its constants"));
+        }
+
+        Ok(Parameter { type_name: TypeName::Enum(self.path()?), name: self.value_name()? })
+    }
+
     // `word(T x)` after `is_keyword(word)` was checked.
     // `all(T x,`: the body follows, up to the `)`.
     fn fold_binder(&mut self, word: &str) -> Result<Parameter, Diagnostic> {
         self.keyword();
         self.advance();
-        let parameter = self.parameter()?;
+        let parameter = self.enum_parameter()?;
         if self.is_symbol(")") {
             let note = format!("write `{word}(T {}, body)`", parameter.name.text);
             return Err(Diagnostic::error("the body of a fold goes inside its brackets", self.span(), "expected `,`").note(note));
@@ -411,14 +420,14 @@ impl Parser<'_> {
     fn binder(&mut self) -> Result<Parameter, Diagnostic> {
         self.keyword();
         self.advance();
-        let parameter = self.parameter()?;
+        let parameter = self.enum_parameter()?;
         self.expect_symbol(")")?;
         Ok(parameter)
     }
 
     fn optional_parameters(&mut self) -> Result<Vec<Parameter>, Diagnostic> {
         if self.eat_symbol("(") {
-            return self.list(")", Self::parameter);
+            return self.list(")", Self::enum_parameter);
         }
 
         Ok(Vec::new())
@@ -629,6 +638,8 @@ impl Parser<'_> {
             returns.push(match statement {
                 Statement::Return(..) => true,
                 Statement::If(_, then, otherwise) => any(then, &returns) && any(otherwise, &returns),
+                // Every enum has a constant, so the block runs at least once.
+                Statement::Foreach(_, block) => any(block, &returns),
                 _ => false,
             });
         }
@@ -1140,10 +1151,16 @@ impl Parser<'_> {
         };
 
         let inside = &self.tree.expressions[argument];
-        if let (Function::Reaches | Function::Fires, ExpressionKind::Name(Reference { arguments, brackets: Brackets::Round, .. })) = (function, &inside.kind)
-            && arguments.is_empty()
-        {
-            return Err(Diagnostic::error("empty `( )` belongs to a function", inside.span.clone(), "drop the `( )`"));
+        if let ExpressionKind::Name(Reference { arguments, brackets, .. }) = &inside.kind {
+            let wrong = match (function, brackets) {
+                (Function::Reaches, Brackets::Round | Brackets::Square) => Some(("an ending takes no arguments", "drop the brackets")),
+                (Function::Fires, Brackets::Square) => Some(("an instance of a rule is written with `( )`", "not `[ ]`")),
+                (Function::Fires, Brackets::Round) if arguments.is_empty() => Some(("empty `( )` belongs to a function", "drop the `( )`")),
+                _ => None,
+            };
+            if let Some((message, label)) = wrong {
+                return Err(Diagnostic::error(message, inside.span.clone(), label));
+            }
         }
 
         Ok(match (function, &inside.kind) {

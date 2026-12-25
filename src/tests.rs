@@ -2700,3 +2700,14 @@ fn a_fallback_rule_can_be_optional() {
     assert_eq!(messages(&source.replace("fallback optional rule", "optional fallback rule")), ["`fallback` stands before `optional`"]);
     assert_eq!(messages(&source.replace("rule 제안 {", "rule 제안 limit(1) {")), ["an `optional rule` is decided once and takes no `limit`"]);
 }
+
+// What a claim names is checked as it is read, and a `foreach` whose block returns is a return: every enum has a constant.
+#[test]
+fn claim_targets_and_foreach_returns() {
+    let story = |more: &str| messages(&format!("enum 동료 {{ 도그미트 }} bool 떠남 = false; start 메가톤; stage 메가톤 {{ rule 이별(동료 x) when(!떠남) {{ 떠남 = true; }} }} ending 끝 when(떠남); {more}"));
+    assert_eq!(story("assert 가 reaches(끝[도그미트]);"), ["an ending takes no arguments"]);
+    assert_eq!(story("assert 가 reaches(끝(도그미트));"), ["an ending takes no arguments"]);
+    assert_eq!(story("assert 가 fires(이별[도그미트]);"), ["an instance of a rule is written with `( )`"]);
+    assert_eq!(story("int 첫째() { foreach (동료 x) { return 1; } } assert 가 always(첫째() == 1);"), Vec::<String>::new());
+    assert_eq!(story("int 첫째() { foreach (동료 x) { if (떠남) { return 1; } } } assert 가 always(첫째() == 1);"), ["function `첫째` can end without a `return`"]);
+}
