@@ -2649,7 +2649,7 @@ fn an_ending_does_not_win_over_itself() {
 fn a_fold_has_its_body_in_its_brackets() {
     assert_eq!(verdict("sum(상점 x, 값[x] + 1) == 17"), Ok(true));
     assert_eq!(verdict("sum(상점 x, 값[x]) + 1 == 15"), Ok(true));
-    assert_eq!(verdict("sum(상점 x) 값[x] == 14").unwrap_err(), ["expected `)`, found `x`"]);
+    assert_eq!(verdict("sum(상점 x) 값[x] == 14").unwrap_err(), ["the body of a fold goes inside its brackets, after a comma"]);
 }
 
 // `limit` counts each instance on its own, `total` all of them together.
@@ -2732,6 +2732,9 @@ fn reserved_values_brackets_and_qualified_rules() {
     assert_eq!(story("ending true;"), ["`true` is a keyword and cannot be a name"]);
     assert_eq!(story("checkpoint 시작 { foreach [동료 x) { 떠남 = true; } }"), ["expected `(`, found `[`"]);
     assert_eq!(story("assert 가 invariably(떠남 == true || !떠남);"), Vec::<String>::new());
+    assert_eq!(story("stage 볼트 { rule 돕기(동료 x) { } }"), ["the instances of a rule go in `[ ]`"]);
+    let (diagnostics, _) = run("int[0, 3] 캡 = 0; bool 문 = false; start 메가톤; stage 메가톤 {} ending 끝 when(!캡 == 0 || 문);");
+    assert_eq!(diagnostics[0].notes, ["`!` applies before a comparison: write `!(a == b)`, and join comparisons with `&&`"]);
 
     // A stage and a module of one name: the module is meant where the stage has no such rule.
     let main = "import 메가톤;\nstart 메가톤;\nstage 메가톤 { rule 쉬기 limit(1) { } }\nending 끝;\nassert 쉼 fires(메가톤.쉬기) && fires(메가톤.볼트.자기);";

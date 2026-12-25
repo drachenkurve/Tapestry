@@ -223,7 +223,7 @@ impl Parser<'_> {
         }
 
         match word {
-            "all" | "any" | "count" | "sum" | "min" | "max" => self.is_binder_at(1, &[","]),
+            "all" | "any" | "count" | "sum" | "min" | "max" => self.is_binder_at(1, &[",", ")"]),
             "print" => self.is_symbol_at(1, "("),
             _ => true,
         }
@@ -399,10 +399,16 @@ impl Parser<'_> {
     }
 
     // `all(T x,` after `is_keyword(word)` was checked: the body follows, up to the `)`.
-    fn fold_binder(&mut self) -> Result<Parameter, Diagnostic> {
+    fn fold_binder(&mut self, word: &str) -> Result<Parameter, Diagnostic> {
         self.keyword();
         self.advance();
         let parameter = self.enum_parameter()?;
+        if self.is_symbol(")") {
+            let kind = if let TypeName::Enum(path) = &parameter.type_name { path.name.text.as_str() } else { "T" };
+            let note = format!("write `{word}({kind} {}, ...)`", parameter.name.text);
+            return Err(Diagnostic::error("the body of a fold goes inside its brackets, after a comma", self.span(), "expected `,`").note(note));
+        }
+
         self.expect_symbol(",")?;
         Ok(parameter)
     }
@@ -763,6 +769,11 @@ impl Parser<'_> {
             }
         }
 
+        if self.is_symbol("(") {
+            let note = format!("write `rule {}[<enum> x]`: one instance for each constant", rule.name.text);
+            return Err(Diagnostic::error("the instances of a rule go in `[ ]`", self.span(), "not `( )`").note(note));
+        }
+
         if self.is_symbol("{") { Ok(()) } else { Err(self.unexpected("`{`")) }
     }
 
@@ -1060,8 +1071,8 @@ impl Parser<'_> {
                 Some(Open::Prefix(Prefix::Not, span.start))
             } else if self.eat_symbol("(") {
                 Some(Open::Group(span.start))
-            } else if let Some((_, fold)) = FOLDS.into_iter().find(|(word, _)| self.is_keyword(word)) {
-                Some(Open::Fold(fold, self.fold_binder()?, span.start))
+            } else if let Some((word, fold)) = FOLDS.into_iter().find(|(word, _)| self.is_keyword(word)) {
+                Some(Open::Fold(fold, self.fold_binder(word)?, span.start))
             } else if let Some(function) = self.built_in()? {
                 self.expect_symbol("(")?;
                 let claims = self.claims;

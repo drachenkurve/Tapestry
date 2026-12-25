@@ -181,7 +181,7 @@ impl Found<'_> {
 // What is left to do for one grounded expression, the next thing last. Every part inside another waits here, not in a call.
 #[derive(Clone)]
 enum Task<'a> {
-    // Adds the steps of a condition; the flag says that `!`, `all` or `any` stands right in front.
+    // Adds the steps of a condition; the flag says that `!` stands right in front.
     Condition(usize, Bindings<'a>, bool),
     // Adds the steps that add an int expression to the running number, or take it away if this is -1.
     Number(usize, Bindings<'a>, i64),
@@ -1795,7 +1795,7 @@ impl<'a> Grounder<'a> {
             ExpressionKind::And(parts) => join(true, parts.iter().map(|&part| Task::Condition(part, bindings.clone(), false)).collect()),
             ExpressionKind::Or(parts) => join(false, parts.iter().map(|&part| Task::Condition(part, bindings.clone(), false)).collect()),
             ExpressionKind::Fold(fold @ (Fold::All | Fold::Any), parameter, body) => {
-                let parts = self.each(parameter, &bindings).into_iter().map(|inner| Task::Condition(*body, inner, true)).collect();
+                let parts = self.each(parameter, &bindings).into_iter().map(|inner| Task::Condition(*body, inner, false)).collect();
                 join(*fold == Fold::All, parts);
             }
             claim @ (ExpressionKind::Reaches(_) | ExpressionKind::Fires(_)) => {
@@ -1849,7 +1849,7 @@ impl<'a> Grounder<'a> {
             }
             ExpressionKind::Fold(Fold::Count, parameter, body) => {
                 for inner in self.each(parameter, &bindings) {
-                    tasks.extend([Task::Emit(Op::Save), Task::Condition(*body, inner, true), Task::Emit(Op::Count(times))]);
+                    tasks.extend([Task::Emit(Op::Save), Task::Condition(*body, inner, false), Task::Emit(Op::Count(times))]);
                 }
             }
             ExpressionKind::Fold(Fold::Sum, parameter, body) => {
@@ -2499,7 +2499,7 @@ fn written(expression: usize, kind: ValueKind, bindings: Bindings<'_>) -> Task<'
 }
 
 fn binds_first(error: Diagnostic) -> Diagnostic {
-    error.note("`!`, `all`, `any` and `count` apply before a comparison; write `( )` around a comparison inside them, and join comparisons with `&&`")
+    error.note("`!` applies before a comparison: write `!(a == b)`, and join comparisons with `&&`")
 }
 
 fn not_a_claim(span: &Span) -> Diagnostic {
