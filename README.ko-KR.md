@@ -276,8 +276,8 @@ text        = quoted | "$" quoted ;    (* "{" expression "}" in the second shows
 
 expression  = conjunction { "||" conjunction } ;
 conjunction = equality { "&&" equality } ;
-equality    = comparison { ( "==" | "!=" ) comparison } ;
-comparison  = sum { ( "<" | "<=" | ">" | ">=" ) sum } ;
+equality    = comparison [ ( "==" | "!=" ) comparison ] ;
+comparison  = sum [ ( "<" | "<=" | ">" | ">=" ) sum ] ;
 sum         = product { ( "+" | "-" ) product } ;
 product     = prefix { ( "*" | "/" | "%" ) prefix } ;
 prefix      = { "!" | "-" } operand ;
@@ -331,6 +331,7 @@ claim_not   = "!" claim_not
 - 묶음 연산자는 본문을 자기 괄호 안, 쉼표 뒤에 받습니다. `sum(T x, 값[x] * 2 + 수수료)`는 상수마다 수수료를 더하고, `sum(T x, 값[x] * 2) + 수수료`는 한 번만 더합니다.
 - `math.max(a, b)`는 두 정수를 비교하고, `max(T x, a[x])`는 enum의 상수를 모두 훑습니다.
 - `==`와 `!=`는 `int`끼리, `bool`끼리, 같은 enum끼리 되고, 크기 비교는 `int`끼리만 됩니다.
+- 비교는 이어 쓸 수 없습니다: `0 <= x <= 10`과 `a == b == c`는 오류입니다. `0 <= x && x <= 10`으로 쓰거나 비교 하나를 `( )`로 묶습니다.
 - `/`는 0 쪽으로 버리고, `%`는 왼쪽 값의 부호를 따릅니다. `-7 / 2`는 `-3`, `-7 % 2`는 `-1`입니다.
 - `&&`와 `||`는 답이 정해지면 멈춥니다. 그래서 `사람 != 0 && 캡 / 사람 > 2`는 0으로 나누지 않습니다.
 

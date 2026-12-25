@@ -1829,12 +1829,12 @@ fn what_stands_in_front_binds_before_a_comparison() {
         "count(동료 x, !떠남[x]) + 1 == 2",
         "count(동료 x, 호감[x] >= 2) == 2",
         "sum(동료 x, 호감[x]) + 1 == 5",
-        "캡 >= 1 == 떠남[도그미트]",
+        "(캡 >= 1) == 떠남[도그미트]",
     ] {
         assert!(holds(condition), "{condition}");
     }
 
-    for condition in ["!캡 >= 4", "all(동료 x, 호감[x]) >= 2", "1 <= 캡 <= 3"] {
+    for condition in ["!캡 >= 4", "all(동료 x, 호감[x]) >= 2", "(1 <= 캡) <= 3"] {
         let source = format!("enum 동료 {{ 도그미트 }} int[0, 9] 캡 = 3; int[0, 9] 호감[동료] = 2; bool 떠남[동료] = false; start 메가톤; stage 메가톤 {{ }} ending 끝 when({condition});");
         assert_eq!(messages(&source), ["a condition cannot be compared with an int"], "{condition}");
     }
@@ -2676,4 +2676,15 @@ fn inevitably_asks_every_play() {
     let ends = notes("rule 멈추기 { stage = 바깥; }", "inevitably(밖)").unwrap();
     assert_eq!(ends[..2], ["`inevitably` is broken: this play ends without it", "trace: start `방` -> 방.멈추기"]);
     assert_eq!(messages("bool 밖 = false; start 방; stage 방 {} ending 끝; assert 확인 always(inevitably(possibly(밖)));"), ["`possibly` cannot stand inside `inevitably`"]);
+}
+
+// Two comparisons in a row are an error unless one of them is in brackets.
+#[test]
+fn comparisons_do_not_chain() {
+    let story = |condition: &str| messages(&format!("int[0, 9] 캡 = 0; bool 문 = true; start 메가톤; stage 메가톤 {{}} ending 끝 when({condition});"));
+    for condition in ["0 <= 캡 <= 10", "문 == 문 == 문", "캡 < 3 == 문", "문 == 캡 < 3"] {
+        assert_eq!(story(condition), ["comparisons do not chain"], "{condition}");
+    }
+
+    assert!(story("(문 == 문) == 문 && 문 == (캡 < 3) && 0 <= 캡 && 캡 <= 10").is_empty());
 }

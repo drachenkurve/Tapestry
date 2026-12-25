@@ -1155,7 +1155,7 @@ impl Parser<'_> {
 
     // Puts a prefix or an infix together with its operands.
     fn apply(&mut self, open: Open, operands: &mut Vec<Operand>) {
-        let (right, _) = operands.pop().expect("an operand was just read");
+        let (right, right_grows) = operands.pop().expect("an operand was just read");
         let end = self.tree.expressions[right].span.end;
         let infix = match open {
             Open::Prefix(prefix, start) => {
@@ -1170,6 +1170,15 @@ impl Parser<'_> {
         };
 
         let (left, grows) = operands.pop().expect("an infix follows an operand");
+        // `a == b == c` would compare a bool with `c`, which is seldom what is meant.
+        let compares = |side: usize, grows: bool| grows && matches!(self.tree.expressions[side].kind, ExpressionKind::Compare(..));
+        if let Infix::Compare(_) = infix
+            && (compares(left, grows) || compares(right, right_grows))
+        {
+            let span = self.tree.expressions[left].span.start..end;
+            self.errors.push(Diagnostic::error("comparisons do not chain", span, "two comparisons in a row").note("write `a <= b && b <= c`, or put one of them in `( )`"));
+        }
+
         let whole = &mut self.tree.expressions[left];
         if let (true, Infix::And, ExpressionKind::And(parts)) | (true, Infix::Or, ExpressionKind::Or(parts)) = (grows, infix, &mut whole.kind) {
             parts.push(right);
