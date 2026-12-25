@@ -2512,8 +2512,8 @@ fn functions_work_out_a_value() {
     let changed = |from: &str, to: &str| messages(&source.replace(from, to));
     assert_eq!(changed("return 양 / 사람; }", "}"), ["function `몫` can end without a `return`"]);
     assert_eq!(changed("else { return 1; }", ""), ["function `등급` can end without a `return`"]);
-    assert_eq!(changed("return 0;", "캡 = 0; return 0;"), ["a function cannot change anything"]);
-    assert_eq!(changed("return 0;", "stage = 메가톤; return 0;"), ["a function cannot change anything"]);
+    assert_eq!(changed("return 0;", "캡 = 0; return 0;"), ["a function cannot change the story"]);
+    assert_eq!(changed("return 0;", "stage = 메가톤; return 0;"), ["a function cannot change the story"]);
     assert_eq!(changed("return 0;", "print(\"x\"); return 0;"), ["a function cannot print"]);
     assert_eq!(changed("return 2;", "return 많음;"), ["`많음` is a bool, not an int"]);
     assert_eq!(changed("return true;", "return 캡;"), ["`캡` is an int, not a bool"]);
@@ -2801,4 +2801,21 @@ fn a_value_of_a_block_can_change() {
     assert_eq!(messages(&source.replace("int 합 = 1;", "const int 합 = 1;")), ["`합` is a const and cannot be changed", "`합` is a const and cannot be changed"]);
     assert_eq!(messages(&source.replace("int 합 = 1;", "int[0, 9] 합 = 1;")), ["a value in a block has no range"]);
     assert_eq!(messages(&source.replace("합 *= 2;", "합 = true;")), ["`true` is a bool, not an int"]);
+}
+
+// A function is like a const method of C++: it reads the story and never changes it, and the values of its own can change.
+#[test]
+fn a_value_of_a_function_can_change() {
+    let source = "enum 물건 { 시계, 오르골, 고글 } const int 값[물건] = { [시계] = 3, [오르골] = 5, [고글] = 4 }; bool 고침[물건] = false;
+        int 고친_값() { int 합 = 0; foreach (물건 x) { if (고침[x]) { 합 += 값[x]; } } return 합; }
+        bool 하나라도() { bool 찾음 = false; foreach (물건 x) { if (고침[x]) { 찾음 = true; } } return 찾음; }
+        int 두_배() { int 값_하나 = 고친_값(); 값_하나 *= 2; return 값_하나; }
+        start 가게; stage 가게 { rule 고치기[물건 x] when(!고침[x]) { 고침[x] = true; } }
+        ending 끝 when(고친_값() == 12); ending 그_외;
+        assert 함께 invariably(두_배() == 고친_값() * 2 && 하나라도() == (고친_값() > 0) && 고친_값() <= 12);";
+    let (diagnostics, summary) = run(source);
+    assert!(diagnostics.iter().all(|d| d.level != Level::Error || d.message.contains("unreachable")), "{diagnostics:?}");
+    assert_eq!(summary.unwrap().reached, ["끝"]);
+    assert_eq!(messages(&source.replace("bool 찾음 = false;", "const bool 찾음 = false;")), ["a function cannot change the story"]);
+    assert_eq!(messages(&source.replace("값_하나 *= 2;", "값_하나 = true;")), ["`true` is a bool, not an int"]);
 }

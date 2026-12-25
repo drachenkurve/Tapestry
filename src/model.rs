@@ -26,6 +26,10 @@ pub enum Op {
     Clamp(Bounded),
     // Takes back the number put aside last, plus this many times the running number.
     Join(i64),
+    // Keeps the running number in a place of its own, for a value of a function that can change, and goes back to 0.
+    Store(u32),
+    // Adds this many times the number kept in such a place.
+    Load(i64, u32),
 }
 
 // Why a number could not be worked out.
@@ -221,6 +225,7 @@ impl<N: Running> Saved<N> {
 pub fn run<N: Running>(steps: &[Op], from: usize, state: &[i64]) -> Result<(i64, bool), (Reason, usize)> {
     let (mut number, mut answer, mut at) = (N::default(), true, from);
     let mut saved: Saved<N> = Saved::default();
+    let mut kept: Vec<N> = Vec::new();
     let add = |number: N, times: i64, value: i64| number.plus(times, N::of(value));
 
     while let Some(op) = steps.get(at) {
@@ -250,6 +255,15 @@ pub fn run<N: Running>(steps: &[Op], from: usize, state: &[i64]) -> Result<(i64,
                 number = N::within(bounded, saved.pop(), low, number).map_err(failed)?;
             }
             Op::Join(times) => number = saved.pop().plus(times, number).map_err(failed)?,
+            Op::Store(place) => {
+                let place = place as usize;
+                if kept.len() <= place {
+                    kept.resize(place + 1, N::default());
+                }
+
+                kept[place] = std::mem::take(&mut number);
+            }
+            Op::Load(times, place) => number = number.plus(times, kept.get(place as usize).copied().unwrap_or_default()).map_err(failed)?,
         }
 
         at += 1;

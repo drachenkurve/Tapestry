@@ -53,6 +53,8 @@ enum Bound<'a> {
     Local(usize, ValueKind, bool),
     // A value of this type that only a call gives.
     Unknown(ValueKind),
+    // A value of a function that can change, in a place of the steps.
+    Kept(u32, ValueKind),
 }
 
 impl<'a> Bindings<'a> {
@@ -105,6 +107,7 @@ enum Found<'a> {
     // One of several by the state: each with the expressions, written under these names, that have to be at these positions of their enums for it.
     Choice(Bindings<'a>, Vec<(Guards, Found<'a>)>),
     Unknown(ValueKind),
+    Kept(u32, ValueKind),
     // Arguments that can fail are worked out first, so that their failure is not lost when the choice needs no test.
     Checked(Bindings<'a>, Vec<usize>, Box<Found<'a>>),
 }
@@ -172,7 +175,7 @@ impl Found<'_> {
             Found::Bool(_) => ValueKind::Bool,
             Found::Definition(.., kind) => *kind,
             Found::Choice(_, alternatives) => alternatives.first().map_or(ValueKind::Int, |(_, found)| found.kind()),
-            Found::Unknown(kind) => *kind,
+            Found::Unknown(kind) | Found::Kept(_, kind) => *kind,
             Found::Checked(.., found) => found.kind(),
         }
     }
@@ -312,6 +315,8 @@ struct Grounder<'a> {
     binary: Rc<Vec<bool>>,
     // How deep compiles are nested; inside one, an enum argument is asked for instead of compiled in place.
     depth: usize,
+    // The places that the values of functions take in the steps of the outermost compile.
+    kept: u32,
     // The enum arguments asked for in this round, with their type and bindings.
     asked: Vec<(usize, ValueKind, Bindings<'a>)>,
     // What each enum argument came out as, by the argument, its type and the shape of its bindings, with the errors to say again each time it is used.
@@ -373,6 +378,7 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
         found: None,
         binary: Rc::default(),
         depth: 0,
+        kept: 0,
         asked: Vec::new(),
         worked: HashMap::new(),
         shapes: HashMap::new(),
@@ -932,6 +938,7 @@ impl<'a> Grounder<'a> {
                 Bound::Written(expression, kind, _) => (1, expression, Some(kind), within),
                 Bound::Local(place, kind, _) => (2, place, Some(kind), 0),
                 Bound::Unknown(kind) => (3, 0, Some(kind), 0),
+                Bound::Kept(place, kind) => (4, place as usize, Some(kind), 0),
             };
             let next = self.shape_numbers.len() + 1;
             let n = *self.shape_numbers.entry((node.name, bound, around)).or_insert(next);
@@ -1081,6 +1088,7 @@ impl<'a> Grounder<'a> {
                 Bound::Written(value, kind, around) => Found::Written(*value, *kind, around.clone()),
                 Bound::Local(place, kind, _) => Found::Variable(*place, *kind),
                 Bound::Unknown(kind) => Found::Unknown(*kind),
+                Bound::Kept(place, kind) => Found::Kept(*place, *kind),
             });
         }
 
@@ -1419,6 +1427,7 @@ impl<'a> Grounder<'a> {
 
         let opened = self.open_scope();
         self.depth = 1;
+        self.kept = 0;
         let code = loop {
             if let Some(code) = self.code_round(whole, first.clone()) {
                 break code;
@@ -1593,9 +1602,19 @@ impl<'a> Grounder<'a> {
         let (mut number, mut saved): (u128, Vec<u128>) = (0, Vec::new());
         // What a skip can bring to the step it goes to.
         let mut landing: HashMap<usize, u128> = HashMap::new();
+        let mut kept: Vec<u128> = Vec::new();
         for (at, op) in steps.iter().enumerate() {
             number = number.max(landing.remove(&at).unwrap_or(0));
             match op {
+                Op::Store(place) => {
+                    let place = *place as usize;
+                    if kept.len() <= place {
+                        kept.resize(place + 1, 0);
+                    }
+
+                    kept[place] = kept[place].max(std::mem::take(&mut number));
+                }
+                Op::Load(times, place) => number = number.saturating_add(size(*times).saturating_mul(kept.get(*place as usize).copied().unwrap_or(0))),
                 Op::Add(times, variable) => number = number.saturating_add(size(*times).saturating_mul(bound(*variable))),
                 Op::AddConstant(n) => number = number.saturating_add(size(*n)),
                 Op::Test(..) => number = 0,
@@ -1653,6 +1672,9 @@ impl<'a> Grounder<'a> {
             Found::Written(value, ValueKind::Int, bindings) => tasks.push(Task::Number(value, bindings, times)),
             Found::Written(value, _, bindings) => tasks.push(Task::Value(value, bindings, times)),
             Found::Unknown(kind) => tasks.push(unknown(kind)),
+            // A bool kept as 0 or 1 is read into the answer, and the running number is left as it was.
+            Found::Kept(place, ValueKind::Bool) => tasks.extend([Op::Save, Op::Load(1, place), Op::Test(Operator::Equal, 1), Op::Count(0)].map(Task::Emit)),
+            Found::Kept(place, _) => tasks.push(Task::Emit(Op::Load(times, place))),
             Found::Checked(bindings, failing, found) => {
                 // Each is worked out and counted 0 times: only its failure matters.
                 tasks.extend(failing.into_iter().flat_map(|e| [Task::Begin, Task::Value(e, bindings.clone(), 1), Task::Join(0)]));
@@ -1735,8 +1757,16 @@ impl<'a> Grounder<'a> {
                 // A const of an unknown enum was reported, and so is every use of it.
                 if let Some(kind) = self.result_kind(&declaration.type_name) {
                     self.expect(declaration.body, kind, &bindings);
-                    tasks.extend([Task::Begin, written(declaration.body, kind, bindings.clone()), Task::Attempt]);
-                    inner = inner.with(&name.text, Bound::Written(declaration.body, kind, bindings));
+                    if declaration.changes {
+                        let place = self.kept;
+                        self.kept += 1;
+                        tasks.extend(kept_tasks(declaration.body, kind, &bindings));
+                        tasks.push(Task::Emit(Op::Store(place)));
+                        inner = inner.with(&name.text, Bound::Kept(place, kind));
+                    } else {
+                        tasks.extend([Task::Begin, written(declaration.body, kind, bindings.clone()), Task::Attempt]);
+                        inner = inner.with(&name.text, Bound::Written(declaration.body, kind, bindings));
+                    }
                 }
             }
             Statement::If(condition, then, otherwise) => {
@@ -1751,8 +1781,28 @@ impl<'a> Grounder<'a> {
             Statement::Foreach(parameter, body) => {
                 tasks.extend(self.each(parameter, &bindings).into_iter().map(|inner| Task::Block(body, inner, kind, end, false)));
             }
+            // A value of its own can change; the story cannot.
+            Statement::Assign(reference, arithmetic, value, span)
+                if let Some(&Bound::Kept(place, kind)) = reference.path.alone().and_then(|name| bindings.get(name)).filter(|_| reference.brackets == Brackets::None) =>
+            {
+                match arithmetic {
+                    None => {
+                        self.expect(*value, kind, &bindings);
+                        tasks.extend(kept_tasks(*value, kind, &bindings));
+                    }
+                    Some(_) if kind != ValueKind::Int => {
+                        self.errors.push(Diagnostic::error(format!("`+=` and the like take an int, and this value is {}", self.describe(kind)), span.clone(), "not an int"));
+                    }
+                    Some(arithmetic) => {
+                        self.expect(*value, ValueKind::Int, &bindings);
+                        tasks.extend([Task::Begin, Task::Emit(Op::Load(1, place)), Task::Begin, Task::Number(*value, bindings.clone(), 1), Task::Combine(*arithmetic, span, false), Task::Join(1)]);
+                    }
+                }
+
+                tasks.push(Task::Emit(Op::Store(place)));
+            }
             Statement::Move(Path { name: Name { span, .. }, .. }) | Statement::Assign(.., span) => {
-                self.errors.push(Diagnostic::error("a function cannot change anything", span.clone(), "a change").note("it only works out a value: use `return`, `if`, `foreach` and `const`"));
+                self.errors.push(Diagnostic::error("a function cannot change the story", span.clone(), "a change").note("it works out a value: use `return`, `if`, `foreach` and values of its own"));
             }
             // Once, where the function itself is looked through.
             Statement::Print(..) if !self.checking => {}
@@ -2522,6 +2572,11 @@ fn value_tasks<'a>(expression: usize, kind: ValueKind, bindings: &Bindings<'a>) 
         ValueKind::Bool => vec![Task::Emit(Op::Save), Task::Condition(expression, bindings.clone(), false), Task::Emit(Op::Count(1))],
         _ => vec![Task::Value(expression, bindings.clone(), 1)],
     }
+}
+
+// The steps that leave a value of this type as the running number, with its type checked: a bool as 0 or 1.
+fn kept_tasks<'a>(expression: usize, kind: ValueKind, bindings: &Bindings<'a>) -> Vec<Task<'a>> {
+    if kind == ValueKind::Int { vec![Task::Number(expression, bindings.clone(), 1)] } else { value_tasks(expression, kind, bindings) }
 }
 
 // The steps of a value of this type.
