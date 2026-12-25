@@ -1,13 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::diagnostic::Diagnostic;
 use crate::index::Index;
 use crate::lexer::{INT, INT_NOTE};
 use crate::load::Loaded;
-use crate::model::{Assert, Change, Check, Checkpoint, Code, Ending, Fired, Pick, Claim, Model, Op, Part, Places, Reason, Rule, Schema, Stage, State, ValueKind, Variable, bound, combine, run};
+use crate::model::{Assert, Change, Check, Checkpoint, Code, Ending, Fired, Links, Pick, Claim, Model, Op, Part, Places, Reason, Rule, Schema, Stage, State, ValueKind, Variable, bound, combine, run};
 use crate::names::{Names, Space, SymbolKind, duplicate};
+use crate::propagate::{Functions, propagate, prune};
 use crate::syntax::{
     Arithmetic, Bounded, Brackets, ConstDeclaration, Entry, ExpressionKind, Fold, FunctionDeclaration, Item, ItemKind, Name, Operator, Parameter, Path, Piece, Reference, Rule as WrittenRule, Span,
     Statement, Tree, TypeName, VariableDeclaration, VariableKind, values_of,
@@ -112,12 +114,12 @@ impl<'a> Trie<'a> {
 #[derive(Clone)]
 enum Bound<'a> {
     Constant(usize),
-    // The argument of an `int` parameter or the value of a const in a function, with the names in scope where it is written.
+    // The value of a const in a function, with the names in scope where it is written.
     Written(usize, ValueKind, Bindings<'a>),
+    // A parameter of a function, in its place among the values the function gets.
+    Parameter(u32, ValueKind),
     // A place after the variables, and whether statements may change it.
     Local(usize, ValueKind, bool),
-    // A value of this type that only a call gives.
-    Unknown(ValueKind),
     // A value of a function in a place of the steps, and whether statements may change it.
     Kept(u32, ValueKind, bool),
 }
@@ -195,16 +197,18 @@ enum Found<'a> {
     // A const, or a function with its parameters bound to the arguments, and the type it gives.
     Definition(usize, Definition<'a>, Bindings<'a>, ValueKind),
     Written(usize, ValueKind, Bindings<'a>),
-    // One of several by the state: each with the expressions, written under these names, that have to be at these positions of their enums for it.
-    Choice(Bindings<'a>, Vec<(Guards, Found<'a>)>),
-    Unknown(ValueKind),
+
     Kept(u32, ValueKind),
-    // Arguments that can fail are worked out first, so that their failure is not lost when the choice needs no test.
-    Checked(Bindings<'a>, Vec<usize>, Box<Found<'a>>),
+    // A variable of a block by its position, worked out in the state: the first one, how many there are, and what the position is made of.
+    Indexed(usize, usize, ValueKind, Bindings<'a>, Position),
+    // The same for an entry of a const table, by its symbol.
+    Tabled(usize, ValueKind, Bindings<'a>, Position),
+    // A call of a function, by its symbol: its arguments with the names in scope where they are written, and the type it gives.
+    Call(usize, &'a [usize], Bindings<'a>, ValueKind),
 }
 
-// Expressions of an enum, and the position each has to have.
-type Guards = Vec<(usize, i64)>;
+// The position in a block: each index, how many places one step of it moves, and how many constants it has.
+type Position = Vec<(Chosen, i64, i64)>;
 
 // What stands where a constant of an enum is wanted: one, or an expression that gives one in each state.
 #[derive(Clone, Copy)]
@@ -214,6 +218,23 @@ enum Chosen {
 }
 
 // What a name with a value of its own stands for.
+// The part of a table some indices that follow the state read, a value for each way they can be.
+type Slice = Arc<[i64]>;
+
+// The values of a const table: the ones written for constants, and the one for every other constant, if any is left.
+struct Entries {
+    written: HashMap<Vec<usize>, i64>,
+    otherwise: Option<i64>,
+}
+
+// A function compiled once: its code, the types of its parameters, and whether it reads the state, itself or in a function it calls.
+#[derive(Clone)]
+struct Compiled {
+    code: Arc<Code>,
+    types: Vec<ValueKind>,
+    reads: bool,
+}
+
 #[derive(Clone, Copy)]
 enum Definition<'a> {
     Const(&'a ConstDeclaration),
@@ -265,9 +286,7 @@ impl Found<'_> {
             Found::Variable(_, kind) | Found::Written(_, kind, _) => *kind,
             Found::Bool(_) => ValueKind::Bool,
             Found::Definition(.., kind) => *kind,
-            Found::Choice(_, alternatives) => alternatives.first().map_or(ValueKind::Int, |(_, found)| found.kind()),
-            Found::Unknown(kind) | Found::Kept(_, kind) => *kind,
-            Found::Checked(.., found) => found.kind(),
+            Found::Kept(_, kind) | Found::Indexed(_, _, kind, ..) | Found::Tabled(_, kind, ..) | Found::Call(.., kind) => *kind,
         }
     }
 }
@@ -300,15 +319,18 @@ enum Task<'a> {
     Skip(usize),
     Land(usize),
     // The steps that give true only if every one of these expressions is at its position.
-    Guards(Guards, Bindings<'a>),
     // The steps of a const or a function that gives this type.
     Body(Definition<'a>, Bindings<'a>, ValueKind),
     // What is left of a block of a function that gives this type and ends at this place; the flag says that the function ends with it.
     Block(&'a [usize], Bindings<'a>, ValueKind, usize, bool),
     // The end of a const's value in a function: it is only kept here if it can fail.
     Attempt,
-    // A value that follows the state, and can fail if so, for judging what reads it.
-    Opaque(bool, &'a Span),
+    // Reads the running number as a position in this table.
+    Table(Arc<[i64]>),
+    // Calls a compiled function, with its values kept from this place on, this many.
+    Call(Arc<Code>, u32, u32),
+    // Gives back the kept places from this one on.
+    Release(u32),
     // Starts the steps of the condition of a claim, on top of those it is read in.
     ClaimOpen,
     // Ends them, and reads the claim in the steps below: what kind it is, and where it is written.
@@ -371,6 +393,16 @@ type Remembered<'a> = HashMap<(usize, usize), (Bindings<'a>, Option<Found<'a>>)>
 struct Grounder<'a> {
     tree: &'a Tree,
     names: &'a Names,
+    index: &'a Index,
+    // Each function compiled, by its symbol, and whether each code of one reads the state, by its address.
+    functions: HashMap<usize, Compiled>,
+    function_reads: HashMap<usize, bool>,
+    // How many steps calling each compiled function runs at most, by its code.
+    function_costs: HashMap<usize, usize>,
+    // The consts and functions whose turn to be compiled came already.
+    visited: HashSet<usize>,
+    // While variables are declared, a function that names one not declared yet is left for later.
+    declaring: bool,
     enumerations: Vec<Enumeration>,
     enumeration_index: HashMap<usize, usize>,
     constants: Vec<Constant>,
@@ -383,11 +415,21 @@ struct Grounder<'a> {
     variables: Vec<Variable>,
     // The largest absolute value of each local const in scope.
     locals: Vec<u128>,
+    // The largest number each compiled function can give, by its code, or None if working it out can fail.
+    function_bounds: HashMap<usize, Option<u128>>,
+    // The values written in each const table, by its symbol, worked out once before anything reads one; None if one cannot be worked out.
+    entries: HashMap<usize, Option<Entries>>,
+    // The part of a table read by the indices that follow the state, by the table and the constants of the other indices.
+    slices: HashMap<(usize, Vec<Option<usize>>), Option<Slice>>,
+    // The largest absolute value in each such part, by its address.
+    slice_bounds: HashMap<usize, u128>,
+    // While a function is compiled, the largest absolute value each of its parameters can have.
+    parameter_bounds: Vec<u128>,
     stages: Vec<Stage>,
     stage_index: HashMap<usize, usize>,
     schemas: Vec<SchemaEntry<'a>>,
     schema_index: HashMap<usize, usize>,
-    // While every const and function is looked through once on its own, the ones it uses are not.
+    // While every const is looked through once on its own, the consts it uses are not.
     checking: bool,
     // The expression whose value has to be known before the search: no variable can be read in it.
     fixed: Option<Span>,
@@ -406,35 +448,15 @@ struct Grounder<'a> {
     picks: Vec<Pick>,
     // Set once there is no more room; from then on nothing more is grounded, and this is the one error reported.
     too_large: Option<Diagnostic>,
-    // Arguments of an enum whose steps can fail.
-    failing: HashSet<usize>,
     // While one expression is compiled, what each name with arguments was found to stand for, by the name and the bindings.
     // The bindings are kept with it, so that no other bindings can take their address meanwhile.
     found: Option<Remembered<'a>>,
     // Whether each variable can only be 0 or 1, made again when variables are added.
     binary: Rc<Vec<bool>>,
-    // How deep compiles are nested; inside one, an enum argument is asked for instead of compiled in place.
-    depth: usize,
     // The places that the values of functions take in the steps of the outermost compile.
     kept: u32,
-    // The enum arguments asked for in this round, with their type and bindings.
-    asked: Vec<(usize, ValueKind, Bindings<'a>)>,
-    // What each enum argument came out as, by the argument, its type and the shape of its bindings, with the errors to say again each time it is used.
-    worked: HashMap<(usize, ValueKind, usize), (Code, Vec<Diagnostic>)>,
-    // The enum arguments that follow the state, by expression and the shape of their bindings, with whether they can fail.
-    follows: HashMap<(usize, usize), bool>,
-    // While an argument is compiled only to judge it, one inside it that is judged already stands for itself and is not unfolded.
-    judging: bool,
-    // The shape of each bindings by its address, kept alive with it: the same number for the same contents.
-    shapes: HashMap<usize, (usize, Bindings<'a>)>,
-    shape_numbers: HashMap<(&'a str, BoundShape, usize), usize>,
-    // The function values and the names found in this scope, in order, so that a round done over can take its own back.
-    settled: Vec<(usize, Vec<usize>)>,
-    remembered: Vec<(usize, usize)>,
 }
 
-// What a bound holds, with the shape of the bindings around a written one.
-type BoundShape = (u8, usize, Option<ValueKind>, usize);
 
 // None for a file without `start`: its names and types are checked, but there is no story to search.
 // `room` is about how many bytes the story may take.
@@ -453,6 +475,12 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
     let mut g = Grounder {
         tree: &loaded.tree,
         names,
+        index,
+        functions: HashMap::new(),
+        function_reads: HashMap::new(),
+        function_costs: HashMap::new(),
+        visited: HashSet::new(),
+        declaring: true,
         enumerations: Vec::new(),
         enumeration_index: HashMap::new(),
         constants: Vec::new(),
@@ -463,6 +491,11 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
         constant_values: HashMap::new(),
         variables: Vec::new(),
         locals: Vec::new(),
+        function_bounds: HashMap::new(),
+        entries: HashMap::new(),
+        slices: HashMap::new(),
+        slice_bounds: HashMap::new(),
+        parameter_bounds: Vec::new(),
         stages: Vec::new(),
         stage_index: HashMap::new(),
         schemas: Vec::new(),
@@ -479,19 +512,9 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
         nested: Interned::default(),
         picks: Vec::new(),
         too_large: None,
-        failing: HashSet::new(),
         found: None,
         binary: Rc::default(),
-        depth: 0,
         kept: 0,
-        asked: Vec::new(),
-        worked: HashMap::new(),
-        follows: HashMap::new(),
-        judging: false,
-        shapes: HashMap::new(),
-        shape_numbers: HashMap::new(),
-        settled: Vec::new(),
-        remembered: Vec::new(),
     };
 
     for item in loaded.items() {
@@ -517,18 +540,26 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
     }
 
     g.drop_circles(loaded, index);
+    // The stages come first: the value of a variable can call a function that compares the stage.
     for item in loaded.items() {
-        match &item.kind {
-            ItemKind::Variable(declaration) => g.declare_variable(declaration),
-            ItemKind::Stage(name, _) => {
-                if let Some(symbol) = names.declared(name) {
-                    g.stage_index.insert(symbol, g.stages.len());
-                    g.stages.push(Stage { name: names.label(symbol), span: name.span.clone(), rules: Vec::new(), fallback: Vec::new() });
-                }
-            }
-            _ => {}
+        if let ItemKind::Stage(name, _) = &item.kind
+            && let Some(symbol) = names.declared(name)
+        {
+            g.stage_index.insert(symbol, g.stages.len());
+            g.stages.push(Stage { name: names.label(symbol), span: name.span.clone(), rules: Vec::new(), fallback: Vec::new() });
         }
     }
+
+    for item in loaded.items() {
+        if let ItemKind::Variable(declaration) = &item.kind {
+            g.declare_variable(declaration);
+        }
+    }
+
+    // Every function the rest can call, callees first.
+    g.declaring = false;
+    let definitions: Vec<usize> = loaded.items().filter_map(|item| Definition::of(&item.kind)).filter_map(|definition| names.declared(definition.name())).collect();
+    g.compile_definitions(definitions);
 
     let mut start = None;
     for (module, item) in loaded.modules.iter().enumerate().flat_map(|(i, module)| module.items.iter().map(move |item| (i, item))) {
@@ -963,142 +994,112 @@ impl<'a> Grounder<'a> {
             return None;
         }
 
-        let Some(code) = self.argument_code(argument, wanted, bindings) else {
-            // A stand-in of the right type until it is worked out; the round is done over anyway.
-            return self.enumerations[enumeration].constants.first().map(|&constant| Chosen::Constant(constant));
+        Some(Chosen::Follows(argument))
+    }
+
+    // The position in a block of these enums, one index after another, the last one moving one place.
+    fn position(&self, chosen: &[Chosen], enumerations: &[usize]) -> Position {
+        let mut times = 1;
+        let mut position: Position = chosen.iter().zip(enumerations).rev().map(|(&chosen, &enumeration)| {
+            let (step, size) = (times, self.enumerations[enumeration].constants.len() as i64);
+            times *= size;
+            (chosen, step, size)
+        }).collect();
+        position.reverse();
+        position
+    }
+
+    // The steps that add a position to the running number.
+    fn position_tasks(&mut self, position: &Position, bindings: &Bindings<'a>) -> Vec<Task<'a>> {
+        position.iter().map(|&(chosen, times, _)| match chosen {
+            Chosen::Constant(constant) => Task::Emit(Op::AddConstant(times * self.constants[constant].position as i64)),
+            Chosen::Follows(expression) => Task::Value(expression, bindings.clone(), times),
+        }).collect()
+    }
+
+    // Every position a block can be at, the ones of the indices that follow the state counted out like the digits of a number.
+    fn positions(&self, position: &Position) -> Vec<i64> {
+        let mut positions = vec![0];
+        for &(chosen, times, size) in position {
+            positions = match chosen {
+                Chosen::Constant(constant) => positions.into_iter().map(|at| at + times * self.constants[constant].position as i64).collect(),
+                Chosen::Follows(_) => positions.into_iter().flat_map(|at| (0..size).map(move |digit| at + times * digit)).collect(),
+            };
+        }
+
+        positions
+    }
+
+    // The values written in a const table, worked out once, after every const and function they use; a table that uses another one finds it worked out already.
+    fn work_out_entries(&mut self, symbol: usize, declaration: &'a ConstDeclaration) {
+        let (Some(kind), Some(table)) = (self.result_kind(&declaration.type_name), self.tables.get(&symbol)) else {
+            return;
         };
 
-        if code.places.is_some() {
-            self.failing.insert(argument);
-        }
-
-        if code.places.is_some() || code.steps.iter().any(|op| matches!(op, Op::Add(..) | Op::TestVariable(..) | Op::Claim(_) | Op::Stage(..) | Op::Load(..))) {
-            let shape = self.shape(bindings);
-            self.follows.insert((argument, shape), code.places.is_some());
-            return Some(Chosen::Follows(argument));
-        }
-
-        // Steps that stopped for lack of room mean nothing.
-        if self.too_large.is_some() {
-            return None;
-        }
-
-        let position = code.value(&[]).ok()?;
-        self.enumerations[enumeration].constants.get(position as usize).map(|&constant| Chosen::Constant(constant))
-    }
-
-    // The steps of an enum argument, worked out once for the shape of its bindings.
-    // Inside a compile it is only asked for, and None comes back until the outermost compile has worked it out.
-    fn argument_code(&mut self, argument: usize, wanted: ValueKind, bindings: &Bindings<'a>) -> Option<Code> {
-        let key = (argument, wanted, self.shape(bindings));
-        if let Some((code, said)) = self.worked.get(&key) {
-            let code = code.clone();
-            self.errors.extend(said.iter().cloned());
-            return Some(code);
-        }
-
-        if self.depth > 0 {
-            self.asked.push((argument, wanted, bindings.clone()));
-            return None;
-        }
-
-        let errors = self.errors.len();
-        let judging = std::mem::replace(&mut self.judging, true);
-        let code = self.value(argument, wanted, bindings);
-        self.judging = judging;
-        self.worked.insert(key, (code.clone(), self.errors[errors..].to_vec()));
-        Some(code)
-    }
-
-    // A number for what the bindings hold, the same for the same contents, so that bindings made anew find what was worked out under the old ones.
-    // Those around and inside each one get theirs first, from a list and not by calls.
-    fn shape(&mut self, bindings: &Bindings<'a>) -> usize {
-        let number = |g: &Self, b: &Bindings<'a>| b.0.as_ref().map_or(Some(0), |node| g.shapes.get(&(Rc::as_ptr(node) as usize)).map(|&(n, _)| n));
-        let mut left = vec![bindings.clone()];
-        while let Some(b) = left.last().cloned() {
-            let Some(node) = &b.0 else {
-                left.pop();
-                continue;
-            };
-
-            if number(self, &b).is_some() {
-                left.pop();
-                continue;
-            }
-
-            let inside = if let Bound::Written(.., inside) = &node.bound { Some(inside) } else { None };
-            let (around, within) = (number(self, &node.around), inside.map_or(Some(0), |inside| number(self, inside)));
-            let (Some(around), Some(within)) = (around, within) else {
-                if around.is_none() {
-                    left.push(node.around.clone());
+        let written: Vec<(Vec<usize>, usize)> = table.entries.iter().map(|(constants, &value)| (constants.clone(), value)).collect();
+        let count = table.indices.iter().try_fold(1usize, |count, &enumeration| count.checked_mul(self.enumerations[enumeration].constants.len()));
+        let checking = std::mem::replace(&mut self.checking, false);
+        let mut values = HashMap::new();
+        let mut fine = true;
+        for (constants, value) in written {
+            match self.constant(value, kind) {
+                Some(value) => {
+                    values.insert(constants, value);
                 }
-
-                if within.is_none() {
-                    left.extend(inside.cloned());
-                }
-
-                continue;
-            };
-
-            let bound = match node.bound {
-                Bound::Constant(constant) => (0, constant, None, 0),
-                Bound::Written(expression, kind, _) => (1, expression, Some(kind), within),
-                Bound::Local(place, kind, _) => (2, place, Some(kind), 0),
-                Bound::Unknown(kind) => (3, 0, Some(kind), 0),
-                Bound::Kept(place, kind, _) => (4, place as usize, Some(kind), 0),
-            };
-            let next = self.shape_numbers.len() + 1;
-            let n = *self.shape_numbers.entry((node.name, bound, around)).or_insert(next);
-            self.shapes.insert(Rc::as_ptr(node) as usize, (n, b.clone()));
-            left.pop();
-        }
-
-        number(self, bindings).unwrap_or(0)
-    }
-
-    // Every way the arguments can be constants, each with what those that follow the state have to be for it; none when that is too many.
-    // Each way costs its constants and its guards; they are counted out one by one, like the digits of a number.
-    fn ways(&mut self, chosen: &[Chosen], enumerations: &[usize]) -> Vec<(Vec<usize>, Guards)> {
-        let sizes: Vec<usize> = chosen.iter().zip(enumerations).map(|(chosen, &e)| if let Chosen::Follows(_) = chosen { self.enumerations[e].constants.len() } else { 1 }).collect();
-        let count = sizes.iter().fold(1usize, |count, &size| count.saturating_mul(size));
-        let follows = chosen.iter().filter(|chosen| matches!(chosen, Chosen::Follows(_))).count();
-        let each = STEP.saturating_add(chosen.len() * std::mem::size_of::<usize>()).saturating_add(follows * std::mem::size_of::<(usize, i64)>());
-        if count > 1 && !self.grow(count.saturating_mul(each)) {
-            return Vec::new();
-        }
-
-        let mut ways = Vec::with_capacity(count);
-        let mut digits = vec![0; chosen.len()];
-        for _ in 0..count {
-            let mut constants = Vec::with_capacity(chosen.len());
-            let mut guards = Vec::with_capacity(follows);
-            for ((chosen, &e), &digit) in chosen.iter().zip(enumerations).zip(&digits) {
-                match *chosen {
-                    Chosen::Constant(constant) => constants.push(constant),
-                    Chosen::Follows(expression) => {
-                        constants.push(self.enumerations[e].constants[digit]);
-                        guards.push((expression, digit as i64));
-                    }
-                }
-            }
-
-            ways.push((constants, guards));
-            for (digit, &size) in digits.iter_mut().zip(&sizes).rev() {
-                *digit += 1;
-                if *digit < size {
-                    break;
-                }
-
-                *digit = 0;
+                None => fine = false,
             }
         }
 
-        ways
+        let otherwise = if count.is_some_and(|count| count <= values.len()) { None } else { self.constant(declaration.body, kind) };
+        fine &= count.is_some_and(|count| count <= values.len()) || otherwise.is_some();
+        self.checking = checking;
+        self.entries.insert(symbol, fine.then_some(Entries { written: values, otherwise }));
     }
 
-    // The arguments among these that follow the state and can fail.
-    fn failing_of(&self, chosen: &[Chosen]) -> Vec<usize> {
-        chosen.iter().filter_map(|chosen| if let Chosen::Follows(e) = chosen { Some(*e) } else { None }).filter(|e| self.failing.contains(e)).collect()
+    // The part of a table that the indices that follow the state read, with the position in it; the other indices are constants, and pick the part.
+    // It has an entry for each way the indices that follow the state can be, as many as the alternatives of reading it would be.
+    fn table_slice(&mut self, symbol: usize, position: &Position) -> Option<(Arc<[i64]>, Position)> {
+        let pattern: Vec<Option<usize>> = position.iter().map(|&(chosen, ..)| if let Chosen::Constant(constant) = chosen { Some(constant) } else { None }).collect();
+        let indices = self.tables.get(&symbol)?.indices.clone();
+        let varying: Vec<(usize, usize, i64)> = position.iter().zip(&indices).enumerate().filter_map(|(i, (&(chosen, _, size), &enumeration))| if let Chosen::Follows(_) = chosen { Some((i, enumeration, size)) } else { None }).collect();
+        let mut times = 1;
+        let mut inner: Position = position.iter().filter(|(chosen, ..)| matches!(chosen, Chosen::Follows(_))).rev().map(|&(chosen, _, size)| {
+            let step = times;
+            times *= size;
+            (chosen, step, size)
+        }).collect();
+        inner.reverse();
+        if let Some(slice) = self.slices.get(&(symbol, pattern.clone())) {
+            return slice.clone().map(|slice| (slice, inner));
+        }
+
+        let count = usize::try_from(times).ok()?;
+        let slice = if self.grow(count.saturating_mul(std::mem::size_of::<i64>())) { self.slice_of(symbol, &pattern, &varying, count) } else { None };
+        if let Some(slice) = &slice {
+            let largest = slice.iter().map(|n| u128::from(n.unsigned_abs())).max().unwrap_or(0);
+            self.slice_bounds.insert(Arc::as_ptr(slice).cast::<i64>() as usize, largest);
+        }
+
+        self.slices.insert((symbol, pattern), slice.clone());
+        slice.map(|slice| (slice, inner))
+    }
+
+    // The entries of a part of a table, counted out like the digits of a number over the indices that vary.
+    fn slice_of(&self, symbol: usize, pattern: &[Option<usize>], varying: &[(usize, usize, i64)], count: usize) -> Option<Arc<[i64]>> {
+        let entries = self.entries.get(&symbol)?.as_ref()?;
+        let mut constants: Vec<usize> = pattern.iter().map(|constant| constant.unwrap_or(0)).collect();
+        let mut values = Vec::with_capacity(count);
+        for at in 0..count {
+            let mut rest = at;
+            for &(i, enumeration, size) in varying.iter().rev() {
+                constants[i] = self.enumerations[enumeration].constants[rest % size as usize];
+                rest /= size as usize;
+            }
+
+            values.push(entries.written.get(&constants).copied().or(entries.otherwise)?);
+        }
+
+        Some(values.into())
     }
 
     // What a name means where a value is expected: a parameter, a variable, a const, a function, an enum constant, or `true` and `false`, the first that fits.
@@ -1131,12 +1132,6 @@ impl<'a> Grounder<'a> {
 
     fn close_scope(&mut self) {
         self.found = None;
-        self.asked.clear();
-        self.worked.clear();
-        self.shapes.clear();
-        self.shape_numbers.clear();
-        self.settled.clear();
-        self.remembered.clear();
     }
 
     fn find_remembered(&mut self, reference: &'a Reference, bindings: &Bindings<'a>) -> Option<Found<'a>> {
@@ -1166,28 +1161,9 @@ impl<'a> Grounder<'a> {
         let found = self.find_now(reference, bindings);
         if let Some(memory) = &mut self.found {
             memory.insert(key(reference), (bindings.clone(), found.clone()));
-            self.remembered.push(key(reference));
         }
 
         found
-    }
-
-    // An argument that cannot fail and calls nothing, so working it out where it is read gives the same and costs little:
-    // names, numbers, indexes, sums, comparisons and `!`, `&&`, `||` of them.
-    fn plain(&self, expression: usize) -> bool {
-        let mut left = vec![expression];
-        while let Some(at) = left.pop() {
-            match &self.tree.expressions[at].kind {
-                ExpressionKind::Integer(_) => {}
-                ExpressionKind::Name(reference) if reference.brackets != Brackets::Round => left.extend(&reference.arguments),
-                ExpressionKind::Negate(inner) | ExpressionKind::Not(inner) => left.push(*inner),
-                ExpressionKind::Arithmetic(Arithmetic::Add | Arithmetic::Subtract | Arithmetic::Min | Arithmetic::Max, a, b) | ExpressionKind::Compare(_, a, b) => left.extend([*a, *b]),
-                ExpressionKind::And(parts) | ExpressionKind::Or(parts) => left.extend(parts),
-                _ => return false,
-            }
-        }
-
-        true
     }
 
     // What a name bound in a block is, for a message.
@@ -1223,8 +1199,7 @@ impl<'a> Grounder<'a> {
                 }
                 Bound::Written(value, kind, around) => Found::Written(*value, *kind, around.clone()),
                 Bound::Local(place, kind, _) => Found::Variable(*place, *kind),
-                Bound::Unknown(kind) => Found::Unknown(*kind),
-                Bound::Kept(place, kind, _) => Found::Kept(*place, *kind),
+                Bound::Kept(place, kind, _) | Bound::Parameter(place, kind) => Found::Kept(*place, *kind),
             });
         }
 
@@ -1261,14 +1236,16 @@ impl<'a> Grounder<'a> {
 
                 let gives = self.result_kind(definition.type_name())?;
                 if let Some(declaration) = table {
-                    // The value that is written for these constants, or the one for all of them.
+                    // The value that is written for these constants, or the one for all of them; by a position where an index follows the state.
                     let indices = self.tables.get(&symbol)?.indices.clone();
                     let chosen = self.arguments(reference, &indices, bindings)?;
-                    let ways = self.ways(&chosen, &indices);
-                    let entries = &self.tables.get(&symbol)?.entries;
-                    let alternatives = ways.into_iter().map(|(constants, guards)| (guards, Found::Written(entries.get(&constants).copied().unwrap_or(declaration.body), gives, Bindings::default())));
-                    let failing = self.failing_of(&chosen);
-                    return one_of(alternatives.collect(), bindings, failing);
+                    let constants: Option<Vec<usize>> = chosen.iter().map(|chosen| if let Chosen::Constant(constant) = chosen { Some(*constant) } else { None }).collect();
+                    let Some(constants) = constants else {
+                        return Some(Found::Tabled(symbol, gives, bindings.clone(), self.position(&chosen, &indices)));
+                    };
+
+                    let entry = self.tables.get(&symbol)?.entries.get(&constants).copied().unwrap_or(declaration.body);
+                    return Some(Found::Written(entry, gives, Bindings::default()));
                 }
 
                 let types = self.parameter_types(definition.parameters())?;
@@ -1276,45 +1253,21 @@ impl<'a> Grounder<'a> {
                     return None;
                 }
 
-                // An argument for a parameter that the function never reads is checked here too, all through.
+                // Every argument is checked here, all through, also one the function never reads.
+                // One of a wrong type was reported, and a function given it would work out nothing that means anything.
+                let errors = self.errors.len();
                 for (&argument, &wanted) in reference.arguments.iter().zip(&types) {
-                    if !matches!(wanted, ValueKind::Enum(_)) {
-                        self.check_types(argument, wanted, bindings);
-                    }
+                    self.check_types(argument, wanted, bindings);
                 }
 
-                // The arguments for parameters of an enum, each a constant or one of them by the state.
-                let enumerations: Vec<usize> = types.iter().filter_map(|kind| if let ValueKind::Enum(enumeration) = kind { Some(*enumeration) } else { None }).collect();
-                let mut chosen = Vec::new();
-                for (&argument, kind) in reference.arguments.iter().zip(&types) {
-                    if let ValueKind::Enum(enumeration) = kind {
-                        chosen.push(self.argument(argument, *enumeration, bindings)?);
-                    }
-                }
-
-                // Each way also binds every parameter, and what is remembered keeps a copy of it.
-                let ways = self.ways(&chosen, &enumerations);
-                let bound = ways.len().saturating_mul(definition.parameters().len()).saturating_mul(2 * std::mem::size_of::<Binding>());
-                if ways.len() > 1 && !self.grow(bound) {
+                if self.errors.len() > errors {
                     return None;
                 }
 
-                let alternatives = ways.into_iter().map(|(constants, guards)| {
-                    let mut constants = constants.into_iter();
-                    let bounds: Vec<Bound> = reference
-                        .arguments
-                        .iter()
-                        .zip(&types)
-                        .map(|(&argument, &kind)| match kind {
-                            // There is one constant for each parameter of an enum.
-                            ValueKind::Enum(_) => constants.next().map_or(Bound::Unknown(kind), Bound::Constant),
-                            _ => Bound::Written(argument, kind, bindings.clone()),
-                        })
-                        .collect();
-                    (guards, Found::Definition(symbol, definition, Bindings::new(definition.parameters(), bounds), gives))
-                });
-                let alternatives = alternatives.collect();
-                one_of(alternatives, bindings, self.failing_of(&chosen))
+                Some(match definition {
+                    Definition::Const(_) => Found::Definition(symbol, definition, Bindings::default(), gives),
+                    Definition::Function(_) => Found::Call(symbol, &reference.arguments, bindings.clone(), gives),
+                })
             }
             SymbolKind::Constant => {
                 if reference.brackets != Brackets::None {
@@ -1346,12 +1299,13 @@ impl<'a> Grounder<'a> {
                 let Declaration { base, indices, kind } = self.declarations.get(&symbol)?;
                 let (base, indices, kind) = (*base, indices.clone(), *kind);
                 let chosen = self.arguments(reference, &indices, bindings)?;
-                let alternatives = self.ways(&chosen, &indices).into_iter().map(|(constants, guards)| {
-                    let offset = indices.iter().zip(&constants).fold(0, |offset, (&enumeration, &constant)| offset * self.enumerations[enumeration].constants.len() + self.constants[constant].position);
-                    (guards, Found::Variable(base + offset, kind))
-                });
-                let alternatives = alternatives.collect();
-                one_of(alternatives, bindings, self.failing_of(&chosen))
+                let position = self.position(&chosen, &indices);
+                let count = indices.iter().map(|&enumeration| self.enumerations[enumeration].constants.len()).product();
+                let fixed: Option<i64> = position.iter().map(|&(chosen, times, _)| if let Chosen::Constant(constant) = chosen { Some(times * self.constants[constant].position as i64) } else { None }).sum();
+                Some(match fixed {
+                    Some(offset) => Found::Variable(base + offset as usize, kind),
+                    None => Found::Indexed(base, count, kind, bindings.clone(), position),
+                })
             }
         }
     }
@@ -1533,6 +1487,8 @@ impl<'a> Grounder<'a> {
 
     // A value that has to be known before the search, such as the bound of a range.
     fn constant(&mut self, expression: usize, wanted: ValueKind) -> Option<i64> {
+        let uses: Vec<usize> = self.index.within(self.span(expression)).iter().map(|o| o.symbol).filter(|symbol| self.definitions.contains_key(symbol)).collect();
+        self.compile_definitions(uses);
         let before = self.errors.len();
         self.fixed = Some(self.span(expression).clone());
         let code = self.typed(expression, wanted, &Bindings::default());
@@ -1558,91 +1514,22 @@ impl<'a> Grounder<'a> {
     }
 
     // Grounds one expression, written there. After a mistake the steps mean nothing, but going on finds the mistakes in the rest too.
-    // An enum argument met inside is asked for and not compiled in place; the outermost compile works out what was asked and goes again.
-    // A deep chain of calls then costs rounds in a loop and not the stack.
     fn code(&mut self, whole: &Span, first: Vec<Task<'a>>) -> Code {
-        if self.depth > 0 {
-            return self.code_once(whole, first);
-        }
+        self.code_from(whole, first, 0)
+    }
 
+    // The same with the kept values that are given taking the first places.
+    // Every code works in its own kept values, so one compiled inside another gives the places it took back.
+    fn code_from(&mut self, whole: &Span, first: Vec<Task<'a>>, given: u32) -> Code {
         let opened = self.open_scope();
-        self.depth = 1;
-        self.kept = 0;
-        let code = loop {
-            if let Some(code) = self.code_round(whole, first.clone()) {
-                break code;
-            }
-
-            // What is worked out for the arguments only decides how they are written, so its places are given back for the next round.
-            let kept = self.kept;
-            self.work_asked();
-            self.kept = kept;
-        };
-
-        self.depth = 0;
+        let kept = std::mem::replace(&mut self.kept, given);
+        let code = self.code_once(whole, first);
+        self.kept = kept;
         if opened {
             self.close_scope();
         }
 
         code
-    }
-
-    // One try: None, with what it did taken back, if it asked for enum arguments that are not worked out yet.
-    fn code_round(&mut self, whole: &Span, tasks: Vec<Task<'a>>) -> Option<Code> {
-        let (errors, bytes, settled, remembered) = (self.errors.len(), self.bytes, self.settled.len(), self.remembered.len());
-        let (claims, nested, kept) = (self.claims.len(), self.nested.len(), self.kept);
-        let code = self.code_once(whole, tasks);
-        if self.asked.is_empty() {
-            return Some(code);
-        }
-
-        // What it found came with errors that are taken back, so none of it is kept.
-        self.errors.truncate(errors);
-        self.bytes = bytes;
-        self.claims.truncate(claims);
-        self.nested.truncate(nested);
-        // The values of functions get the same places again, so what was worked out for them is found again.
-        self.kept = kept;
-        for key in self.settled.drain(settled..) {
-            self.constant_values.remove(&key);
-        }
-
-        for key in self.remembered.drain(remembered..) {
-            if let Some(found) = &mut self.found {
-                found.remove(&key);
-            }
-        }
-
-        None
-    }
-
-    // Works out the enum arguments asked for, each after those it asks for in turn, from a list and not by calls.
-
-    fn work_asked(&mut self) {
-        let mut left: Vec<(usize, ValueKind, Bindings<'a>)> = std::mem::take(&mut self.asked).into_iter().rev().collect();
-        while let Some((argument, wanted, bindings)) = left.pop() {
-            let key = (argument, wanted, self.shape(&bindings));
-            if self.worked.contains_key(&key) {
-                continue;
-            }
-
-            let errors = self.errors.len();
-            // Only judged here, so the arguments inside that are judged already are not unfolded again.
-            let judging = std::mem::replace(&mut self.judging, true);
-            let round = self.code_round(self.span(argument), value_tasks(argument, wanted, &bindings));
-            self.judging = judging;
-            match round {
-                Some(code) => {
-                    let said = self.errors.split_off(errors);
-                    self.worked.insert(key, (code, said));
-                }
-                None => {
-                    let asked = std::mem::take(&mut self.asked);
-                    left.push((argument, wanted, bindings));
-                    left.extend(asked.into_iter().rev());
-                }
-            }
-        }
     }
 
     fn code_once(&mut self, whole: &Span, first: Vec<Task<'a>>) -> Code {
@@ -1673,26 +1560,21 @@ impl<'a> Grounder<'a> {
 
             match task {
                 Task::Condition(expression, bindings, operand) => self.condition_tasks(expression, bindings, operand, &mut skips, &mut inside),
-                Task::Number(expression, bindings, times) => self.number_tasks(expression, bindings, times, &mut skips, &mut inside),
+                Task::Number(expression, bindings, times) => self.number_tasks(expression, bindings, times, &mut inside),
                 Task::Value(expression, bindings, times) => match self.name_of(expression) {
                     Some(reference) => {
                         if let Some(found) = self.find(reference, &bindings) {
-                            self.found_tasks(found, times, &mut skips, &mut inside);
+                            self.found_tasks(found, times, &mut inside);
                         }
                     }
-                    None => self.number_tasks(expression, bindings, times, &mut skips, &mut inside),
+                    None => self.number_tasks(expression, bindings, times, &mut inside),
                 },
-                Task::Guards(guards, bindings) => {
-                    let failed = landing(&mut skips);
-                    inside.extend(guard_tasks(&guards, &bindings, failed));
-                    inside.push(Task::Land(failed));
-                }
                 Task::Emit(op) => out.emit(op),
                 Task::Begin => out.begin(),
                 Task::Join(times) => out.join(times),
-                Task::Store(place, span) => out.store(place, span, &|steps| self.largest(steps).is_some()),
+                Task::Store(place, span) => out.store(place, span, &|steps, links| self.largest(steps, links).is_some()),
                 Task::Combine(arithmetic, span, certain) => {
-                    let mistake = out.combine(arithmetic, span, &|steps| self.largest(steps).is_some());
+                    let mistake = out.combine(arithmetic, span, &|steps, links| self.largest(steps, links).is_some());
                     self.certain(mistake, span, certain);
                 }
                 Task::Clamp(bounded, span, certain) => self.certain(out.clamp(bounded, span), span, certain),
@@ -1725,12 +1607,49 @@ impl<'a> Grounder<'a> {
                 }
                 Task::Block(statements, bindings, kind, end, last) => self.block_tasks(statements, bindings, (kind, end, last), &mut skips, &mut inside),
                 Task::Attempt => out.attempt(),
-                Task::Opaque(fails, span) => {
-                    if fails {
-                        out.places.push((out.steps.len(), span.clone()));
+                // A small function is written in: its steps are copied, with its values moved to the places of this call.
+                // Its own small functions are written in it already, so what is copied stays small.
+                Task::Call(code, first, _) if code.steps.len() <= INLINE_STEPS => {
+                    let slots = code.steps.iter().map(|op| match *op {
+                        Op::Load(_, place) | Op::Store(place) => place + 1,
+                        Op::Call(_, from, count) => from + count,
+                        _ => 0,
+                    });
+                    self.kept = self.kept.max(first + slots.max().unwrap_or(0));
+                    // A function starts with the answer true, and gives it back if it decides none; what decides one right away leaves this out later.
+                    out.steps.push(Op::Constant(true));
+
+                    let offset = out.steps.len();
+                    out.places.extend(code.places.iter().flat_map(|places| &places.steps).map(|(at, span)| (offset + at, span.clone())));
+                    let returns = self.function_bounds.get(&(Arc::as_ptr(&code) as usize)).copied().flatten().is_none().then(|| code.places.as_ref().map(|places| places.whole.clone()));
+                    for &op in &code.steps {
+                        let op = match op {
+                            Op::Load(times, place) => Op::Load(times, place + first),
+                            Op::Store(place) => Op::Store(place + first),
+                            Op::SkipIf(when, to) => Op::SkipIf(when, to + offset as u32),
+                            Op::Call(function, from, count) => Op::Call(out.call(&code.calls[function as usize]), from + first, count),
+                            Op::Table(table) => Op::Table(out.table(&code.tables[table as usize])),
+                            op => op,
+                        };
+                        out.steps.push(op);
                     }
 
-                    out.steps.push(Op::Load(1, OPAQUE));
+                    // What it gives has to fit in 64 bits where it leaves it, as a call checks: kept for a moment and read back.
+                    if let Some(whole) = returns {
+                        let place = self.kept;
+                        self.kept += 1;
+                        out.places.extend(whole.map(|whole| (out.steps.len(), whole)));
+                        out.steps.extend([Op::Store(place), Op::Load(1, place)]);
+                    }
+                }
+                Task::Release(first) => self.kept = first,
+                Task::Call(code, first, count) => {
+                    let function = out.call(&code);
+                    out.steps.push(Op::Call(function, first, count));
+                }
+                Task::Table(table) => {
+                    let place = out.table(&table);
+                    out.steps.push(Op::Table(place));
                 }
                 Task::ClaimOpen => {
                     let fresh = Steps { binary: self.binary.clone(), ..Steps::default() };
@@ -1756,10 +1675,10 @@ impl<'a> Grounder<'a> {
                     out.steps.push(Op::Claim(place as u32));
                 }
                 Task::Leave(symbol, is_bool, arguments) => {
-                    if let Some(value) = out.settle(is_bool)
+                    let reads = |code: &Arc<Code>| self.function_reads.get(&(Arc::as_ptr(code) as usize)).copied().unwrap_or(true);
+                    if let Some(value) = out.settle(is_bool, &reads)
                         && let Some(arguments) = arguments
                     {
-                        self.settled.push((symbol, arguments.clone()));
                         self.constant_values.insert((symbol, arguments), value);
                     }
                 }
@@ -1771,10 +1690,24 @@ impl<'a> Grounder<'a> {
 
     // The code of finished steps, with where it is written if working it out can fail.
     fn finish(&self, out: Steps, whole: &Span) -> Code {
-        let Steps { mut steps, places, .. } = out;
+        let Steps { steps, places, calls, tables, .. } = out;
+        let reads = |code: &Arc<Code>| self.function_reads.get(&(Arc::as_ptr(code) as usize)).copied().unwrap_or(true);
+        let (mut more_calls, mut more_tables) = (calls.clone(), tables.clone());
+        let written = Code { steps, places: Some(Box::new(Places { whole: whole.clone(), steps: places })), calls, tables };
+        let cost = |code: &Arc<Code>| self.function_costs.get(&(Arc::as_ptr(code) as usize)).copied().unwrap_or(usize::MAX);
+        let fits = |code: &Arc<Code>| self.function_bounds.get(&(Arc::as_ptr(code) as usize)).copied().flatten().is_some();
+        let (mut steps, places, mut calls, mut tables) = match propagate(&written, &mut more_calls, &mut more_tables, &Functions { reads: &reads, cost: &cost, fits: &fits }) {
+            Some((steps, places)) => (steps, places, more_calls, more_tables),
+            None => {
+                let mut written = written;
+                let places = written.places.take().map(|places| places.steps).unwrap_or_default();
+                (std::mem::take(&mut written.steps), places, std::mem::take(&mut written.calls), std::mem::take(&mut written.tables))
+            }
+        };
         steps.shrink_to_fit();
-        let fails = self.largest(&steps).is_none();
-        Code { steps, places: fails.then(|| Box::new(Places { whole: whole.clone(), steps: places })) }
+        prune(&mut steps, &mut calls, &mut tables);
+        let fails = self.largest(&steps, Links { calls: &calls, tables: &tables }).is_none();
+        Code { steps, places: fails.then(|| Box::new(Places { whole: whole.clone(), steps: places })), calls, tables }
     }
 
     // Reports a mistake with constants, unless it depends on an argument: then the play may never get there.
@@ -1785,7 +1718,7 @@ impl<'a> Grounder<'a> {
     }
 
     // The largest absolute value the steps can end with, or None if working them out can fail.
-    fn largest(&self, steps: &[Op]) -> Option<u128> {
+    fn largest(&self, steps: &[Op], links: Links) -> Option<u128> {
         let bound = |variable: u32| match self.variables.get(variable as usize) {
             Some(Variable { min, max, .. }) => u128::from(min.unsigned_abs().max(max.unsigned_abs())),
             None => (variable as usize).checked_sub(self.variables.len()).and_then(|place| self.locals.get(place)).copied().unwrap_or(0),
@@ -1803,7 +1736,10 @@ impl<'a> Grounder<'a> {
                     let largest = kept.entry(*place).or_default();
                     *largest = (*largest).max(std::mem::take(&mut number));
                 }
-                Op::Load(times, place) => number = number.saturating_add(size(*times).saturating_mul(kept.get(place).copied().unwrap_or(0))),
+                Op::Load(times, place) => {
+                    let value = kept.get(place).copied().unwrap_or_else(|| self.parameter_bounds.get(*place as usize).copied().unwrap_or(0));
+                    number = number.saturating_add(size(*times).saturating_mul(value));
+                }
                 Op::Add(times, variable) => number = number.saturating_add(size(*times).saturating_mul(bound(*variable))),
                 Op::AddConstant(n) => number = number.saturating_add(size(*n)),
                 Op::Test(..) => number = 0,
@@ -1840,6 +1776,17 @@ impl<'a> Grounder<'a> {
                 }
                 // Reading a claim fails where its condition failed.
                 Op::Claim(_) => return None,
+                // A function gives at most what it was found to give when it was compiled; one that can fail makes this fail.
+                Op::Call(function, ..) => {
+                    let callee = links.calls.get(*function as usize)?;
+                    number = number.saturating_add(self.function_bounds.get(&(Arc::as_ptr(callee) as usize)).copied().flatten()?);
+                }
+                // Every variable of a block has the range of its declaration.
+                Op::Index(first, _) => number = bound(*first),
+                Op::Table(table) => {
+                    let largest = |table: &Arc<[i64]>| self.slice_bounds.get(&(Arc::as_ptr(table).cast::<i64>() as usize)).copied();
+                    number = links.tables.get(*table as usize).map_or(0, |table| largest(table).unwrap_or_else(|| table.iter().map(|&n| size(n)).max().unwrap_or(0)));
+                }
                 Op::TestVariable(..) | Op::Stage(..) | Op::Constant(_) | Op::Flip => {}
             }
 
@@ -1852,7 +1799,7 @@ impl<'a> Grounder<'a> {
     }
 
     // What `find` found, as a condition when it is a bool, otherwise added to the running number.
-    fn found_tasks(&mut self, found: Found<'a>, times: i64, skips: &mut Vec<Vec<usize>>, tasks: &mut Vec<Task<'a>>) {
+    fn found_tasks(&mut self, found: Found<'a>, times: i64, tasks: &mut Vec<Task<'a>>) {
         let unknown = |kind: ValueKind| Task::Emit(if kind == ValueKind::Bool { Op::TestVariable(UNKNOWN, Operator::Equal, 1) } else { Op::Add(1, UNKNOWN) });
         match found {
             Found::Bool(on) => tasks.push(Task::Emit(Op::Constant(on))),
@@ -1862,64 +1809,30 @@ impl<'a> Grounder<'a> {
             Found::Written(value, ValueKind::Bool, bindings) => tasks.push(Task::Condition(value, bindings, false)),
             Found::Written(value, ValueKind::Int, bindings) => tasks.push(Task::Number(value, bindings, times)),
             Found::Written(value, _, bindings) => tasks.push(Task::Value(value, bindings, times)),
-            Found::Unknown(kind) => tasks.push(unknown(kind)),
             // A bool kept as 0 or 1 is read into the answer, and the running number is left as it was.
             Found::Kept(place, ValueKind::Bool) => tasks.extend([Op::Save, Op::Load(1, place), Op::Test(Operator::Equal, 1), Op::Count(0)].map(Task::Emit)),
             Found::Kept(place, _) => tasks.push(Task::Emit(Op::Load(times, place))),
-            // The arguments that can fail are worked out with the ones a choice looks at, once.
-            Found::Checked(bindings, failing, found) if matches!(*found, Found::Choice(..)) => {
-                let Found::Choice(_, alternatives) = *found else {
-                    unreachable!("just matched");
+            // A bool is read into the answer, and the running number is left as it was.
+            Found::Indexed(base, count, kind, bindings, position) => {
+                let read = Task::Emit(Op::Index(base as u32, count as u32));
+                let position = self.position_tasks(&position, &bindings);
+                read_tasks(kind, position, read, times, tasks);
+            }
+            Found::Tabled(symbol, kind, bindings, position) => {
+                let Some((table, position)) = self.table_slice(symbol, &position) else {
+                    return tasks.push(unknown(kind));
                 };
-                self.choice_tasks(bindings, alternatives, &failing, times, skips, tasks);
-            }
-            Found::Checked(bindings, failing, found) => {
-                // Each is worked out and counted 0 times: only its failure matters.
-                for expression in failing {
-                    let value = self.argument_value(expression, &bindings);
-                    tasks.extend([Task::Begin, value, Task::Join(0)]);
-                }
 
-                self.found_tasks(*found, times, skips, tasks);
+                let position = self.position_tasks(&position, &bindings);
+                read_tasks(kind, position, Task::Table(table), times, tasks);
             }
-            Found::Choice(bindings, alternatives) => self.choice_tasks(bindings, alternatives, &[], times, skips, tasks),
-            // A const is worked out before the search, so what its functions read matters.
-            Found::Definition(_, definition, bindings, kind) if self.checking && (self.fixed.is_none() || matches!(definition, Definition::Const(_))) => {
-                for binding in bindings.iter() {
-                    if let Bound::Written(argument, kind, around) = &binding.bound {
-                        tasks.extend([Task::Begin, written(*argument, *kind, around.clone()), Task::Join(1)]);
-                    }
-                }
-
-                tasks.push(unknown(kind));
-            }
+            Found::Call(symbol, arguments, bindings, kind) => self.call_tasks(symbol, arguments, &bindings, kind, times, tasks),
+            // While consts are checked on their own, the ones they use are not written in.
+            Found::Definition(.., kind) if self.checking => tasks.push(unknown(kind)),
+            // A const is worked out once, the first time it is read, and its value is remembered.
             Found::Definition(symbol, definition, bindings, kind) => {
-                // Only arguments that are constants of an enum are remembered.
-                let constant = |binding: &Binding| if let Bound::Constant(constant) = binding.bound { Some(constant) } else { None };
-                let arguments: Option<Vec<usize>> = bindings.iter().map(constant).collect();
-                let known = arguments.as_ref().and_then(|arguments| self.constant_values.get(&(symbol, arguments.clone()))).copied();
-                let leave = Task::Leave(symbol, kind == ValueKind::Bool, arguments);
-                // Every argument is worked out once, at the call, as in C#: one the function never reads still fails there.
-                // A number or a name cannot fail, so it stays written in, where it can be worked out before the search.
-                let mut bounds = Vec::new();
-                for parameter in definition.parameters() {
-                    let bound = match bindings.get(&parameter.name.text).cloned() {
-                        Some(Bound::Written(argument, kind, around)) if !self.plain(argument) => {
-                            let place = self.kept;
-                            self.kept += 1;
-                            let span = &self.tree.expressions[argument].span;
-                            tasks.push(Task::Begin);
-                            tasks.extend(kept_tasks(argument, kind, &around));
-                            tasks.extend([Task::Store(place, span), Task::Join(0)]);
-                            Bound::Kept(place, kind, false)
-                        }
-                        Some(bound) => bound,
-                        None => continue,
-                    };
-                    bounds.push(bound);
-                }
-
-                let bindings = Bindings::new(definition.parameters(), bounds);
+                let known = self.constant_values.get(&(symbol, Vec::new())).copied();
+                let leave = Task::Leave(symbol, kind == ValueKind::Bool, Some(Vec::new()));
                 match (kind == ValueKind::Bool, known) {
                     (true, Some(value)) => tasks.push(Task::Emit(Op::Constant(value == 1))),
                     (true, None) => tasks.extend([Task::Open, Task::Body(definition, bindings, kind), leave]),
@@ -1930,61 +1843,143 @@ impl<'a> Grounder<'a> {
         }
     }
 
-    // One of the alternatives by the guards that hold, the last one where none of the others does.
-    // Every expression the guards look at, and every argument that can fail, is worked out once before and kept.
-    fn choice_tasks(&mut self, bindings: Bindings<'a>, alternatives: Vec<(Guards, Found<'a>)>, failing: &[usize], times: i64, skips: &mut Vec<Vec<usize>>, tasks: &mut Vec<Task<'a>>) {
+    // A call: every argument is worked out once, at the call, as in C#, and kept in a place of its own; the function gets them in that order.
+    // One whose arguments are all known and that reads nothing of the state is worked out now, and its value stands there.
+    fn call_tasks(&mut self, symbol: usize, arguments: &'a [usize], bindings: &Bindings<'a>, kind: ValueKind, times: i64, tasks: &mut Vec<Task<'a>>) {
+        let unknown = Task::Emit(if kind == ValueKind::Bool { Op::TestVariable(UNKNOWN, Operator::Equal, 1) } else { Op::Add(1, UNKNOWN) });
+        let reads = self.functions.get(&symbol).map(|compiled| compiled.reads);
+        if let Some(fixed) = self.fixed.clone()
+            && (reads == Some(true) || reads.is_none() && self.names_a_variable(symbol))
+        {
+            let wanted = if kind == ValueKind::Bool { "bool" } else { "number" };
+            self.errors.push(Diagnostic::error(format!("expected a constant {wanted}"), fixed, "calls a function that reads the state"));
+            return tasks.push(unknown);
+        }
+
+        // One with a mistake of its own was reported.
+        let Some(Compiled { code, types, .. }) = self.functions.get(&symbol).cloned() else {
+            return tasks.push(unknown);
+        };
+
         let tree = self.tree;
-        let mut kept: Vec<(usize, u32)> = Vec::new();
-        let looked_at = alternatives.iter().flat_map(|(guards, _)| guards.iter().map(|&(expression, _)| expression));
-        for expression in failing.iter().copied().chain(looked_at.collect::<Vec<_>>()) {
-            if kept.iter().any(|&(known, _)| known == expression) {
+        let (first, count) = (self.kept, types.len() as u32);
+        self.kept += count;
+        let is_bool = kind == ValueKind::Bool;
+        tasks.push(if is_bool { Task::Open } else { Task::Begin });
+        for (place, (&argument, &kind)) in (first..).zip(arguments.iter().zip(&types)) {
+            tasks.push(Task::Begin);
+            tasks.extend(kept_tasks(argument, kind, bindings));
+            tasks.extend([Task::Store(place, &tree.expressions[argument].span), Task::Join(0)]);
+        }
+
+        // What a condition gives is its answer; the running number is put back as it was.
+        if is_bool {
+            tasks.extend([Task::Emit(Op::Save), Task::Call(code, first, count), Task::Emit(Op::Count(0)), Task::Leave(symbol, true, None)]);
+        } else {
+            tasks.extend([Task::Call(code, first, count), Task::Leave(symbol, false, None), Task::Join(times)]);
+        }
+
+        // Once the function has its values, their places are free for what comes after.
+        tasks.push(Task::Release(first));
+    }
+
+    // Whether a function names a variable, itself or in a const or a function it uses.
+    fn names_a_variable(&self, symbol: usize) -> bool {
+        let mut seen = HashSet::from([symbol]);
+        let mut left = vec![symbol];
+        while let Some(symbol) = left.pop() {
+            let Some(definition) = self.definitions.get(&symbol) else {
+                continue;
+            };
+
+            for occurrence in self.index.within(definition.body()) {
+                if matches!(self.names.symbols[occurrence.symbol].kind, SymbolKind::Bool | SymbolKind::Variable) {
+                    return true;
+                }
+
+                if seen.insert(occurrence.symbol) {
+                    left.push(occurrence.symbol);
+                }
+            }
+        }
+
+        false
+    }
+
+    // Compiles the functions these consts and functions use and then them, each after the ones it uses, from a list and not by calls.
+    // Each is compiled once; while variables are declared, one that names a variable not declared yet waits.
+    fn compile_definitions(&mut self, roots: Vec<usize>) {
+        let mut left: Vec<(usize, bool)> = roots.into_iter().rev().map(|symbol| (symbol, false)).collect();
+        while let Some((symbol, used_first)) = left.pop() {
+            let Some(definition) = self.definitions.get(&symbol).copied() else {
+                continue;
+            };
+
+            if !used_first {
+                if self.visited.insert(symbol) {
+                    left.push((symbol, true));
+                    let uses = self.index.within(definition.body()).iter().filter(|o| o.symbol != symbol && self.definitions.contains_key(&o.symbol));
+                    left.extend(uses.map(|o| (o.symbol, false)).collect::<Vec<_>>());
+                }
+
                 continue;
             }
 
-            let place = self.kept;
-            self.kept += 1;
-            let value = self.argument_value(expression, &bindings);
-            tasks.extend([Task::Begin, value, Task::Store(place, &tree.expressions[expression].span), Task::Join(0)]);
-            kept.push((expression, place));
-        }
+            let Definition::Function(declaration) = definition else {
+                if let Definition::Const(declaration) = definition
+                    && !declaration.indices.is_empty()
+                {
+                    self.work_out_entries(symbol, declaration);
+                }
 
-        // A number is worked out on its own, because deciding between them uses the running number.
-        let is_bool = alternatives.first().is_some_and(|(_, found)| found.kind() == ValueKind::Bool);
-        if !is_bool {
-            tasks.push(Task::Begin);
-        }
+                continue;
+            };
 
-        let (end, last) = (landing(skips), alternatives.len().saturating_sub(1));
-        for (i, (guards, found)) in alternatives.into_iter().enumerate() {
-            // The last one is all that is left.
-            if i == last {
-                self.found_tasks(found, 1, skips, tasks);
-                break;
+            let waits = self.declaring && self.index.within(definition.body()).iter().any(|o| match self.names.symbols[o.symbol].kind {
+                SymbolKind::Bool | SymbolKind::Variable => !self.declarations.contains_key(&o.symbol),
+                SymbolKind::Function => !self.functions.contains_key(&o.symbol),
+                _ => false,
+            });
+            if waits {
+                self.visited.remove(&symbol);
+                continue;
             }
 
-            let next = landing(skips);
-            for (expression, position) in guards {
-                let place = kept.iter().find(|&&(known, _)| known == expression).map_or(0, |&(_, place)| place);
-                tasks.extend([Task::Open, Task::Emit(Op::Load(1, place)), Task::Emit(Op::AddConstant(-position)), Task::Close(Operator::Equal), Task::SkipIf(false, next)]);
-            }
-
-            self.found_tasks(found, 1, skips, tasks);
-            tasks.extend([Task::Skip(end), Task::Land(next)]);
-        }
-
-        tasks.push(Task::Land(end));
-        if !is_bool {
-            tasks.push(Task::Join(times));
+            self.compile_function(symbol, declaration);
         }
     }
 
-    // The steps of an enum argument; while another argument is only judged, one judged already stands for itself, so it is not unfolded again.
-    fn argument_value(&mut self, expression: usize, bindings: &Bindings<'a>) -> Task<'a> {
-        let shape = self.shape(bindings);
-        match self.follows.get(&(expression, shape)) {
-            Some(&fails) if self.judging => Task::Opaque(fails, &self.tree.expressions[expression].span),
-            _ => Task::Value(expression, bindings.clone(), 1),
-        }
+    // Compiles a function on its own: its parameters are the first kept values, in order.
+    fn compile_function(&mut self, symbol: usize, declaration: &'a FunctionDeclaration) {
+        let (Some(types), Some(kind)) = (self.parameter_types(&declaration.parameters), self.result_kind(&declaration.type_name)) else {
+            return;
+        };
+
+        let at = std::mem::replace(&mut self.at, declaration.name.span.clone());
+        let bounds: Vec<Bound> = (0..).zip(&types).map(|(place, &kind)| Bound::Parameter(place, kind)).collect();
+        let bindings = Bindings::new(&declaration.parameters, bounds);
+        // A parameter can be any value of its type, so what the function works out is bounded by that.
+        self.parameter_bounds = types.iter().map(|&kind| match kind {
+            ValueKind::Bool => 1,
+            ValueKind::Enum(enumeration) => self.enumerations[enumeration].constants.len().saturating_sub(1) as u128,
+            ValueKind::Int | ValueKind::Stage => 1 << 63,
+        }).collect();
+        let code = self.code_from(&declaration.block, vec![Task::Body(Definition::Function(declaration), bindings, kind)], types.len() as u32);
+        let bound = self.largest(&code.steps, code.links());
+        self.parameter_bounds.clear();
+        self.at = at;
+        let reads = code.steps.iter().any(|op| matches!(op, Op::Add(..) | Op::TestVariable(..) | Op::Claim(_) | Op::Stage(..) | Op::Index(..)))
+            || code.calls.iter().any(|callee| self.function_reads.get(&(Arc::as_ptr(callee) as usize)).copied().unwrap_or(true));
+        let code = Arc::new(code);
+        self.function_reads.insert(Arc::as_ptr(&code) as usize, reads);
+        self.function_bounds.insert(Arc::as_ptr(&code) as usize, bound);
+        // Each function it calls is worked out once in a run, so it counts once.
+        let mut callees: Vec<usize> = code.calls.iter().map(|callee| Arc::as_ptr(callee) as usize).collect();
+        callees.sort_unstable();
+        callees.dedup();
+        let cost = callees.iter().fold(code.steps.len(), |cost, callee| cost.saturating_add(self.function_costs.get(callee).copied().unwrap_or(usize::MAX)));
+        self.function_costs.insert(Arc::as_ptr(&code) as usize, cost);
+        self.functions.insert(symbol, Compiled { code, types, reads });
     }
 
     // The first statement of a block of a function, then the rest of it.
@@ -2072,8 +2067,6 @@ impl<'a> Grounder<'a> {
             Statement::Move(Path { name: Name { span, .. }, .. }) | Statement::Assign(.., span) => {
                 self.errors.push(Diagnostic::error("a function cannot change the story", span.clone(), "a change").note("it works out a value: use `return`, `if`, `foreach` and values of its own"));
             }
-            // Once, where the function itself is looked through.
-            Statement::Print(..) if !self.checking => {}
             Statement::Print(..) => {
                 self.errors.push(Diagnostic::error("a function cannot print", self.at.clone(), "prints").note("use `print` in a rule, a checkpoint or an ending"));
             }
@@ -2102,7 +2095,7 @@ impl<'a> Grounder<'a> {
             ExpressionKind::Name(reference) => {
                 if let Some(found) = self.find(reference, &bindings) {
                     if found.kind() == ValueKind::Bool {
-                        return self.found_tasks(found, 1, skips, tasks);
+                        return self.found_tasks(found, 1, tasks);
                     }
 
                     let error = self.wrong_type(found.kind(), ValueKind::Bool, expression);
@@ -2141,7 +2134,7 @@ impl<'a> Grounder<'a> {
         }
     }
 
-    fn number_tasks(&mut self, expression: usize, bindings: Bindings<'a>, times: i64, skips: &mut Vec<Vec<usize>>, tasks: &mut Vec<Task<'a>>) {
+    fn number_tasks(&mut self, expression: usize, bindings: Bindings<'a>, times: i64, tasks: &mut Vec<Task<'a>>) {
         let tree = self.tree;
         let span = &tree.expressions[expression].span;
         // An argument can be a constant in one use and not in the next.
@@ -2151,7 +2144,7 @@ impl<'a> Grounder<'a> {
             ExpressionKind::Name(reference) => {
                 if let Some(found) = self.find(reference, &bindings) {
                     if found.kind() == ValueKind::Int {
-                        return self.found_tasks(found, times, skips, tasks);
+                        return self.found_tasks(found, times, tasks);
                     }
 
                     let error = self.wrong_type(found.kind(), ValueKind::Int, expression);
@@ -2413,26 +2406,20 @@ impl<'a> Grounder<'a> {
     fn check_definitions(&mut self, loaded: &'a Loaded) {
         self.checking = true;
         for definition in loaded.items().filter_map(|item| Definition::of(&item.kind)) {
+            let Definition::Const(declaration) = definition else {
+                continue;
+            };
+
             self.at = definition.name().span.clone();
-            let Definition::Function(declaration) = definition else {
-                if let (Definition::Const(declaration), Some(kind)) = (definition, self.result_kind(definition.type_name())) {
-                    for value in values_of(declaration.body, &declaration.entries) {
-                        self.fixed = Some(self.span(value).clone());
-                        self.typed(value, kind, &Bindings::default());
-                        self.fixed = None;
-                    }
-                }
-
+            let Some(kind) = self.result_kind(definition.type_name()) else {
                 continue;
             };
 
-            let (Some(types), Some(kind)) = (self.parameter_types(&declaration.parameters), self.result_kind(definition.type_name())) else {
-                continue;
-            };
-
-            let first = |&kind: &ValueKind| if let ValueKind::Enum(enumeration) = kind { Bound::Constant(self.enumerations[enumeration].constants[0]) } else { Bound::Unknown(kind) };
-            let bounds: Vec<Bound> = types.iter().map(first).collect();
-            self.code(&declaration.block, vec![Task::Body(definition, Bindings::new(&declaration.parameters, bounds), kind)]);
+            for value in values_of(declaration.body, &declaration.entries) {
+                self.fixed = Some(self.span(value).clone());
+                self.typed(value, kind, &Bindings::default());
+                self.fixed = None;
+            }
         }
 
         self.checking = false;
@@ -2591,7 +2578,7 @@ impl<'a> Grounder<'a> {
                 let place = self.variables.len() + locals;
                 if let Some(code) = self.typed(declaration.body, kind, &bindings) {
                     // Any 64-bit number, if it can fail.
-                    let largest = self.largest(&code.steps).unwrap_or(1 << 63);
+                    let largest = self.largest(&code.steps, code.links()).unwrap_or(1 << 63);
                     self.locals.truncate(locals);
                     self.locals.push(largest);
                     out.push(Change::Keep(place, code));
@@ -2625,7 +2612,7 @@ impl<'a> Grounder<'a> {
                     left.extend([Step::Else(out.len(), otherwise, bindings.clone(), locals), Step::Block(then, bindings, locals)]);
                     out.push(Change::Unless(condition, 0));
                 }
-                Statement::Assign(reference, arithmetic, value, span) => self.assign(reference, *arithmetic, *value, span, &bindings, &mut out),
+                Statement::Assign(reference, arithmetic, value, span) => self.assign(reference, *arithmetic, *value, span, (&bindings, locals), &mut out),
                 Statement::Print(pieces) => {
                     let parts = pieces.iter().filter_map(|piece| match piece {
                         Piece::Text(text) => Some(Part::Text(text.clone())),
@@ -2662,7 +2649,7 @@ impl<'a> Grounder<'a> {
 
         let code = code?;
         // Any 64-bit number, if it can fail; it only grows, so what was read before keeps a bound that holds.
-        let largest = self.largest(&code.steps).unwrap_or(1 << 63);
+        let largest = self.largest(&code.steps, code.links()).unwrap_or(1 << 63);
         let local = place - self.variables.len();
         if let Some(bound) = self.locals.get_mut(local) {
             *bound = (*bound).max(largest);
@@ -2672,32 +2659,18 @@ impl<'a> Grounder<'a> {
     }
 
     // `x = value` for any variable, `x += n` and the like for an int.
-    // With an index that follows the state, the one variable it names then is changed.
-    fn assign(&mut self, reference: &'a Reference, arithmetic: Option<Arithmetic>, value: usize, span: &Span, bindings: &Bindings<'a>, out: &mut Vec<Change>) {
+    // With an index that follows the state, its position is worked out once and kept in the place after the values of the block, and the one variable it names then is changed.
+    fn assign(&mut self, reference: &'a Reference, arithmetic: Option<Arithmetic>, value: usize, span: &Span, (bindings, locals): (&Bindings<'a>, usize), out: &mut Vec<Change>) {
         let n = reference.path.name.text.as_str();
         // Its brackets and arguments are checked the same way as where it is read.
-        let mut found = self.find(reference, bindings);
-        // Arguments of the index that can fail are worked out before the change, whichever variable it changes.
-        if let Some(Found::Checked(around, failing, inside)) = found {
-            let tasks = failing.into_iter().flat_map(|e| [Task::Begin, Task::Value(e, around.clone(), 1), Task::Join(0)]).collect();
-            let worked = self.code(&reference.span, tasks);
-            out.push(Change::Unless(worked, out.len() + 1));
-            found = Some(*inside);
-        }
-
-        let alternatives = match found {
-            Some(Found::Choice(_, alternatives)) => alternatives,
-            Some(found) => vec![(Vec::new(), found)],
-            None => return,
-        };
-        let Some((_, first)) = alternatives.first() else {
+        let Some(found) = self.find(reference, bindings) else {
             return;
         };
 
-        let fixed = match (reference.path.alone().and_then(|name| bindings.get(name)), first) {
+        let fixed = match (reference.path.alone().and_then(|name| bindings.get(name)), &found) {
             // A const table gives what is written for the constants.
-            (Some(Bound::Local(.., false) | Bound::Kept(.., false)), _) | (None, Found::Definition(_, Definition::Const(_), ..) | Found::Written(..)) => Some("const"),
-            (None, Found::Definition(..)) => Some("function"),
+            (Some(Bound::Local(.., false) | Bound::Kept(.., false)), _) | (None, Found::Definition(_, Definition::Const(_), ..) | Found::Written(..) | Found::Tabled(..)) => Some("const"),
+            (None, Found::Call(..)) => Some("function"),
             (Some(bound), _) => Some(self.bound_kind(bound)),
             (None, Found::Constant(..)) => Some("constant"),
             (None, Found::Bool(_)) => Some("bool value"),
@@ -2708,12 +2681,30 @@ impl<'a> Grounder<'a> {
             self.errors.push(Diagnostic::error(format!("`{n}` is a {what} and cannot be changed"), reference.span.clone(), what));
         }
 
-        let variables: Option<Vec<(Guards, usize)>> = alternatives.iter().map(|(guards, found)| if let Found::Variable(variable, _) = found { Some((guards.clone(), *variable)) } else { None }).collect();
-        let (Some(variables), Found::Variable(_, declared), None) = (variables, first, fixed) else {
+        if fixed.is_some() {
             return;
-        };
+        }
 
-        let (declared, span) = (*declared, span.clone());
+        let (variables, declared): (Vec<(Option<Code>, usize)>, ValueKind) = match found {
+            Found::Variable(variable, kind) => (vec![(None, variable)], kind),
+            Found::Indexed(base, count, kind, around, position) => {
+                let positions = self.positions(&position);
+                if !self.grow(positions.len().saturating_mul(3 * STEP)) {
+                    return;
+                }
+
+                let place = self.variables.len() + locals;
+                let tasks = self.position_tasks(&position, &around);
+                let worked = self.code(&reference.span, tasks);
+                self.locals.truncate(locals);
+                self.locals.push(count as u128);
+                out.push(Change::Keep(place, worked));
+                let variables = positions.into_iter().map(|at| (Some(Code::new(vec![Op::TestVariable(place as u32, Operator::Equal, at)])), base + at as usize));
+                (variables.collect(), kind)
+            }
+            _ => return,
+        };
+        let span = span.clone();
         let change: Box<dyn Fn(usize) -> Change> = match arithmetic {
             None => {
                 let Some(value) = self.typed(value, declared, bindings) else {
@@ -2738,17 +2729,17 @@ impl<'a> Grounder<'a> {
             }
         };
 
-        // Each but the last is skipped unless its guards hold, and ends by going past the rest.
+        // Each but the last is skipped unless it is at the position, and ends by going past the rest.
         let (first, last) = (out.len(), variables.len() - 1);
         let end = first + 3 * last + 1;
-        for (i, (guards, variable)) in variables.into_iter().enumerate() {
-            if i == last {
-                out.push(change(variable));
-                break;
+        for (i, (at, variable)) in variables.into_iter().enumerate() {
+            match at {
+                Some(at) if i < last => out.extend([Change::Unless(at, first + 3 * (i + 1)), change(variable), Change::Skip(end)]),
+                _ => {
+                    out.push(change(variable));
+                    break;
+                }
             }
-
-            let guard = self.code(&reference.span, vec![Task::Guards(guards, bindings.clone())]);
-            out.extend([Change::Unless(guard, first + 3 * (i + 1)), change(variable), Change::Skip(end)]);
         }
     }
 
@@ -2812,36 +2803,20 @@ impl<T: Clone + Eq + std::hash::Hash> Interned<T> {
         self.items.push(item);
         self.items.len() - 1
     }
-
-    fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    // Takes back what was added after the first `len`.
-    fn truncate(&mut self, len: usize) {
-        for item in self.items.drain(len.min(self.items.len())..) {
-            self.places.remove(&item);
-        }
-    }
 }
 
-// The one thing a name stands for, or a choice between several by what its arguments are in a state.
-// Arguments that can fail are worked out first: a choice of one needs no test, and the last one of several needs none either.
-fn one_of<'a>(mut alternatives: Vec<(Guards, Found<'a>)>, bindings: &Bindings<'a>, failing: Vec<usize>) -> Option<Found<'a>> {
-    let found = match alternatives.len() {
-        0 => None,
-        1 => alternatives.pop().map(|(_, found)| found),
-        _ => Some(Found::Choice(bindings.clone(), alternatives)),
-    }?;
-    Some(if failing.is_empty() { found } else { Found::Checked(bindings.clone(), failing, Box::new(found)) })
-}
+// Reads a value by a position: a bool into the answer, with the running number left as it was; any other added this many times.
+fn read_tasks<'a>(kind: ValueKind, position: Vec<Task<'a>>, read: Task<'a>, times: i64, tasks: &mut Vec<Task<'a>>) {
+    if kind == ValueKind::Bool {
+        tasks.push(Task::Emit(Op::Save));
+        tasks.extend(position);
+        tasks.extend([read, Task::Emit(Op::Test(Operator::Equal, 1)), Task::Emit(Op::Count(0))]);
+        return;
+    }
 
-// The steps that go to `failed` unless every one of these expressions is at its position.
-fn guard_tasks<'a>(guards: &[(usize, i64)], bindings: &Bindings<'a>, failed: usize) -> Vec<Task<'a>> {
-    let steps = |&(expression, position): &(usize, i64)| {
-        [Task::Open, Task::Value(expression, bindings.clone(), 1), Task::Emit(Op::AddConstant(-position)), Task::Close(Operator::Equal), Task::SkipIf(false, failed)]
-    };
-    guards.iter().flat_map(steps).collect()
+    tasks.push(Task::Begin);
+    tasks.extend(position);
+    tasks.extend([read, Task::Join(times)]);
 }
 
 // A new place to skip to.
@@ -2885,8 +2860,8 @@ enum Shape {
     FiresThen(Fired),
 }
 
-// The place of a value that stands only for something that follows the state; nothing keeps anything there.
-const OPAQUE: u32 = u32::MAX;
+// The most steps of a function that is written in where it is called, instead of called.
+const INLINE_STEPS: usize = 64;
 
 // The most steps of a kept value whose size is worked out before the search.
 const STORED_STEPS: usize = 256;
@@ -2905,14 +2880,41 @@ struct Steps {
     starts: Vec<usize>,
     // Whether each variable can only be 0 or 1, so that it counts for its own value.
     binary: Rc<Vec<bool>>,
+    // The functions the steps call and the tables they read by a position.
+    calls: Vec<Arc<Code>>,
+    tables: Vec<Arc<[i64]>>,
 }
 
 impl Steps {
+    // The place of a function among those the steps call.
+    fn call(&mut self, code: &Arc<Code>) -> u32 {
+        let place = self.calls.iter().position(|known| Arc::ptr_eq(known, code)).unwrap_or_else(|| {
+            self.calls.push(code.clone());
+            self.calls.len() - 1
+        });
+        place as u32
+    }
+
+    // The place of a table among those the steps read.
+    fn table(&mut self, table: &Arc<[i64]>) -> u32 {
+        let place = self.tables.iter().position(|known| Arc::ptr_eq(known, table)).unwrap_or_else(|| {
+            self.tables.push(table.clone());
+            self.tables.len() - 1
+        });
+        place as u32
+    }
+
     // Adds a step, or puts it together with the ones before it.
     fn emit(&mut self, op: Op) {
         let out = &mut self.steps;
         match (op, out.as_mut_slice()) {
             (Op::AddConstant(more), [.., Op::AddConstant(n)]) if n.checked_add(more).is_some() => *n += more,
+            // Counted 0 times, the test only gives its answer, and the number is left as it was.
+            (Op::Count(0), [.., Op::Save, test @ (Op::TestVariable(..) | Op::Constant(_))]) => {
+                let test = *test;
+                out.truncate(out.len() - 2);
+                out.push(test);
+            }
             // A variable that is only ever 0 or 1 counts for its own value; an int or an enum does not.
             (Op::Count(times), [.., Op::Save, Op::TestVariable(variable, Operator::Equal, 1)]) if self.binary.get(*variable as usize).copied().unwrap_or(false) => {
                 let add = Op::Add(times, *variable);
@@ -2949,16 +2951,16 @@ impl Steps {
     // `fits` says whether steps surely give a number within 64 bits.
     // Keeps the number worked out since the last start; where it may not fit in 64 bits, the step has its place.
     // A long value is taken to be one that may not, so that values kept inside values are not looked through again and again.
-    fn store(&mut self, place: u32, span: &Span, fits: &dyn Fn(&[Op]) -> bool) {
+    fn store(&mut self, place: u32, span: &Span, fits: &dyn Fn(&[Op], Links) -> bool) {
         let first = self.starts.last().map_or(0, |start| start + 1);
-        if self.steps.len() - first > STORED_STEPS || !fits(&self.steps[first..]) {
+        if self.steps.len() - first > STORED_STEPS || !fits(&self.steps[first..], Links { calls: &self.calls, tables: &self.tables }) {
             self.places.push((self.steps.len(), span.clone()));
         }
 
         self.steps.push(Op::Store(place));
     }
 
-    fn combine(&mut self, arithmetic: Arithmetic, span: &Span, fits: &dyn Fn(&[Op]) -> bool) -> Option<Reason> {
+    fn combine(&mut self, arithmetic: Arithmetic, span: &Span, fits: &dyn Fn(&[Op], Links) -> bool) -> Option<Reason> {
         let second = self.starts.pop().unwrap_or(0);
         let first = self.starts.last().map_or(0, |start| start + 1);
         let (left, right) = (&self.steps[first..second], &self.steps[second + 1..]);
@@ -2967,8 +2969,8 @@ impl Steps {
         let simple = match (sides, arithmetic) {
             ((Some(a), Some(b)), _) => combine(arithmetic, a, b).map_err(|reason| mistake = Some(reason)).ok().map(|n| vec![Op::AddConstant(n)]),
             // Spread over a sum only where the product surely fits, so that it is still checked where it may not.
-            ((Some(n), None), Arithmetic::Multiply) => scaled(right, n).filter(|steps| fits(steps)),
-            ((None, Some(n)), Arithmetic::Multiply) => scaled(left, n).filter(|steps| fits(steps)),
+            ((Some(n), None), Arithmetic::Multiply) => scaled(right, n).filter(|steps| fits(steps, Links { calls: &self.calls, tables: &self.tables })),
+            ((None, Some(n)), Arithmetic::Multiply) => scaled(left, n).filter(|steps| fits(steps, Links { calls: &self.calls, tables: &self.tables })),
             ((None, Some(0)), Arithmetic::Divide | Arithmetic::Remainder | Arithmetic::DivideUp | Arithmetic::DivideDown | Arithmetic::DivideNearest) => {
                 mistake = Some(Reason::DivisionByZero);
                 None
@@ -3022,15 +3024,33 @@ impl Steps {
         self.steps.truncate(start);
     }
 
-    // The end of a const or a function: if it reads nothing, its steps become its value.
-    fn settle(&mut self, is_bool: bool) -> Option<i64> {
+    // The end of a const or a call: if it reads nothing, its steps become its value.
+    // A call looks at nothing only if the function reads nothing of the state; the values it gets are kept in these steps.
+    fn settle(&mut self, is_bool: bool, reads: &dyn Fn(&Arc<Code>) -> bool) -> Option<i64> {
         let start = if is_bool { self.starts.pop()? } else { self.starts.last()? + 1 };
         let body = &self.steps[start..];
-        if body.is_empty() || body.iter().any(|op| matches!(op, Op::Add(..) | Op::TestVariable(..) | Op::Claim(_) | Op::Stage(..) | Op::Load(..))) {
+        // A kept value read here was put there by these steps, as the values of a function written in are.
+        let mut stored = HashSet::new();
+        for op in body {
+            let looks = match *op {
+                Op::Store(place) => {
+                    stored.insert(place);
+                    false
+                }
+                Op::Load(_, place) => !stored.contains(&place),
+                Op::Call(function, ..) => reads(&self.calls[function as usize]),
+                op => op.looks(),
+            };
+            if looks {
+                return None;
+            }
+        }
+
+        if body.is_empty() {
             return None;
         }
 
-        let (number, answer) = run::<i128>(&self.steps, start, &[]).ok()?;
+        let (number, answer) = run::<i128>(&self.steps, Links { calls: &self.calls, tables: &self.tables }, start, &[]).ok()?;
         self.steps.truncate(start);
         self.places.retain(|(step, _)| *step < start);
         self.steps.push(if is_bool { Op::Constant(answer) } else { Op::AddConstant(number) });

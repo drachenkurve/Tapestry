@@ -110,8 +110,8 @@ fn simplified_steps_end_the_same() {
         shorter += usize::from(simple.len() < steps.len());
         let known = slim::answers(&steps)[steps.len()];
         for state in (0..27).map(|i| [i % 2, i % 3, i / 3 % 3, i / 9]) {
-            let end = model::run::<i64>(&steps, 0, &state).unwrap();
-            assert_eq!(end, model::run::<i64>(&simple, 0, &state).unwrap(), "{steps:?} became {simple:?} in {state:?}");
+            let end = model::run::<i64>(&steps, model::Links { calls: &[], tables: &[] }, 0, &state).ok().unwrap();
+            assert_eq!(end, model::run::<i64>(&simple, model::Links { calls: &[], tables: &[] }, 0, &state).ok().unwrap(), "{steps:?} became {simple:?} in {state:?}");
             assert!(known.unwrap().is_none_or(|on| on == end.1), "{steps:?} is not always {known:?}");
         }
     }
@@ -2265,6 +2265,7 @@ fn extreme_stories_give_errors_not_crashes() {
     let calls = |first: &str, mark: &str| (1..n).fold(format!("bool c0() {{ return {first}; }}"), |all, i| all + &format!(" bool c{i}() {{ return {mark}c{}(); }}", i - 1));
     let chain = |first: &str, kind: &str| (1..n).fold(format!("const {kind} c0 = {first};"), |all, i| all + &format!(" const {kind} c{i} = c{};", i - 1));
     let backward = |first: &str| (1..n).rev().map(|i| format!("const bool c{i} = !c{}; ", i - 1)).collect::<String>() + &format!("const bool c0 = {first};");
+    let twice = (1..n).fold("bool c0() { return 떠남; }".to_string(), |all, i| all + &format!(" bool c{i}() {{ return c{}() && c{}(); }}", i - 1, i - 1));
     for source in [
         story("", "", &nested("(", "떠남", ")", n)),
         story("", "", &nested("!", "떠남", "", n)),
@@ -2286,6 +2287,8 @@ fn extreme_stories_give_errors_not_crashes() {
         story("enum 상점 { 고물상 }", "", "떠남") + &format!(" assert 확인 possibly({});", nested("fold.any(상점 x, possibly(", "true", "))", n)),
         story(&calls("떠남", ""), "", &format!("c{}()", n - 1)),
         story(&calls("!떠남", "!"), "", &format!("c{}()", n - 1)),
+        // Each function calls the one before twice: it is compiled once, and works out each call once in a state.
+        story(&twice, "", &format!("c{}()", n - 1)),
         story(&backward("true"), "", &format!("떠남 && !c{}", n - 1)),
         story(&format!("bool 깊음() {{ {} return 떠남; }}", nested("if (떠남) { ", "", "}", n)), "", "깊음()"),
         story(&format!("bool 깊음() {{ if (떠남) {{ return true; }} {} return 떠남; }}", "else if (떠남) { } ".repeat(n)), "", "깊음()"),
@@ -2300,13 +2303,11 @@ fn extreme_stories_give_errors_not_crashes() {
     let circle = format!("const bool c0 = c{}; {}", n - 1, chain("true", "bool").split_once(';').unwrap().1);
     assert_eq!(messages(&story(&circle, "", "떠남")), ["const `c0` refers to itself"]);
 
-    let calling = |first: &str| (1..60).fold(format!("bool c0() {{ return {first}; }}"), |all, i| all + &format!(" bool c{i}() {{ return c{}() && c{}(); }}", i - 1, i - 1));
     let doubling = |first: &str| (1..60).fold(format!("const bool c0 = {first};"), |all, i| all + &format!(" const bool c{i} = c{} && c{};", i - 1, i - 1));
     let many = format!("enum 상점 {{ {} }}", (0..40).map(|i| format!("k{i}")).collect::<Vec<_>>().join(", "));
     let all = |word: &str, after: &str| (0..8).map(|i| format!("{word}(상점 x{i}) {after}")).collect::<String>();
     let parameters = (0..5).map(|i| format!("상점 x{i}")).collect::<Vec<_>>().join(", ");
     for source in [
-        story(&calling("떠남"), "", "c59()"),
         story(&format!("{many} bool 방문[{}] = false;", ["상점"; 8].join(", ")), "", "떠남"),
         story(&format!("{many} bool 방문[{}] = false;", ["상점"; 4].join(", ")), "", "떠남"),
         story(&many, "", &format!("{}떠남{}", (0..8).map(|i| format!("fold.any(상점 x{i}, ")).collect::<String>(), ")".repeat(8))),
@@ -2979,4 +2980,131 @@ fn a_value_of_a_function_can_change() {
     assert_eq!(summary.unwrap().reached, ["끝"]);
     assert_eq!(messages(&source.replace("bool 찾음 = false;", "const bool 찾음 = false;")), ["`찾음` is a const and cannot be changed"]);
     assert_eq!(messages(&source.replace("값_하나 *= 2;", "값_하나 = true;")), ["`true` is a bool, not an int"]);
+}
+
+// Steps with kept values, positions, calls and nested sums, made from a list of the sums that are open, with skips that stay inside the sum they start in.
+fn random_kept_steps(random: &mut run::Random, calls: bool) -> Vec<model::Op> {
+    use model::Op;
+    use syntax::Operator;
+
+    let mut steps = Vec::new();
+    // The skips and the places they can go to, for each sum that is open.
+    let mut open: Vec<(Vec<usize>, Vec<usize>)> = vec![(Vec::new(), Vec::new())];
+    let close = |steps: &mut Vec<Op>, random: &mut run::Random, (skips, mut places): (Vec<usize>, Vec<usize>)| {
+        places.push(steps.len());
+        for skip in skips {
+            let later: Vec<usize> = places.iter().copied().filter(|&place| place > skip).collect();
+            if let Op::SkipIf(_, to) = &mut steps[skip] {
+                *to = later[random.below(later.len() as u64) as usize] as u32;
+            }
+        }
+    };
+    for _ in 0..random.below(24) {
+        let level = open.last_mut().unwrap();
+        level.1.push(steps.len());
+        let (variable, n) = (random.below(3) as u32, random.below(3) as i64);
+        let value = if n > 0 { Op::AddConstant(n) } else { Op::Add(1, variable) };
+        match random.below(19) {
+            0 => steps.push(Op::Constant(n > 0)),
+            1 => steps.push(Op::Flip),
+            2 => steps.push(Op::TestVariable(variable, Operator::Less, n)),
+            3 => steps.extend([Op::Add(n, variable), Op::AddConstant(1), Op::Test(Operator::Greater, n)]),
+            4 => steps.push(Op::AddConstant(n - 1)),
+            5 => steps.push(Op::Add(1, variable)),
+            6 => steps.extend([Op::Save, value, Op::Store(random.below(3) as u32), Op::Join(0)]),
+            7 => steps.push(Op::Load(n - 1, random.below(3) as u32)),
+            8 => steps.extend([Op::Save, value, Op::Index(0, 3), Op::Join(1)]),
+            9 if calls => steps.extend([Op::Save, value, Op::Store(3), Op::Join(0), Op::Save, Op::Call(random.below(4) as u32, 3, 1), if n > 0 { Op::Count(0) } else { Op::Join(1) }]),
+            10 => steps.push(Op::Test(Operator::Equal, n)),
+            // Numbers at the edge of 64 bits, and a table read by a position.
+            15 => steps.push(Op::AddConstant(if n > 0 { i64::MAX } else { i64::MIN + 1 })),
+            16 => steps.extend([Op::Save, value, Op::Table(0), Op::Join(1)]),
+            11 | 12 if open.len() < 3 => {
+                steps.push(Op::Save);
+                open.push((Vec::new(), Vec::new()));
+            }
+            13 | 14 if open.len() > 1 => {
+                let level = open.pop().unwrap();
+                close(&mut steps, random, level);
+                steps.push([Op::Count(0), Op::Count(2), Op::Join(1), Op::Join(2)][random.below(4) as usize]);
+            }
+            _ => {
+                open.last_mut().unwrap().0.push(steps.len());
+                steps.push(Op::SkipIf(n > 0, 0));
+            }
+        }
+    }
+
+    while let Some(level) = open.pop() {
+        let nested = !open.is_empty();
+        close(&mut steps, random, level);
+        if nested {
+            steps.push(Op::Join(1));
+        }
+    }
+
+    steps
+}
+
+#[test]
+fn what_is_known_put_in_ends_the_same() {
+    use model::{Code, Op};
+    use std::sync::Arc;
+
+    let pure = Arc::new(Code::new(vec![Op::Load(1, 0), Op::AddConstant(1)]));
+    let reading = Arc::new(Code::new(vec![Op::Load(1, 0), Op::Add(1, 1), Op::Test(syntax::Operator::Greater, 1)]));
+    let reads = |code: &Arc<Code>| code.steps.iter().any(|op| matches!(op, Op::Add(..) | Op::TestVariable(..) | Op::Stage(..) | Op::Index(..) | Op::Claim(_)));
+    let cost = |code: &Arc<Code>| code.steps.len();
+    let fits = |_: &Arc<Code>| false;
+    let functions = crate::propagate::Functions { reads: &reads, cost: &cost, fits: &fits };
+    let table: Arc<[i64]> = Arc::from([5, -3, 7]);
+    let mut random = run::Random::new(11);
+    let mut changed = 0;
+    for _ in 0..100_000 {
+        // Two more functions made at random, with skips, kept values and sums of their own, which read their value from place 0.
+        let made: Vec<Arc<Code>> = (0..2).map(|_| {
+            let mut made = Code::new(random_kept_steps(&mut random, false));
+            made.tables = vec![table.clone()];
+            Arc::new(made)
+        }).collect();
+        let steps = random_kept_steps(&mut random, true);
+        let mut code = Code::new(steps.clone());
+        code.calls = vec![pure.clone(), reading.clone(), made[0].clone(), made[1].clone()];
+        code.tables = vec![table.clone()];
+        let (mut calls, mut tables) = (code.calls.clone(), code.tables.clone());
+        let Some((known, _)) = crate::propagate::propagate(&code, &mut calls, &mut tables, &functions) else {
+            continue;
+        };
+
+        changed += 1;
+        for state in (0..27).map(|i| [0, i % 2, i % 3, i / 3 % 3, i / 9]) {
+            // What fails fails for the same reason, though at another step of the steps.
+            let before = model::run::<i128>(&steps, code.links(), 0, &state).map_err(|(reason, _)| reason);
+            let after = model::run::<i128>(&known, model::Links { calls: &calls, tables: &tables }, 0, &state).map_err(|(reason, _)| reason);
+            assert_eq!(before, after, "{steps:?} became {known:?} in {state:?}, calling {:?} and {:?}", made[0].steps, made[1].steps);
+        }
+    }
+
+    assert!(changed > 10_000, "{changed}");
+}
+
+// A table read by a value of the state is worked out once, callees first: each entry once, and only the part the indices that follow the state pick.
+#[test]
+fn tables_read_by_the_state_are_worked_out_once() {
+    let through_const = "enum 열쇠 { 가, 나 } const int 기본 = 7; const 열쇠 고름 = 가; const int 값[열쇠] = 기본; const int 결과 = 값[고름]; start 메가톤; stage 메가톤 {} ending 끝 when(결과 == 7);";
+    assert_eq!(messages(through_const), Vec::<String>::new());
+    let n = 2000;
+    let chain: String = (1..n).map(|i| format!("const int 표_{i}[열쇠] = 표_{}[고름]; ", i - 1)).collect();
+    let deep = format!("enum 열쇠 {{ 가, 나 }} const 열쇠 고름 = 가; const int 표_0[열쇠] = 7; {chain}start 메가톤; stage 메가톤 {{}} ending 끝 when(표_{}[고름] == 7);", n - 1);
+    assert_eq!(messages(&deep), Vec::<String>::new());
+    let wide = format!("enum 비트 {{ 영, 일 }} 비트 고름 = 영; const int 값[{}] = 7; start 메가톤; stage 메가톤 {{ rule 바꾸기 limit(1) {{ 고름 = 일; }} }} ending 끝 when(값[고름, {}] == 7);", ["비트"; 40].join(", "), ["영"; 39].join(", "));
+    assert_eq!(messages(&wide), Vec::<String>::new());
+}
+
+// A function is compiled once for any value of its parameters, so what it works out is checked against that.
+#[test]
+fn a_function_compiled_once_still_finds_overflow() {
+    let rounds = (0..40).map(|i| format!("회{i}")).collect::<Vec<_>>().join(", ");
+    let source = format!("enum 회차 {{ {rounds} }} int 제곱(int x) {{ int n = x; foreach (회차 r) {{ n *= n; }} return n; }} int[0, 2] 캡 = 2; start 메가톤; stage 메가톤 {{}} ending 끝 when(제곱(캡) == 0);");
+    assert!(has(&messages(&source), "number does not fit in 64 bits"), "{:?}", messages(&source));
 }

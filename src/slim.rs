@@ -1,3 +1,6 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
 use crate::model::{Change, Code, Model, Op, Part, Rule};
 
 const NEVER: [Op; 1] = [Op::Constant(false)];
@@ -80,13 +83,17 @@ fn drop_unused(model: &mut Model, writes: &[usize]) {
 
     // The places after the variables, of the values of blocks and of the claims, move down with them.
     let number = |place: usize| if place < count { numbers[place] } else { place - count + kept };
-    for code in codes(model) {
-        for op in &mut code.steps {
-            if let Op::Add(_, variable) | Op::TestVariable(variable, ..) | Op::Claim(variable) = op {
+    let renumber = |steps: &mut Vec<Op>| {
+        for op in steps {
+            // A block read by a position is used whole, so it stays in one piece.
+            if let Op::Add(_, variable) | Op::TestVariable(variable, ..) | Op::Claim(variable) | Op::Index(variable, _) = op {
                 *variable = number(*variable as usize) as u32;
             }
         }
-    }
+    };
+    let mut codes = codes(model);
+    codes.iter_mut().for_each(|code| renumber(&mut code.steps));
+    renumber_calls(&mut codes, renumber);
 
     for change in model.rules.iter_mut().flat_map(|rule| &mut rule.changes).chain(model.endings.iter_mut().flat_map(|ending| &mut ending.report)) {
         if let Change::Update { variable, .. } | Change::Set { variable, .. } | Change::Keep(variable, _) = change {
@@ -108,6 +115,37 @@ fn drop_unused(model: &mut Model, writes: &[usize]) {
 
     let mut left = used.iter();
     model.variables.retain(|_| left.next() == Some(&true));
+}
+
+// The functions the codes call, each numbered again once, the ones it calls first, and shared again by every code that calls it.
+// They are found from a list, not by calls, so a long chain of calls takes no more stack.
+fn renumber_calls(codes: &mut [&mut Code], renumber: impl Fn(&mut Vec<Op>)) {
+    let mut order: Vec<Arc<Code>> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut left: Vec<(Arc<Code>, bool)> = codes.iter().flat_map(|code| code.calls.iter().cloned()).map(|callee| (callee, false)).collect();
+    while let Some((code, callees_first)) = left.pop() {
+        if callees_first {
+            order.push(code);
+            continue;
+        }
+
+        if seen.insert(Arc::as_ptr(&code)) {
+            left.push((code.clone(), true));
+            left.extend(code.calls.iter().cloned().map(|callee| (callee, false)));
+        }
+    }
+
+    let mut renumbered: HashMap<*const Code, Arc<Code>> = HashMap::new();
+    for code in order {
+        let mut copy = (*code).clone();
+        renumber(&mut copy.steps);
+        copy.calls = copy.calls.iter().map(|callee| renumbered[&Arc::as_ptr(callee)].clone()).collect();
+        renumbered.insert(Arc::as_ptr(&code), Arc::new(copy));
+    }
+
+    for code in codes {
+        code.calls = code.calls.iter().map(|callee| renumbered[&Arc::as_ptr(callee)].clone()).collect();
+    }
 }
 
 // Every code of the model that looks at variables.
@@ -221,7 +259,7 @@ fn settle_condition(code: &mut Code, fixed: &[Option<i64>]) {
         return;
     }
 
-    let looks = code.steps.iter().any(|op| matches!(op, Op::Add(..) | Op::TestVariable(..) | Op::Claim(_) | Op::Stage(..)));
+    let looks = code.steps.iter().any(Op::looks);
     let always = if looks { answers(&code.steps)[code.steps.len()].flatten() } else { code.holds(&[]).ok() };
     if let Some(on) = always {
         code.steps = vec![Op::Constant(on)];
@@ -268,7 +306,7 @@ pub fn answers(steps: &[Op]) -> Vec<Known> {
         let after = match *op {
             Op::Constant(on) => Some(Some(on)),
             Op::Flip => Some(answer.map(|on| !on)),
-            Op::Test(..) | Op::TestVariable(..) | Op::Claim(_) | Op::Stage(..) => Some(None),
+            Op::Test(..) | Op::TestVariable(..) | Op::Claim(_) | Op::Stage(..) | Op::Call(..) => Some(None),
             Op::SkipIf(when, to) => {
                 if answer != Some(!when) {
                     known[to as usize] = either(known[to as usize], Some(Some(when)));

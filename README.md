@@ -273,6 +273,7 @@ From tightest to loosest; `( )` groups any of them.
 ### Functions and rules
 
 - A function is worked out at every call. It is called with `( )`, also without parameters. Each argument is worked out once, at the call, also one the function never reads.
+- A function is compiled once, for any values of its parameters. A call whose values are known before the search, such as constants of an enum, is worked out then, and a short function is written in where it is called, so a condition split into functions is not slower.
 - A function gives a `bool`, an `int` or a constant of an enum, by the type in front of its name.
 - A function reads the state and never changes it, like a `const` method of C++. It cannot print or call itself, and every way through it has to reach a `return`.
   An `if` counts when both of its blocks do; a `foreach` counts when its block does, since every enum has a constant.
@@ -371,7 +372,7 @@ assert loan_is_repaid invariably(!loan_taken || inevitably(loan_paid));
 | error | an `int` out of range, a division by zero, a product or a kept value past 64 bits, `math.clamp` or `math.wrap` with its low bound above its high one |
 | error | mistakes in the text, such as names, types and argument counts |
 | warning | a rule never fires |
-| warning | a variable is never read; read it in an `assert` if it is only a marker |
+| warning | a variable is never read, or its value never matters; read it in an `assert` if it is only a marker |
 | information | why an ending is unreachable |
 | hint | rule counters add 1,000,000 states or more |
 
@@ -531,11 +532,11 @@ Time and peak memory of `tapestry check` for stories of 10^5, 10^6 and 10^7 stat
 
 | Threads \ states | 100,000 | 1,000,000 | 10,000,000 |
 | ---: | ---: | ---: | ---: |
-| 1 | 0.06 s / 13 MB | 0.68 s / 74 MB | 8.45 s / 496 MB |
-| 2 | 0.04 s / 14 MB | 0.41 s / 78 MB | 4.70 s / 517 MB |
-| 4 | 0.03 s / 15 MB | 0.26 s / 81 MB | 2.87 s / 520 MB |
-| 8 | 0.03 s / 16 MB | 0.19 s / 94 MB | 2.04 s / 541 MB |
-| 16 | 0.03 s / 17 MB | 0.17 s / 98 MB | 1.95 s / 583 MB |
+| 1 | 0.06 s / 14 MB | 0.74 s / 74 MB | 8.71 s / 496 MB |
+| 2 | 0.04 s / 14 MB | 0.43 s / 78 MB | 4.92 s / 516 MB |
+| 4 | 0.03 s / 15 MB | 0.26 s / 80 MB | 2.93 s / 520 MB |
+| 8 | 0.03 s / 16 MB | 0.19 s / 94 MB | 2.05 s / 541 MB |
+| 16 | 0.03 s / 17 MB | 0.18 s / 98 MB | 1.95 s / 583 MB |
 
 - PC: Windows 11, Ryzen 7 5800H (8 cores, 16 threads), 32 GB of memory
 - Stories: 5, 6 or 7 independent `int[0, 9]` variables, each raised by a rule of its own

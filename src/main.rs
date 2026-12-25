@@ -10,6 +10,7 @@ mod model;
 mod names;
 mod parse;
 mod profile;
+mod propagate;
 mod report;
 mod run;
 mod search;

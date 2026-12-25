@@ -1,4 +1,9 @@
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
+use std::sync::Arc;
+
 use crate::diagnostic::Diagnostic;
+use crate::store::FxHasher;
 use crate::syntax::{Arithmetic, Bounded, Operator, Span};
 
 // The label of a claim in a state where working out its condition failed; holding is 1 and not holding 0.
@@ -16,6 +21,13 @@ pub enum Op {
     TestVariable(u32, Operator, i64),
     // Whether the claim in this place holds; where working out its condition failed, this fails.
     Claim(u32),
+    // Works out the function in this place of `Code::calls`, its values starting as the kept values from this place on, this many:
+    // what it gives is added to the running number, and its answer is the answer.
+    Call(u32, u32, u32),
+    // Takes the running number as a position in this many variables from this one on, and puts the value of that variable in its place.
+    Index(u32, u32),
+    // The same for the table in this place of `Code::tables`.
+    Table(u32),
     // Whether the play is in this stage, or whether it is not.
     Stage(u32, bool),
     Constant(bool),
@@ -35,6 +47,13 @@ pub enum Op {
     Store(u32),
     // Adds this many times the number kept in such a place.
     Load(i64, u32),
+}
+
+impl Op {
+    // Whether the step looks at the state, at a kept value or into a function, so the steps around it are not one constant.
+    pub fn looks(&self) -> bool {
+        matches!(self, Op::Add(..) | Op::TestVariable(..) | Op::Claim(_) | Op::Stage(..) | Op::Load(..) | Op::Index(..) | Op::Call(..))
+    }
 }
 
 // Why a number could not be worked out.
@@ -143,11 +162,56 @@ pub fn bound(bounded: Bounded, value: i64, low: i64, high: i64) -> Result<i64, R
 
 // A grounded expression as a row of steps; parameters and consts are already filled in.
 // A row in place of a tree: it is worked out in one loop, however deep the written expression nests.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 pub struct Code {
     pub steps: Vec<Op>,
     // Where it is written, if working it out can fail at all.
     pub places: Option<Box<Places>>,
+    // The functions it calls, each compiled once and shared by every code that calls it.
+    pub calls: Vec<Arc<Code>>,
+    // The tables it reads by a position, each a value for every constant.
+    pub tables: Vec<Arc<[i64]>>,
+}
+
+// A function is compiled once and shared, so the same function is the same code: calls are told apart by their address.
+// Nothing here goes into the functions it calls, so a long chain of calls takes no more stack.
+impl PartialEq for Code {
+    fn eq(&self, other: &Self) -> bool {
+        self.steps == other.steps
+            && self.places == other.places
+            && self.tables == other.tables
+            && self.calls.len() == other.calls.len()
+            && self.calls.iter().zip(&other.calls).all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+}
+
+impl Eq for Code {}
+
+impl std::hash::Hash for Code {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.steps.hash(state);
+        self.places.hash(state);
+        self.tables.hash(state);
+        self.calls.iter().for_each(|callee| Arc::as_ptr(callee).hash(state));
+    }
+}
+
+impl std::fmt::Debug for Code {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Code").field("steps", &self.steps).field("places", &self.places).field("calls", &self.calls.len()).field("tables", &self.tables).finish()
+    }
+}
+
+// The functions that no other code holds any more are taken apart from a list, not by one drop inside another.
+impl Drop for Code {
+    fn drop(&mut self) {
+        let mut left = std::mem::take(&mut self.calls);
+        while let Some(callee) = left.pop() {
+            if let Ok(mut code) = Arc::try_unwrap(callee) {
+                left.append(&mut code.calls);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -159,7 +223,7 @@ pub struct Places {
 
 // The running number: 64 bits that wrap where no overflow is possible, exact 128 bits where one is.
 // Sums and comparisons are exact; every other operation, and a number that leaves the steps, has to fit in 64 bits.
-pub trait Running: Copy + Default + Ord {
+pub trait Running: Copy + Default + Ord + std::hash::Hash {
     fn of(number: i64) -> Self;
     // This plus `times` times `value`.
     fn plus(self, times: i64, value: Self) -> Result<Self, Reason>;
@@ -243,16 +307,133 @@ impl<N: Running> Saved<N> {
     }
 }
 
+// Where working out steps failed: at a step of the steps given, or at a place inside a function they call.
+pub enum Failed {
+    Step(usize),
+    Inside(Span),
+}
+
+// What steps call and read by a position: the functions and the tables of their code.
+#[derive(Clone, Copy)]
+pub struct Links<'c> {
+    pub calls: &'c [Arc<Code>],
+    pub tables: &'c [Arc<[i64]>],
+}
+
+impl Code {
+    pub fn links(&self) -> Links<'_> {
+        Links { calls: &self.calls, tables: &self.tables }
+    }
+}
+
+// What each call gave, by the address of the function and the values it got.
+type GivenBefore<N> = HashMap<(usize, Vec<N>), (i64, bool), BuildHasherDefault<FxHasher>>;
+
+// The functions being worked out below the one that runs, and what each call gave in this run, by the address of the function and the values it got.
+// A function reads the state and changes nothing, so the same call gives the same, and a function that calls another one twice costs once, however long the chain is.
+struct Calling<'c, N> {
+    below: Vec<Frame<'c, N>>,
+    given_before: GivenBefore<N>,
+}
+
+impl<N> Default for Calling<'_, N> {
+    fn default() -> Self {
+        Calling { below: Vec::new(), given_before: HashMap::default() }
+    }
+}
+
+// A function being worked out, below the one it calls: where it goes on, and what it holds meanwhile.
+struct Frame<'c, N> {
+    steps: &'c [Op],
+    links: Links<'c>,
+    places: Option<&'c Places>,
+    at: usize,
+    number: N,
+    saved: Saved<N>,
+    kept: Vec<N>,
+    // The function called, by its address, and the values it got.
+    call: (usize, Vec<N>),
+}
+
 // Works out the steps from one on, with `i64` where no overflow is possible and `i128` where one is.
-pub fn run<N: Running>(steps: &[Op], from: usize, state: &[i64]) -> Result<(i64, bool), (Reason, usize)> {
+// Steps that call no function go without anything for calls, which most steps are once small functions are written in.
+#[inline]
+pub fn run<N: Running>(steps: &[Op], links: Links, from: usize, state: &[i64]) -> Result<(i64, bool), (Reason, Failed)> {
+    let worked = if links.calls.is_empty() { run_in::<N, false>(steps, links, from, state) } else { run_in::<N, true>(steps, links, from, state) };
+    // Inside a function its own places tell where it failed.
+    worked.map_err(|(reason, at, places)| match places {
+        Some(places) => (reason, Failed::Inside(places.steps.iter().find(|(step, _)| *step == at).map_or(&places.whole, |(_, span)| span).clone())),
+        None => (reason, Failed::Step(at)),
+    })
+}
+
+// Why steps stopped, at which step, and the places of the function it is in, if it is in one.
+type Stopped<'c> = (Reason, usize, Option<&'c Places>);
+
+// A call goes on in the steps of the function, on a stack of frames, so a long chain of calls takes no more stack.
+fn run_in<'c, N: Running, const CALLS: bool>(steps: &'c [Op], links: Links<'c>, from: usize, state: &[i64]) -> Result<(i64, bool), Stopped<'c>> {
+    let (mut steps, mut links, mut places): (&[Op], Links, Option<&Places>) = (steps, links, None);
     let (mut number, mut answer, mut at) = (N::default(), true, from);
     let mut saved: Saved<N> = Saved::default();
     let mut kept: Vec<N> = Vec::new();
+    // Made at the first call, so steps that call nothing pay nothing for it.
+    let mut calling: Option<Box<Calling<N>>> = None;
     let add = |number: N, times: i64, value: i64| number.plus(times, N::of(value));
 
-    while let Some(op) = steps.get(at) {
-        let failed = |reason: Reason| (reason, at);
+    loop {
+        let Some(op) = steps.get(at) else {
+            if !CALLS {
+                break;
+            }
+
+            let Some(calls) = &mut calling else {
+                break;
+            };
+
+            let Some(frame) = calls.below.pop() else {
+                break;
+            };
+
+            // What the function gives goes back to the steps that called it, and has to fit in 64 bits.
+            let given = number.finish().map_err(|reason| (reason, steps.len(), places))?;
+            let call;
+            Frame { steps, links, places, at, number, saved, kept, call } = frame;
+            calls.given_before.insert(call, (given, answer));
+            number = add(number, 1, given).map_err(|reason| (reason, at, places))?;
+            at += 1;
+            continue;
+        };
+
+        let failed = |reason: Reason| (reason, at, places);
         match *op {
+            Op::Call(function, first, count) if CALLS => {
+                let callee = &links.calls[function as usize];
+                let given: Vec<N> = (first..first + count).map(|place| kept.get(place as usize).copied().unwrap_or_default()).collect();
+                let call = (Arc::as_ptr(callee) as usize, given);
+                let calls = calling.get_or_insert_with(Box::default);
+                if let Some(&(value, given_answer)) = calls.given_before.get(&call) {
+                    number = add(number, 1, value).map_err(failed)?;
+                    answer = given_answer;
+                    at += 1;
+                    continue;
+                }
+
+                let given = call.1.clone();
+                calls.below.push(Frame { steps, links, places, at, number, saved: std::mem::take(&mut saved), kept: std::mem::replace(&mut kept, given), call });
+                (steps, links, places) = (&callee.steps, callee.links(), Some(callee.places.as_deref().unwrap_or(&NOWHERE)));
+                (number, answer, at) = (N::default(), true, 0);
+                continue;
+            }
+            // A call has a function to call, so steps with one are worked out with calls.
+            Op::Call(..) => unreachable!("steps that call a function have it among their calls"),
+            Op::Index(first, _) => {
+                let position = number.finish().map_err(failed)?;
+                number = N::of(state[first as usize + position as usize + 1]);
+            }
+            Op::Table(table) => {
+                let position = number.finish().map_err(failed)?;
+                number = N::of(links.tables[table as usize][position as usize]);
+            }
             Op::Add(times, variable) => number = add(number, times, state[variable as usize + 1]).map_err(failed)?,
             Op::AddConstant(n) => number = add(number, 1, n).map_err(failed)?,
             Op::Test(operator, n) => {
@@ -261,7 +442,7 @@ pub fn run<N: Running>(steps: &[Op], from: usize, state: &[i64]) -> Result<(i64,
             }
             Op::TestVariable(variable, operator, n) => answer = operator.evaluate(state[variable as usize + 1], n),
             Op::Claim(place) => match state[place as usize + 1] {
-                LABEL_FAILED => return Err((Reason::Claim(place), at)),
+                LABEL_FAILED => return Err(failed(Reason::Claim(place))),
                 label => answer = label == 1,
             },
             Op::Stage(stage, equal) => answer = (state[0] == i64::from(stage)) == equal,
@@ -298,13 +479,16 @@ pub fn run<N: Running>(steps: &[Op], from: usize, state: &[i64]) -> Result<(i64,
     }
 
     // The whole expression is the place of a number that does not fit when it leaves.
-    Ok((number.finish().map_err(|reason| (reason, steps.len()))?, answer))
+    Ok((number.finish().map_err(|reason| (reason, steps.len(), places))?, answer))
 }
+
+// The places of a function that cannot fail: none.
+static NOWHERE: Places = Places { whole: 0..0, steps: Vec::new() };
 
 impl Code {
     // Steps that cannot fail.
     pub fn new(steps: Vec<Op>) -> Self {
-        Code { steps, places: None }
+        Code { steps, places: None, calls: Vec::new(), tables: Vec::new() }
     }
 
     // The value of a number.
@@ -319,21 +503,37 @@ impl Code {
 
     fn run(&self, state: &[i64]) -> Result<(i64, bool), Box<Fault>> {
         let Some(places) = &self.places else {
-            return Ok(run::<i64>(&self.steps, 0, state).unwrap_or_default());
+            return Ok(run::<i64>(&self.steps, self.links(), 0, state).unwrap_or_default());
         };
 
-        run::<i128>(&self.steps, 0, state).map_err(|(reason, at)| {
-            let place = places.steps.iter().find(|(step, _)| *step == at);
-            Box::new(Fault { reason, span: place.map_or(&places.whole, |(_, span)| span).clone() })
+        run::<i128>(&self.steps, self.links(), 0, state).map_err(|(reason, failed)| {
+            let span = match failed {
+                Failed::Step(at) => places.steps.iter().find(|(step, _)| *step == at).map_or(&places.whole, |(_, span)| span).clone(),
+                Failed::Inside(span) => span,
+            };
+            Box::new(Fault { reason, span })
         })
     }
 
-    // The variables it looks at, some of them more than once.
+    // The variables it looks at, some of them more than once, also through the functions it calls.
     pub fn reads(&self) -> impl Iterator<Item = usize> {
-        self.steps.iter().filter_map(|op| match op {
-            Op::Add(_, variable) | Op::TestVariable(variable, ..) | Op::Claim(variable) => Some(*variable as usize),
-            _ => None,
-        })
+        let mut read = Vec::new();
+        let (mut left, mut seen) = (vec![self], std::collections::HashSet::new());
+        // A block read by a position many times is read once.
+        let mut blocks = std::collections::HashSet::new();
+        while let Some(code) = left.pop() {
+            for op in &code.steps {
+                match *op {
+                    Op::Add(_, variable) | Op::TestVariable(variable, ..) | Op::Claim(variable) => read.push(variable as usize),
+                    Op::Index(first, count) if blocks.insert(first) => read.extend(first as usize..(first + count) as usize),
+                    _ => {}
+                }
+            }
+
+            left.extend(code.calls.iter().filter(|callee| seen.insert(Arc::as_ptr(callee))).map(|callee| &**callee));
+        }
+
+        read.into_iter()
     }
 }
 
