@@ -1094,7 +1094,7 @@ impl<'a> Grounder<'a> {
             let error = self.names.unknown_beside(path, &spaces, "name", &beside);
             self.errors.push(match n {
                 "min" | "max" | "clamp" => error.note(format!("the function is `math.{n}(...)`")),
-                "all" | "any" | "count" | "sum" => error.note(format!("write `{n}(T x, ...)` with an enum, a name and what it applies to")),
+                "all" | "any" | "count" | "sum" => error.note(format!("the fold is `fold.{n}(T x, ...)`")),
                 _ => error,
             });
             return None;

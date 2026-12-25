@@ -1,7 +1,7 @@
 use crate::diagnostic::Diagnostic;
 use crate::lexer::{CLOSE_TEXT, OPEN_TEXT, Token, TokenKind, describe, tokenize};
 use crate::syntax::{
-    Arithmetic, Brackets, ConstDeclaration, Entry, Expression, ExpressionKind, Fold, FunctionDeclaration, Item, ItemKind, MATH, Name, Operator, Parameter, Path, Piece,
+    Arithmetic, Brackets, ConstDeclaration, Entry, Expression, ExpressionKind, FOLD, Fold, FunctionDeclaration, Item, ItemKind, MATH, Name, Operator, Parameter, Path, Piece,
     Reference, Rule, STAGE, Span, Statement, Tree, TypeName, VariableDeclaration, VariableKind,
 };
 
@@ -16,7 +16,7 @@ pub struct Parsed {
 
 pub fn parse(source: &str, base: usize, tree: &mut Tree) -> Parsed {
     let (tokens, mut errors) = tokenize(source, base);
-    let mut parser = Parser { tokens, position: 0, keywords: Vec::new(), claims: Claims::None, math: None, errors: Vec::new(), stopped: None, tree };
+    let mut parser = Parser { tokens, position: 0, keywords: Vec::new(), claims: Claims::None, math: None, fold: None, errors: Vec::new(), stopped: None, tree };
     let items = parser.file();
     // What follows an unreadable character in its line may only be wrong because of it.
     let starts: Vec<usize> = errors.iter().map(|error| error.span.start).collect();
@@ -27,7 +27,7 @@ pub fn parse(source: &str, base: usize, tree: &mut Tree) -> Parsed {
 }
 
 // The words that give a story its shape; none of them can be a name.
-// `stage` is reserved too, as the current stage, and the folds and `print` are keywords only where their grammar fits.
+// `stage` is reserved too, as the current stage, and `print` is a keyword only where its grammar fits.
 const RESERVED: [&str; 26] = [
     "import", "export", "enum", "const", "clamp", "start", "ending", "assert", "checkpoint", "rule", "fallback", "optional", "limit", "total", "when", "if", "else", "foreach", "return",
     "invariably", "possibly", "inevitably", "reaches", "fires", "true", "false",
@@ -76,6 +76,8 @@ struct Parser<'t> {
     claims: Claims,
     // Where a function of `math` is called first.
     math: Option<Span>,
+    // The same for `fold`.
+    fold: Option<Span>,
     errors: Vec<Diagnostic>,
     // The token that reading stopped at because of a mistake; it is not reported again.
     stopped: Option<usize>,
@@ -203,30 +205,14 @@ impl Parser<'_> {
         hit
     }
 
-    // Whether `(T x` and one of `closes` stand there; `T` may have modules in front.
-    fn is_binder_at(&self, mut n: usize, closes: &[&str]) -> bool {
-        if !self.is_symbol_at(n, "(") || !self.is_name_at(n + 1) {
-            return false;
-        }
 
-        while self.is_symbol_at(n + 2, ".") && self.is_name_at(n + 3) {
-            n += 2;
-        }
-
-        self.is_name_at(n + 2) && closes.iter().any(|close| self.is_symbol_at(n + 3, close))
-    }
-
-    // A reserved word is always its keyword; a fold and `print` are keywords only where what follows fits their grammar, and names elsewhere.
+    // A reserved word is always its keyword; `print` is one only where what follows fits its grammar, and a name elsewhere.
     fn is_keyword(&self, word: &str) -> bool {
         if !self.is_word_at(0, word) {
             return false;
         }
 
-        match word {
-            "all" | "any" | "count" | "sum" | "min" | "max" => self.is_binder_at(1, &[",", ")"]),
-            "print" => self.is_symbol_at(1, "("),
-            _ => true,
-        }
+        word != "print" || self.is_symbol_at(1, "(")
     }
 
     // Records a hit for highlighting.
@@ -398,14 +384,13 @@ impl Parser<'_> {
         Ok(Parameter { type_name: TypeName::Enum(self.path()?), name: self.value_name()? })
     }
 
-    // `all(T x,` after `is_keyword(word)` was checked: the body follows, up to the `)`.
+    // `fold.all(T x,`: the body follows, up to the `)`.
     fn fold_binder(&mut self, word: &str) -> Result<Parameter, Diagnostic> {
-        self.keyword();
-        self.advance();
+        self.expect_symbol("(")?;
         let parameter = self.enum_parameter()?;
         if self.is_symbol(")") {
             let kind = if let TypeName::Enum(path) = &parameter.type_name { path.name.text.as_str() } else { "T" };
-            let note = format!("write `{word}({kind} {}, ...)`", parameter.name.text);
+            let note = format!("write `fold.{word}({kind} {}, ...)`", parameter.name.text);
             return Err(Diagnostic::error("the body of a fold goes inside its brackets, after a comma", self.span(), "expected `,`").note(note));
         }
 
@@ -463,10 +448,12 @@ impl Parser<'_> {
             }
         }
 
-        let imports_math = items.iter().any(|item| matches!(&item.kind, ItemKind::Import(path) if path.alone() == Some(MATH)));
         // With a mistake in the file, the `import` may be there.
-        if let Some(span) = self.math.take_if(|_| !imports_math && self.errors.is_empty()) {
-            self.errors.push(Diagnostic::error("`math` is not imported in this file", span, "here").note("add `import math;`"));
+        for (module, used) in [(MATH, self.math.take()), (FOLD, self.fold.take())] {
+            let imported = items.iter().any(|item| matches!(&item.kind, ItemKind::Import(path) if path.alone() == Some(module)));
+            if let Some(span) = used.filter(|_| !imported && self.errors.is_empty()) {
+                self.errors.push(Diagnostic::error(format!("`{module}` is not imported in this file"), span, "here").note(format!("add `import {module};`")));
+            }
         }
 
         items
@@ -1071,7 +1058,15 @@ impl Parser<'_> {
                 Some(Open::Prefix(Prefix::Not, span.start))
             } else if self.eat_symbol("(") {
                 Some(Open::Group(span.start))
-            } else if let Some((word, fold)) = FOLDS.into_iter().find(|(word, _)| self.is_keyword(word)) {
+            } else if self.is_word_at(0, FOLD) && self.is_symbol_at(1, ".") {
+                self.fold.get_or_insert(span.clone());
+                self.keyword();
+                self.advance();
+                let Some((word, fold)) = FOLDS.into_iter().find(|(word, _)| self.is_word_at(0, word)) else {
+                    return Err(self.unexpected("`all`, `any`, `count`, `sum`, `min` or `max`").note("these are the functions of `fold`"));
+                };
+
+                self.keyword();
                 Some(Open::Fold(fold, self.fold_binder(word)?, span.start))
             } else if let Some(function) = self.built_in()? {
                 self.expect_symbol("(")?;
@@ -1170,7 +1165,7 @@ impl Parser<'_> {
             (Function::Min, &[a, b]) => return Ok(ExpressionKind::Arithmetic(Arithmetic::Min, a, b)),
             (Function::Max, &[a, b]) => return Ok(ExpressionKind::Arithmetic(Arithmetic::Max, a, b)),
             (Function::Clamp, &[value, low, high]) => return Ok(ExpressionKind::Clamp([value, low, high])),
-            (Function::Min | Function::Max, _) => return wrong("write `math.min(a, b)`; for one value per constant, write `min(T x, a[x])`"),
+            (Function::Min | Function::Max, _) => return wrong("write `math.min(a, b)`; for one value per constant, write `fold.min(T x, a[x])`"),
             (Function::Clamp, _) => return wrong("write `math.clamp(value, low, high)`"),
             (_, &[argument]) => argument,
             _ => return wrong("it takes one condition or one name"),

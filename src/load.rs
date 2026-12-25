@@ -3,7 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::diagnostic::{Diagnostic, SourceMap};
-use crate::syntax::{self, Item, ItemKind, MATH, Span, Tree};
+use crate::syntax::{self, BUILT_IN, Item, ItemKind, Span, Tree};
 use crate::parse;
 
 // One file: its name is the name of the module.
@@ -119,8 +119,9 @@ pub fn load(root: &Path, map: &mut SourceMap, files: &dyn Files) -> Result<Loade
                 let parse::Parsed { items, keywords, errors } = parse::parse(&text, base, &mut loaded.tree);
                 loaded.keywords.extend(keywords);
                 loaded.errors.extend(errors);
-                let (built_in, own): (Vec<&syntax::Path>, Vec<&syntax::Path>) = imports(&items).partition(|import| import.name.text == MATH);
-                loaded.errors.extend(built_in.iter().map(|import| Diagnostic::error("`math` is the built-in module, so no file can have its name", import.span(), "rename the file")));
+                let (built_in, own): (Vec<&syntax::Path>, Vec<&syntax::Path>) = imports(&items).partition(|import| BUILT_IN.contains(&import.name.text.as_str()));
+                let named = |import: &&syntax::Path| Diagnostic::error(format!("`{}` is a built-in module, so no file can have its name", import.name.text), import.span(), "rename the file");
+                loaded.errors.extend(built_in.iter().map(named));
                 let used: Vec<(syntax::Path, PathBuf)> = own.into_iter().map(|import| (import.clone(), folder.join(file_of(import)))).collect();
                 let name = path.file_stem().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
                 loaded.modules.push(Module { name, base, items, uses: Vec::new() });
@@ -142,9 +143,9 @@ pub fn load(root: &Path, map: &mut SourceMap, files: &dyn Files) -> Result<Loade
     }
 }
 
-// The files it uses, so without the built-in `import math;`.
+// The files it uses, so without the built-in `import math;` and `import fold;`.
 fn imports(items: &[Item]) -> impl Iterator<Item = &syntax::Path> {
-    items.iter().filter_map(|item| if let ItemKind::Import(path) = &item.kind { Some(path) } else { None }).filter(|path| path.alone() != Some(MATH))
+    items.iter().filter_map(|item| if let ItemKind::Import(path) = &item.kind { Some(path) } else { None }).filter(|path| !path.alone().is_some_and(|name| BUILT_IN.contains(&name)))
 }
 
 // Every path in a story starts here, whichever file it is written in.

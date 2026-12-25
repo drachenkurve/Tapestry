@@ -108,6 +108,7 @@ const int 충분 = 2;                          // `export`가 없으면 이 파�
 // main.tap
 import 동료들;                                 // 같은 폴더의 동료들.tap
 import math;                                 // 내장 모듈
+import fold;                                 // 또 하나의 내장 모듈
 
 const int 월세 = 3;                          // 이름 붙인 정수, 바뀌지 않습니다
 const int 캡_상한 = 30;
@@ -159,7 +160,7 @@ stage 텐페니_타워 {
 }
 
 assert 빚지면_가난 invariably(빚 == 0 || 캡 == 0);
-assert 호감_예산 invariably(sum(동료 x, 호감[x]) <= 4);
+assert 호감_예산 invariably(fold.sum(동료 x, 호감[x]) <= 4);
 assert 타워_이야기 reaches(둘_다_완료) && fires(텐페니_처형);
 
 checkpoint 부자로_시작 { 캡 = 25; stage = 텐페니_타워; }    // 추가 시작 상태, 이것도 검사합니다
@@ -168,7 +169,7 @@ ending 둘_다_완료 when(타워_완료 && 계약_완료) {
     print($"캡 {캡}, 동행 {동행}");              // 이 엔딩에서 보여 줄 값
 }
 
-ending 파우크스와_함께 when(타워_완료 && 동행 == 파우크스 && count(동료 x, 친함(x)) >= 1);
+ending 파우크스와_함께 when(타워_완료 && 동행 == 파우크스 && fold.count(동료 x, 친함(x)) >= 1);
 ending 그_외;                                 // 조건 없음: 항상 맞습니다
 ```
 
@@ -203,8 +204,8 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 5. `&&`
 6. `||`
 
-- 묶음 연산자는 본문을 자기 괄호 안, 쉼표 뒤에 받습니다. `sum(T x, 값[x] * 2 + 수수료)`는 상수마다 수수료를 더하고, `sum(T x, 값[x] * 2) + 수수료`는 한 번만 더합니다.
-- `math.max(a, b)`는 두 정수를 비교하고, `max(T x, a[x])`는 enum의 상수를 모두 훑습니다.
+- 묶음 연산자는 본문을 자기 괄호 안, 쉼표 뒤에 받습니다. `fold.sum(T x, 값[x] * 2 + 수수료)`는 상수마다 수수료를 더하고, `fold.sum(T x, 값[x] * 2) + 수수료`는 한 번만 더합니다.
+- `math.max(a, b)`는 두 정수를 비교하고, `fold.max(T x, a[x])`는 enum의 상수를 모두 훑습니다.
 - `==`와 `!=`는 `int`끼리, `bool`끼리, 같은 enum끼리 되고, 크기 비교는 `int`끼리만 됩니다.
 - `/`는 0 쪽으로 버리고, `%`는 왼쪽 값의 부호를 따릅니다. `-7 / 2`는 `-3`, `-7 % 2`는 `-1`입니다.
 - `&&`와 `||`는 답이 정해지면 멈춥니다. 그래서 `사람 != 0 && 캡 / 사람 > 2`는 0으로 나누지 않습니다.
@@ -236,7 +237,7 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 다른 파일의 엔딩은 검사하는 파일이 자리를 정해 줄 때만 스토리에 들어갑니다: `ending 공용.포기;`는 그 엔딩을 이 자리의 순서에 둡니다.
 자리를 정하지 않은 엔딩으로는 어떤 플레이도 끝나지 않습니다. 그 엔딩으로만 끝날 수 있던 플레이는 막다른 길이 됩니다.
 
-`math`는 내장 모듈입니다. 쓰는 파일마다 `import math;`를 적습니다.
+`math`와 `fold`는 내장 모듈입니다. 쓰는 파일마다 `import math;`, `import fold;`처럼 적습니다.
 
 ### 출력
 
@@ -324,7 +325,7 @@ assert의 주장과 "도달 불가", "발동하지 않음" 진단은 `start`에�
 
 다음 단어는 예약어라서 이름으로 쓸 수 없습니다: `true`, `false`, `import`, `export`, `enum`, `const`, `clamp`, `start`, `ending`, `assert`, `checkpoint`, `rule`, `fallback`, `optional`, `limit`, `total`, `when`, `if`, `else`, `foreach`, `return`, `invariably`, `possibly`, `inevitably`, `reaches`, `fires`.
 `stage`도 예약어입니다. 현재 스테이지를 뜻하는 내장 값입니다.
-fold인 `all`, `any`, `count`, `sum`, `min`, `max`와 `print`는 문법이 맞는 자리에서만 키워드라서 이름으로도 쓸 수 있습니다.
+`print`는 문법이 맞는 자리에서만 키워드라서 이름으로도 쓸 수 있습니다.
 enum 이름으로는 타입 자리에 오는 `bool`, `int`를 쓸 수 없습니다.
 
 | 키워드 | 위치 | 뜻 |
@@ -350,9 +351,9 @@ enum 이름으로는 타입 자리에 오는 `bool`, `int`를 쓸 수 없습니�
 | `when` | 규칙 머리, 엔딩 | 규칙이 발동하거나 엔딩이 맞는 조건 |
 | `clamp` | 선언, `int` 앞 | 범위를 넘으면 오류 대신 경계에서 멈춥니다 |
 | `true`, `false` | `bool` 값 | bool의 두 값 |
-| `all`, `any` | 조건, `(T x, ...)` 앞 | 모든 상수 또는 어떤 상수에 대해 성립합니다 |
-| `count` | 정수, `(T x, ...)` 앞 | 조건을 만족하는 상수의 개수 |
-| `sum`, `min`, `max` | 정수, `(T x, ...)` 앞 | 모든 상수에 걸친 정수의 합, 최솟값, 최댓값 |
+| `fold.all`, `fold.any` | 조건, `(T x, ...)` 앞 | 모든 상수 또는 어떤 상수에 대해 성립합니다 |
+| `fold.count` | 정수, `(T x, ...)` 앞 | 조건을 만족하는 상수의 개수 |
+| `fold.sum`, `fold.min`, `fold.max` | 정수, `(T x, ...)` 앞 | 모든 상수에 걸친 정수의 합, 최솟값, 최댓값 |
 | `math.min`, `math.max` | 정수, `(` 앞 | 두 정수 중 작은 값, 큰 값 |
 | `math.clamp` | 정수, `(` 앞 | `math.clamp(값, 하한, 상한)`: 두 경계 사이로 맞춘 값 |
 | `stage` | 조건, `==`나 `!=`의 어느 쪽이든 | 현재 스테이지를 스테이지 이름과 비교합니다 |
@@ -422,12 +423,12 @@ equality    = sum [ ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) sum ] ;    (* 비�
 sum         = product { ( "+" | "-" ) product } ;
 product     = prefix { ( "*" | "/" | "%" ) prefix } ;
 prefix      = { "!" | "-" } operand ;
-fold        = "all" | "any" | "count" | "sum" | "min" | "max" ;
+fold        = "all" | "any" | "count" | "sum" | "min" | "max" ;    (* 내장 모듈 `fold`의 함수 *)
 operand     = integer
             | "stage"
             | reference
             | "(" expression ")"
-            | fold "(" path name "," expression ")"
+            | "fold" "." fold "(" path name "," expression ")"
             | "math" "." ( "min" | "max" ) "(" expression "," expression ")"
             | "math" "." "clamp" "(" expression "," expression "," expression ")"
             | target    (* 주장 안에서만, 그 조건 안에서도 *)

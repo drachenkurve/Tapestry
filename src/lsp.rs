@@ -24,9 +24,9 @@ use crate::names::{Symbol, SymbolKind};
 use crate::search;
 use crate::syntax::{STAGE, Span};
 
-pub const KEYWORDS: [&str; 37] = [
+pub const KEYWORDS: [&str; 32] = [
     "import", "export", "enum", "bool", "int", "const", "start", "stage", "rule", "fallback", "optional", "limit", "total", "when", "clamp", "ending", "assert",
-    "checkpoint", "all", "any", "count", "sum", "min", "max", "math", "if", "else", "foreach", "print", "return", "true", "false", "invariably", "possibly", "inevitably",
+    "checkpoint", "math", "fold", "if", "else", "foreach", "print", "return", "true", "false", "invariably", "possibly", "inevitably",
     "reaches", "fires",
 ];
 
@@ -1064,7 +1064,7 @@ fn reaches(tokens: &[Token], declared: &Symbol, offset: usize) -> bool {
         return false;
     };
 
-    // The parameter of `all(T x, ...)` lasts for its expression, any other one up to the end of the block behind it.
+    // The parameter of `fold.all(T x, ...)` lasts for its expression, any other one up to the end of the block behind it.
     let is_parameter = declared.kind == SymbolKind::Parameter;
     let is_word = |token: &Token, words: &[&str]| matches!(&token.kind, TokenKind::Word(word) if words.contains(&word.as_str()));
     let opening = tokens[..at].iter().rposition(|token| token.kind == TokenKind::Symbol("(")).unwrap_or(0);
@@ -1442,7 +1442,7 @@ mod tests {
 
     #[test]
     fn completion_knows_what_is_in_scope() {
-        let source = "enum 동료 { 도그미트 }\nbool 떠남[동료] = false;\nstage 메가톤 { rule 이별[동료 누구] when(all(동료 모두, 떠남[모두])) { const int 몫 = 1; foreach (동료 각자) { 떠남[각자] = true; } 떠남[누구] = ; } rule 다음 { } }";
+        let source = "enum 동료 { 도그미트 }\nbool 떠남[동료] = false;\nstage 메가톤 { rule 이별[동료 누구] when(fold.all(동료 모두, 떠남[모두])) { const int 몫 = 1; foreach (동료 각자) { 떠남[각자] = true; } 떠남[누구] = ; } rule 다음 { } }";
         let (tokens, _) = lexer::tokenize(source, 0);
         let index = Index::new(&load::load(Path::new("main.tap"), &mut SourceMap::default(), &Only(source)).unwrap());
         let offered = |before: &str| -> Vec<&str> {

@@ -6,6 +6,9 @@ pub type Span = Range<usize>;
 pub const STAGE: &str = "stage";
 // The built-in module of functions on numbers.
 pub const MATH: &str = "math";
+pub const FOLD: &str = "fold";
+// The modules that come with the language.
+pub const BUILT_IN: [&str; 2] = [MATH, FOLD];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Operator {

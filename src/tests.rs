@@ -32,10 +32,15 @@ impl std::ops::Deref for Folder {
     }
 }
 
+// A story that uses `fold` gets its `import` at the end, so that no line or column moves.
+fn with_fold(text: &str) -> String {
+    if text.contains("fold.") && !text.contains("import fold;") { format!("{text}\nimport fold;") } else { text.to_string() }
+}
+
 fn model(source: &str) -> (SourceMap, Result<Model, Vec<Diagnostic>>) {
     let directory = Folder::new();
     let path = directory.join("main.tap");
-    std::fs::write(&path, source).unwrap();
+    std::fs::write(&path, with_fold(source)).unwrap();
     let mut map = SourceMap::default();
     let model = load(&path, &mut map).and_then(|model| model.ok_or_else(|| vec![Diagnostic::error("no `start`", 0..0, "")]));
     (map, model)
@@ -439,9 +444,9 @@ fn a_condition_asks_what_is_still_ahead() {
         "invariably(stage != 텐페니_타워 || reaches(유혈))",
         "invariably(!텐페니_사망 || !reaches(평화) && !fires(처형))",
         "invariably(stage != 텐페니_타워 || 캡 == 2 || fires(약탈)) && invariably(캡 < 2 || !fires(약탈))",
-        "invariably(all(동료 x, stage == 결말 || 떠남[x] || fires(이별[x])))",
+        "invariably(fold.all(동료 x, stage == 결말 || 떠남[x] || fires(이별[x])))",
         "possibly(떠남[도그미트] && !fires(이별[도그미트]) && fires(이별[포크스]))",
-        "invariably(count(동료 x, fires(이별[x])) <= 2) && fires(이별[도그미트]) && !invariably(fires(이별[도그미트]))",
+        "invariably(fold.count(동료 x, fires(이별[x])) <= 2) && fires(이별[도그미트]) && !invariably(fires(이별[도그미트]))",
         "invariably((reaches(평화) == true) == (!텐페니_사망 && (stage == 결말 || reaches(평화))))",
     ] {
         for threads in [1, 4] {
@@ -592,10 +597,10 @@ fn a_value_of_an_enum_is_an_index_and_an_argument() {
         "assert 따라감 invariably(!떠남[다음(동행)] || 호감[다음(동행)] >= 2);",
     );
     let long = story(
-        "when(any(동료 x, 동행 == x && 호감[x] < 3)) { foreach (동료 x) { if (동행 == x) { 호감[x] += 1; } } }",
-        "when(any(동료 x, 동행 == x && 친함(x) && 갑절(x, 2) >= 4)) { foreach (동료 x) { if (동행 == x) { 떠남[x] = true; } } }",
+        "when(fold.any(동료 x, 동행 == x && 호감[x] < 3)) { foreach (동료 x) { if (동행 == x) { 호감[x] += 1; } } }",
+        "when(fold.any(동료 x, 동행 == x && 친함(x) && 갑절(x, 2) >= 4)) { foreach (동료 x) { if (동행 == x) { 떠남[x] = true; } } }",
         "{ foreach (동료 x) { foreach (장소 y) { if (동행 == x && 여기 == y) { 들름[x, y] = true; } } } }",
-        "assert 따라감 invariably(all(동료 x, 다음(동행) != x || !떠남[x] || 호감[x] >= 2));",
+        "assert 따라감 invariably(fold.all(동료 x, 다음(동행) != x || !떠남[x] || 호감[x] >= 2));",
     );
     let [(short_found, short_summary), (long_found, long_summary)] = [short.as_str(), long.as_str()].map(run);
     assert!(short_found.is_empty() && long_found.is_empty(), "{short_found:?} {long_found:?}");
@@ -642,7 +647,7 @@ fn single_instances_start_with_a_value_of_their_own() {
             {declarations}
             start 황무지;
             stage 황무지 {{ rule 돕기[동료 x] when(호감[x] < 3) {{ 호감[x] += 1; }} }}
-            ending 끝 when(all(동료 x, 호감[x] == 3));"
+            ending 끝 when(fold.all(동료 x, 호감[x] == 3));"
         )
     };
     let plain = "int[0, 3] 호감[동료] = { [포크스] = 3, [도그미트] = 1, [카론] = 0, };
@@ -724,7 +729,7 @@ fn a_claim_names_one_instance_of_a_rule() {
             동료 동행 = 도그미트;
             start 메가톤;
             stage 메가톤 {{ rule 이별[동료 x] limit(2) when({condition}) {{ 떠남[x] = true; }} }}
-            ending 끝 when(동행 == 도그미트 && all(동료 x, 떠남[x] || !떠남[x]));
+            ending 끝 when(동행 == 도그미트 && fold.all(동료 x, 떠남[x] || !떠남[x]));
             assert 확인 {claim};"
         )
     };
@@ -1016,8 +1021,8 @@ fn typed_rules_are_grounded_per_constant() {
             }
         }
 
-        ending 모두_동행 when(all(동료 x, 친함(x)));
-        ending 누군가_떠남 when(any(동료 x, 떠남[x]));
+        ending 모두_동행 when(fold.all(동료 x, 친함(x)));
+        ending 누군가_떠남 when(fold.any(동료 x, 떠남[x]));
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1091,7 +1096,7 @@ fn load_files(files: &[(&str, &str)]) -> (SourceMap, Result<Option<Model>, Vec<D
     for (name, text) in files {
         let path = directory.join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
+        std::fs::write(path, with_fold(text)).unwrap();
     }
 
     let mut map = SourceMap::default();
@@ -1116,7 +1121,7 @@ fn a_module_shares_only_what_it_exports() {
     assert_eq!(file_messages(&[("main.tap", &main), ("상태.tap", "int[0, 3] 캡 = 0;")])[0], "`캡` is not exported by `상태`");
     assert!(file_messages(&[("main.tap", &main)])[0].starts_with("cannot read `"));
     assert_eq!(file_messages(&[("main.tap", "import main;")]), ["`main` uses itself"]);
-    assert_eq!(file_messages(&[("main.tap", "import 공용.math;"), ("공용/math.tap", "")]), ["`math` is the built-in module, so no file can have its name"]);
+    assert_eq!(file_messages(&[("main.tap", "import 공용.math;"), ("공용/math.tap", "")]), ["`math` is a built-in module, so no file can have its name"]);
 
     // The built-in module needs its `import` like any other, in each file that calls it.
     let main = format!("import 상태;\n{LOOT}");
@@ -1330,11 +1335,11 @@ fn count_and_sum_aggregate_over_a_type() {
         int[0, 2] 호감[동료] = 0;
         start 황무지;
         stage 황무지 {
-            rule 돕기[동료 x] when(!떠남[x] && 호감[x] < 2 && sum(동료 y, 호감[y]) < 3) { 호감[x] += 1; }
-            rule 다툼[동료 x] limit(1) when(count(동료 y, 떠남[y]) < 2) { 떠남[x] = true; }
+            rule 돕기[동료 x] when(!떠남[x] && 호감[x] < 2 && fold.sum(동료 y, 호감[y]) < 3) { 호감[x] += 1; }
+            rule 다툼[동료 x] limit(1) when(fold.count(동료 y, 떠남[y]) < 2) { 떠남[x] = true; }
         }
 
-        ending 둘이_떠남 when(count(동료 x, 떠남[x]) == 2 && sum(동료 x, 호감[x]) >= 3);
+        ending 둘이_떠남 when(fold.count(동료 x, 떠남[x]) == 2 && fold.sum(동료 x, 호감[x]) >= 3);
         ending 그_외 when(1 == 1);
     ";
     let (diagnostics, summary) = run(source);
@@ -1829,20 +1834,20 @@ fn holds(condition: &str) -> bool {
 fn what_stands_in_front_binds_before_a_comparison() {
     for condition in [
         "!(캡 >= 4)",
-        "all(동료 x, 호감[x] >= 2)",
-        "!any(동료 x, 호감[x] > 2)",
-        "any(동료 x, !떠남[x]) && any(동료 x, 떠남[x])",
-        "all(동료 x, any(동료 y, x != y))",
-        "count(동료 x, 떠남[x]) == 1",
-        "count(동료 x, !떠남[x]) + 1 == 2",
-        "count(동료 x, 호감[x] >= 2) == 2",
-        "sum(동료 x, 호감[x]) + 1 == 5",
+        "fold.all(동료 x, 호감[x] >= 2)",
+        "!fold.any(동료 x, 호감[x] > 2)",
+        "fold.any(동료 x, !떠남[x]) && fold.any(동료 x, 떠남[x])",
+        "fold.all(동료 x, fold.any(동료 y, x != y))",
+        "fold.count(동료 x, 떠남[x]) == 1",
+        "fold.count(동료 x, !떠남[x]) + 1 == 2",
+        "fold.count(동료 x, 호감[x] >= 2) == 2",
+        "fold.sum(동료 x, 호감[x]) + 1 == 5",
         "(캡 >= 1) == 떠남[도그미트]",
     ] {
         assert!(holds(condition), "{condition}");
     }
 
-    for condition in ["!캡 >= 4", "all(동료 x, 호감[x]) >= 2", "(1 <= 캡) <= 3"] {
+    for condition in ["!캡 >= 4", "fold.all(동료 x, 호감[x]) >= 2", "(1 <= 캡) <= 3"] {
         let source = format!("enum 동료 {{ 도그미트 }} int[0, 9] 캡 = 3; int[0, 9] 호감[동료] = 2; bool 떠남[동료] = false; start 메가톤; stage 메가톤 {{ }} ending 끝 when({condition});");
         assert_eq!(messages(&source), ["a condition cannot be compared with an int"], "{condition}");
     }
@@ -1856,8 +1861,8 @@ fn parentheses_group_numbers_anywhere() {
         "10 - (캡 - (1 - 셋)) == 5",
         "-(캡 - 4) == 1",
         "((캡)) == (셋)",
-        "sum(동료 x, 호감[x] - 1) == 2",
-        "sum(동료 x, -호감[x]) == -4",
+        "fold.sum(동료 x, 호감[x] - 1) == 2",
+        "fold.sum(동료 x, -호감[x]) == -4",
         "캡 - -1 == 4 && 캡 + -1 == 2 && - -캡 == 3 && 5 - (-캡) == 8",
         "((캡 + 1) >= 4 && (캡 >= 3))",
     ] {
@@ -1936,7 +1941,7 @@ fn declining_an_offer_is_not_firing_it() {
 #[test]
 fn a_parameter_hides_outer_names() {
     let story = |rule: &str| format!("enum 동료 {{ 도그미트, 포크스 }} int[0, 3] x = 0; bool 떠남 = false; bool 개인가(동료 x) {{ return x == 도그미트; }} start 메가톤; stage 메가톤 {{ {rule} }} ending 끝 when(떠남); ending 남음 when(x == 0);");
-    for rule in ["rule 이별[동료 x] limit(1) when(x == 도그미트) { 떠남 = true; }", "rule 이별 limit(1) when(any(동료 x, x == 도그미트) && x == 0) { 떠남 = true; }", "rule 이별 limit(1) when(개인가(도그미트)) { 떠남 = true; }"] {
+    for rule in ["rule 이별[동료 x] limit(1) when(x == 도그미트) { 떠남 = true; }", "rule 이별 limit(1) when(fold.any(동료 x, x == 도그미트) && x == 0) { 떠남 = true; }", "rule 이별 limit(1) when(개인가(도그미트)) { 떠남 = true; }"] {
         assert_eq!(run(&story(rule)).1.expect(rule).reached, ["끝"], "{rule}");
     }
 
@@ -1974,7 +1979,7 @@ fn broken_sources_never_crash() {
         seed % n
     };
 
-    let extra = ["-", "!", "(", ")", "{", "}", "[", "]", ";", "=", "==", "<", "+", "--", ".", "*", "/", "%", "*=", "$\"", "{x}", "\"{\"", ",", "math.max(a, b)", "math.", "min(상점 x, ", "max(상점 x, ", "export", "import", "print(\"x\");", "const int z = a;", "k(1)", "return 1;", "odd()", "if (f) {", "}", "when", "all", "any(상점 x)", "foreach (상점 x)", "count(상점 x)", "sum(상점 x)", "times", "stage", "limit", "clamp", "const", "true", "2147483647", "p", "x", "a", "/*", "\""];
+    let extra = ["-", "!", "(", ")", "{", "}", "[", "]", ";", "=", "==", "<", "+", "--", ".", "*", "/", "%", "*=", "$\"", "{x}", "\"{\"", ",", "math.max(a, b)", "math.", "fold.min(상점 x, ", "fold.max(상점 x, ", "export", "import", "print(\"x\");", "const int z = a;", "k(1)", "return 1;", "odd()", "if (f) {", "}", "when", "all", "any(상점 x)", "foreach (상점 x)", "count(상점 x)", "sum(상점 x)", "times", "stage", "limit", "clamp", "const", "true", "2147483647", "p", "x", "a", "/*", "\""];
     let (mut valid, mut broken) = (0, 0);
     for _ in 0..4000 {
         let source = random_story(&mut random);
@@ -2261,9 +2266,9 @@ fn extreme_stories_give_errors_not_crashes() {
         story("", "", &format!("떠남 && 1 == {}", nested("- ", "1", "", n))),
         story("", "", &format!("떠남 && 1 == {}", nested("-(", "1", ")", n))),
         story("", "", &nested("!(떠남 && ", "!떠남", ")", n + 1)),
-        story("enum 상점 { 고물상 }", "", &format!("떠남 && {}", nested("any(상점 x, ", "떠남", ")", n))),
-        story("enum 상점 { 고물상 }", "", &format!("떠남 && {} == 1", nested("count(상점 x, 1 == ", "1", ")", n))),
-        story("enum 상점 { 고물상 }", "", &format!("떠남 && {} == 1", nested("sum(상점 x, ", "1", ")", n))),
+        story("enum 상점 { 고물상 }", "", &format!("떠남 && {}", nested("fold.any(상점 x, ", "떠남", ")", n))),
+        story("enum 상점 { 고물상 }", "", &format!("떠남 && {} == 1", nested("fold.count(상점 x, 1 == ", "1", ")", n))),
+        story("enum 상점 { 고물상 }", "", &format!("떠남 && {} == 1", nested("fold.sum(상점 x, ", "1", ")", n))),
         story("", &nested("if (!떠남) { ", "", "}", n), "떠남"),
         story("enum 상점 { 고물상 }", &nested("foreach (상점 x) { ", "", "}", n), "떠남"),
         story("", &format!("if (떠남) {{ }} {}", "else if (떠남) { } ".repeat(n)), "떠남"),
@@ -2292,7 +2297,7 @@ fn extreme_stories_give_errors_not_crashes() {
         story(&calling("떠남"), "", "c59()"),
         story(&format!("{many} bool 방문[{}] = false;", ["상점"; 8].join(", ")), "", "떠남"),
         story(&format!("{many} bool 방문[{}] = false;", ["상점"; 4].join(", ")), "", "떠남"),
-        story(&many, "", &format!("{}떠남{}", (0..8).map(|i| format!("any(상점 x{i}, ")).collect::<String>(), ")".repeat(8))),
+        story(&many, "", &format!("{}떠남{}", (0..8).map(|i| format!("fold.any(상점 x{i}, ")).collect::<String>(), ")".repeat(8))),
         story(&many, &format!("{}{}", all("foreach ", "{ "), "}".repeat(8)), "떠남"),
         story(&many, "", "떠남").replace("이별 limit", &format!("이별[{parameters}] limit")),
     ] {
@@ -2403,7 +2408,7 @@ fn arithmetic_follows_c_sharp() {
         "캡 / 2 == 3 && 캡 % 2 == 1", "빚 / 2 == -3 && 빚 % 2 == -1", "2 + 캡 * 2 == 16", "(2 + 캡) * 2 == 18", "20 - 캡 - 3 == 10", "-캡 * 빚 == 49",
         "캡 * 캡 * 캡 == 343", "100 / 캡 / 2 == 7", "100 / (캡 / 2) == 33", "10 - 캡 / 2 * 3 == 1", "7 / -2 == -3", "7 % -2 == 1",
         "math.min(캡, 빚) == -7", "math.max(캡, 빚) == 7", "math.clamp(캡 * 9, 0, 10) == 10", "math.clamp(빚, -3, 캡) == -3", "-math.max(캡, 1) == 빚",
-        "sum(상점 x, 값[x]) == 14", "(max(상점 x, 값[x])) == 8", "(min(상점 x, -값[x])) == -8", "max(상점 x, 값[x]) >= 8", "count(상점 x, 값[x] * 2 > 6) == 1", "sum(상점 x, 값[x] * 캡) == 98",
+        "fold.sum(상점 x, 값[x]) == 14", "(fold.max(상점 x, 값[x])) == 8", "(fold.min(상점 x, -값[x])) == -8", "fold.max(상점 x, 값[x]) >= 8", "fold.count(상점 x, 값[x] * 2 > 6) == 1", "fold.sum(상점 x, 값[x] * 캡) == 98",
         "이자(캡) == 3", "합(캡, 캡) == 13", "합(이자(20), 이자(캡 * 2)) == 16", "캡 == 7 || 캡 / (빚 + 7) == 1",
     ] {
         assert_eq!(verdict(condition), Ok(true), "{condition}");
@@ -2577,7 +2582,7 @@ fn an_ending_named_inside_a_condition_is_left_to_the_assert() {
 // An int or an enum compared with 1 inside `count` counts 1 only where it is 1; only a bool counts for its own value.
 #[test]
 fn a_count_of_an_int_comparison_is_not_the_int() {
-    let source = "enum 동료 { 도그미트 } int[0, 2] 캡 = 2; start 메가톤; stage 메가톤 {} ending 끝; assert 맞음 invariably(count(동료 x, 캡 == 1) == 0);";
+    let source = "enum 동료 { 도그미트 } int[0, 2] 캡 = 2; start 메가톤; stage 메가톤 {} ending 끝; assert 맞음 invariably(fold.count(동료 x, 캡 == 1) == 0);";
     assert_eq!(messages(source), Vec::<String>::new());
 }
 
@@ -2644,12 +2649,12 @@ fn an_ending_does_not_win_over_itself() {
     assert!(!diagnostics.iter().any(|d| d.message.contains("matches first")), "{diagnostics:?}");
 }
 
-// A fold reads its body inside its own brackets, and the old way of writing it says so.
+// A fold reads its body inside its own brackets, and one without a body says so.
 #[test]
 fn a_fold_has_its_body_in_its_brackets() {
-    assert_eq!(verdict("sum(상점 x, 값[x] + 1) == 17"), Ok(true));
-    assert_eq!(verdict("sum(상점 x, 값[x]) + 1 == 15"), Ok(true));
-    assert_eq!(verdict("sum(상점 x) 값[x] == 14").unwrap_err(), ["the body of a fold goes inside its brackets, after a comma"]);
+    assert_eq!(verdict("fold.sum(상점 x, 값[x] + 1) == 17"), Ok(true));
+    assert_eq!(verdict("fold.sum(상점 x, 값[x]) + 1 == 15"), Ok(true));
+    assert_eq!(verdict("fold.sum(상점 x) 값[x] == 14").unwrap_err(), ["the body of a fold goes inside its brackets, after a comma"]);
 }
 
 // `limit` counts each instance on its own, `total` all of them together.
@@ -2660,10 +2665,10 @@ fn total_counts_every_instance_together() {
             stage 메가톤 {{ rule 고용하기[동료 x] {clauses} {{ 고용[x] += 1; }} }} ending 끝; assert 고용_수 {claim};")
     };
     let holds = |clauses: &str, claim: &str| messages(&story(clauses, claim)).is_empty();
-    assert!(holds("total(1)", "invariably(sum(동료 x, 고용[x]) <= 1) && possibly(sum(동료 x, 고용[x]) == 1)"));
-    assert!(holds("limit(1)", "possibly(sum(동료 x, 고용[x]) == 3)"));
-    assert!(holds("limit(2) total(3)", "invariably(sum(동료 x, 고용[x]) <= 3) && possibly(고용[도그미트] == 2) && !possibly(고용[포크스] == 3)"));
-    assert!(!holds("total(1)", "possibly(sum(동료 x, 고용[x]) == 2)"));
+    assert!(holds("total(1)", "invariably(fold.sum(동료 x, 고용[x]) <= 1) && possibly(fold.sum(동료 x, 고용[x]) == 1)"));
+    assert!(holds("limit(1)", "possibly(fold.sum(동료 x, 고용[x]) == 3)"));
+    assert!(holds("limit(2) total(3)", "invariably(fold.sum(동료 x, 고용[x]) <= 3) && possibly(고용[도그미트] == 2) && !possibly(고용[포크스] == 3)"));
+    assert!(!holds("total(1)", "possibly(fold.sum(동료 x, 고용[x]) == 2)"));
     assert!(messages(&story("when(true) total(1)", "invariably(true)")).iter().any(|m| m == "`total` stands before `when`"));
     let optional = story("total(1)", "invariably(true)").replace("rule 고용하기", "optional rule 고용하기");
     assert!(messages(&optional).iter().any(|m| m == "an `optional rule` is decided once and takes no `total`"));
@@ -2744,4 +2749,16 @@ fn reserved_values_brackets_and_qualified_rules() {
     assert_eq!(files(&main.replace("메가톤.볼트.자기", "메가톤.자기"), "자기"), ["assert `쉼` failed"]);
     let ambiguous = main.replace(" && fires(메가톤.볼트.자기)", "");
     assert_eq!(files(&ambiguous, "쉬기"), ["`메가톤` is both a stage and a module with the rule `쉬기`"]);
+}
+
+// The folds live in the built-in module `fold`, so their names are free for anything else.
+#[test]
+fn folds_come_from_their_module() {
+    let story = "enum 동료 { 도그미트 } int[0, 3] sum = 1; bool all = true; start 메가톤; stage 메가톤 {} ending 끝 when(all && fold.all(동료 x, sum == 1));";
+    assert_eq!(messages(story), Vec::<String>::new());
+    let path = Folder::new();
+    std::fs::write(path.join("main.tap"), story).unwrap();
+    let errors = load(&path.join("main.tap"), &mut SourceMap::default()).unwrap_err();
+    assert_eq!(errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>(), ["`fold` is not imported in this file"]);
+    assert_eq!(messages(&story.replace("fold.all", "fold.every")), ["expected `all`, `any`, `count`, `sum`, `min` or `max`, found `every`"]);
 }

@@ -107,7 +107,8 @@ const int enough = 2;                                   // not `export`: only th
 ```
 // main.tap
 import companions;                           // companions.tap in the same folder
-import math;                                 // the built-in module
+import math;                                 // a built-in module
+import fold;                                 // the other one
 
 const int rent = 3;                         // a named integer that never changes
 const int cap_limit = 30;
@@ -159,7 +160,7 @@ stage tenpenny_tower {
 }
 
 assert debt_means_poor invariably(debt == 0 || caps == 0);
-assert affinity_budget invariably(sum(companion x, affinity[x]) <= 4);
+assert affinity_budget invariably(fold.sum(companion x, affinity[x]) <= 4);
 assert tower_story reaches(both_done) && fires(shoot_tenpenny);
 
 checkpoint rich_start { caps = 25; stage = tenpenny_tower; }    // extra starting state, checked too
@@ -168,7 +169,7 @@ ending both_done when(tower_done && contract_done) {
     print($"{caps} caps, with {follower}");         // what this ending shows
 }
 
-ending with_fawkes when(tower_done && follower == fawkes && count(companion x, friendly(x)) >= 1);
+ending with_fawkes when(tower_done && follower == fawkes && fold.count(companion x, friendly(x)) >= 1);
 ending other;                               // no condition: always matches
 ```
 
@@ -203,8 +204,8 @@ From tightest to loosest; `( )` groups any of them.
 5. `&&`
 6. `||`
 
-- A fold reads its body inside its own brackets, after a comma. `sum(T x, price[x] * 2 + fee)` adds the fee for every constant, and `sum(T x, price[x] * 2) + fee` once.
-- `math.max(a, b)` compares two integers; `max(T x, a[x])` goes through the constants of an enum.
+- A fold reads its body inside its own brackets, after a comma. `fold.sum(T x, price[x] * 2 + fee)` adds the fee for every constant, and `fold.sum(T x, price[x] * 2) + fee` once.
+- `math.max(a, b)` compares two integers; `fold.max(T x, a[x])` goes through the constants of an enum.
 - `==` and `!=` take two `int`s, two `bool`s or two values of one enum; the others compare only `int`s.
 - `/` rounds toward zero, and `%` has the sign of its left side: `-7 / 2` is `-3` and `-7 % 2` is `-1`.
 - `&&` and `||` stop once the answer is known, so `people != 0 && caps / people > 2` never divides by zero.
@@ -236,7 +237,7 @@ The asserts and checkpoints of imported files are checked too.
 An ending of another file joins the story only where the checked file places it: `ending common.abandoned;` puts it at that place of the order.
 One that is not placed ends no play, so a play that would end only there is a dead end.
 
-`math` is built in. Each file that uses it needs `import math;`.
+`math` and `fold` are built in. Each file that uses one needs its `import`: `import math;`, `import fold;`.
 
 ### Print
 
@@ -324,7 +325,7 @@ Every keyword, what each block holds, and the grammar.
 
 These words are reserved and cannot be names: `true`, `false`, `import`, `export`, `enum`, `const`, `clamp`, `start`, `ending`, `assert`, `checkpoint`, `rule`, `fallback`, `optional`, `limit`, `total`, `when`, `if`, `else`, `foreach`, `return`, `invariably`, `possibly`, `inevitably`, `reaches`, `fires`.
 `stage` is reserved too: it is a built-in value, the stage the play is in.
-The folds `all`, `any`, `count`, `sum`, `min`, `max` and `print` are keywords only where their grammar fits, so they can also be names.
+`print` is a keyword only where its grammar fits, so it can also be a name.
 An enum cannot be called `bool` or `int`, which stand where a type is written.
 
 | Keyword | Where | Meaning |
@@ -350,9 +351,9 @@ An enum cannot be called `bool` or `int`, which stand where a type is written.
 | `when` | rule head, ending | the condition under which the rule fires or the ending matches |
 | `clamp` | declaration, before `int` | out-of-range results stop at the bound instead of failing |
 | `true`, `false` | `bool` value | the two bool values |
-| `all`, `any` | condition, before `(T x, ...)` | holds for every or some constant |
-| `count` | integer, before `(T x, ...)` | how many constants satisfy a condition |
-| `sum`, `min`, `max` | integer, before `(T x, ...)` | the sum, least or most of an integer over the constants |
+| `fold.all`, `fold.any` | condition, before `(T x, ...)` | holds for every or some constant |
+| `fold.count` | integer, before `(T x, ...)` | how many constants satisfy a condition |
+| `fold.sum`, `fold.min`, `fold.max` | integer, before `(T x, ...)` | the sum, least or most of an integer over the constants |
 | `math.min`, `math.max` | integer, before `(` | the lesser or greater of two integers |
 | `math.clamp` | integer, before `(` | `math.clamp(value, low, high)`: the value, kept between two bounds |
 | `stage` | condition, on either side of `==` or `!=` | compares the current stage with a stage name |
@@ -422,12 +423,12 @@ equality    = sum [ ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) sum ] ;    (* one 
 sum         = product { ( "+" | "-" ) product } ;
 product     = prefix { ( "*" | "/" | "%" ) prefix } ;
 prefix      = { "!" | "-" } operand ;
-fold        = "all" | "any" | "count" | "sum" | "min" | "max" ;
+fold        = "all" | "any" | "count" | "sum" | "min" | "max" ;    (* functions of the built-in module `fold` *)
 operand     = integer
             | "stage"
             | reference
             | "(" expression ")"
-            | fold "(" path name "," expression ")"
+            | "fold" "." fold "(" path name "," expression ")"
             | "math" "." ( "min" | "max" ) "(" expression "," expression ")"
             | "math" "." "clamp" "(" expression "," expression "," expression ")"
             | target    (* only in a claim, also inside its condition *)
