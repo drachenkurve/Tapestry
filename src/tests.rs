@@ -394,20 +394,20 @@ fn every_syntax_error_is_reported_at_once() {
         "expected `]`, found `캡`",
         "expected `;`, found `bool`",
         "the value of `limit` goes in brackets",
-        "expected `=`, `+=` or `-=`, found `+`",
+        "expected `=`, `+=`, `-=`, `*=`, `/=`, `%=`, found `+`",
         "expected a value, found `;`",
         "expected `)`, found `{`",
         "expected a value, found `}`",
         "invalid number `09`",
         "unexpected character `@`",
-        "expected `rule`, `fallback rule`, `optional rule` or `}`, found `규칙`",
+        "expected `rule`, `fallback rule`, `optional rule`, `fallback optional rule` or `}`, found `규칙`",
         "the value of `when` goes in brackets",
         "expected a value, found `)`",
     ]);
 
     // One missing brace is one mistake.
     let open = "start 메가톤; stage 메가톤 { rule 줍기 { 캡 += 1; } stage 볼트 { rule 쉬기 { 캡 = 1; } } ending 끝;";
-    assert_eq!(messages(open), ["expected `rule`, `fallback rule`, `optional rule` or `}`, found `stage`"]);
+    assert_eq!(messages(open), ["expected `rule`, `fallback rule`, `optional rule`, `fallback optional rule` or `}`, found `stage`"]);
     assert_eq!(messages("start 메가톤; stage 메가톤 { rule 줍기 { 캡 = 1; rule 쉬기 { } } ending 끝;"), ["expected `}`, found `rule`"]);
     assert_eq!(messages("start 메가톤; stage 메가톤 { rule 줍기 { 캡 = 1;"), ["expected `}`, found end of file"]);
     assert_eq!(messages("start 메가톤; } stage 메가톤 { } ending 끝"), ["expected a declaration, found `}`", "expected `;`, found end of file"]);
@@ -2673,17 +2673,21 @@ fn total_counts_every_instance_together() {
 #[test]
 fn inevitably_asks_every_play() {
     let notes = |rules: &str, claim: &str| {
-        let source = format!("bool 밖 = false; start 방; stage 방 {{ {rules} fallback rule 나가기 {{ 밖 = true; stage = 바깥; }} }} stage 바깥 {{}} ending 탈출; assert 확인 {claim};");
+        let source = format!("bool 밖 = false; bool 빚 = false; start 방; stage 방 {{ {rules} fallback rule 나가기 {{ 밖 = true; stage = 바깥; }} }} stage 바깥 {{}} ending 탈출; assert 확인 {claim};");
         let (diagnostics, _) = run(&source);
         diagnostics.into_iter().find(|d| d.message == "assert `확인` failed").map(|d| d.notes)
     };
     assert_eq!(notes("rule 기다리기 limit(3) {}", "inevitably(밖)"), None);
     assert_eq!(notes("", "invariably(!밖 || inevitably(stage == 바깥)) && inevitably(밖)"), None);
     let around = notes("rule 기다리기 {}", "inevitably(밖)").unwrap();
-    assert_eq!(around[..2], ["`inevitably` is broken: this play can go around forever without it", "trace: start `방` -> 방.기다리기"]);
+    assert_eq!(around[..2], ["`inevitably` is broken: this play comes back to a state it was in, so it can go around forever without it", "trace: start `방` -> 방.기다리기"]);
     let ends = notes("rule 멈추기 { stage = 바깥; }", "inevitably(밖)").unwrap();
     assert_eq!(ends[..2], ["`inevitably` is broken: this play ends without it", "trace: start `방` -> 방.멈추기"]);
     assert_eq!(messages("bool 밖 = false; start 방; stage 방 {} ending 끝; assert 확인 invariably(inevitably(possibly(밖)));"), ["`possibly` cannot stand inside `inevitably`"]);
+
+    // Inside `invariably`, the trace goes to where it breaks, and a note shows how a play goes on from there without the condition.
+    let inside = notes("rule 빚지기 when(!빚) { 빚 = true; } rule 놀기 when(빚) { }", "invariably(!빚 || inevitably(밖))").unwrap();
+    assert!(inside.iter().any(|note| note == "and then, without the condition of `inevitably`, around forever: 방.놀기"), "{inside:?}");
 }
 
 // Two comparisons in a row are an error unless one of them is in brackets.

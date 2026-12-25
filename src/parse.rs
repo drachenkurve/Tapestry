@@ -26,9 +26,6 @@ pub fn parse(source: &str, base: usize, tree: &mut Tree) -> Parsed {
     Parsed { items, keywords: parser.keywords, errors }
 }
 
-// The words that are part of a type, so no enum can have their name.
-const TYPE_WORDS: [&str; 4] = ["bool", "int", "clamp", "const"];
-
 // The words that give a story its shape; none of them can be a name.
 // `stage` is reserved too, as the current stage, and the folds and `print` are keywords only where their grammar fits.
 const RESERVED: [&str; 26] = [
@@ -343,12 +340,12 @@ impl Parser<'_> {
     // A name, or `stage` for the current stage.
     fn word(&mut self) -> Result<Name, Diagnostic> {
         if let TokenKind::Word(text) = self.peek() {
+            let (text, span) = (text.clone(), self.span());
+            // Reported, and read as the name all the same, so that the rest of the declaration is read too.
             if RESERVED.contains(&text.as_str()) {
-                return Err(Diagnostic::error(format!("`{text}` is a keyword and cannot be a name"), self.span(), "reserved"));
+                self.errors.push(Diagnostic::error(format!("`{text}` is a keyword and cannot be a name"), span.clone(), "reserved"));
             }
 
-            let text = text.clone();
-            let span = self.span();
             self.advance();
             return Ok(Name { text, span });
         }
@@ -517,8 +514,9 @@ impl Parser<'_> {
             }
             "enum" => {
                 let name = self.name()?;
-                if TYPE_WORDS.contains(&name.text.as_str()) {
-                    return Err(Diagnostic::error(format!("an enum cannot be called `{}`", name.text), name.span, "part of a type").note("`bool`, `int`, `clamp` and `const` stand where a type is written"));
+                // `clamp` and `const` are reserved, and were reported as such.
+                if ["bool", "int"].contains(&name.text.as_str()) {
+                    return Err(Diagnostic::error(format!("an enum cannot be called `{}`", name.text), name.span, "part of a type").note("`bool` and `int` stand where a type is written"));
                 }
 
                 self.expect_symbol("{")?;
@@ -569,7 +567,7 @@ impl Parser<'_> {
                     // Without its `}`, the stage ends where the next declaration starts.
                     let is_rule = (0..3).any(|n| self.is_word_at(n, "rule"));
                     if self.is_over() && !is_rule {
-                        let error = self.unexpected("`rule`, `fallback rule`, `optional rule` or `}`");
+                        let error = self.unexpected("`rule`, `fallback rule`, `optional rule`, `fallback optional rule` or `}`");
                         self.report(error);
                         break;
                     }
@@ -723,7 +721,7 @@ impl Parser<'_> {
         }
 
         if !self.eat_keyword("rule") {
-            return Err(self.unexpected("`rule`, `fallback rule`, `optional rule` or `}`"));
+            return Err(self.unexpected("`rule`, `fallback rule`, `optional rule`, `fallback optional rule` or `}`"));
         }
 
         let name = self.name()?;
@@ -939,7 +937,8 @@ impl Parser<'_> {
                 _ => format!("write `{n} = true;` or `{n} = ...;`"),
             };
 
-            return Err(self.unexpected("`=`, `+=` or `-=`").note(hint));
+            let symbols: Vec<String> = ASSIGNMENTS.iter().map(|(symbol, _)| format!("`{symbol}`")).collect();
+            return Err(self.unexpected(&symbols.join(", ")).note(hint));
         };
 
         self.advance();

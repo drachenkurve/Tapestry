@@ -75,6 +75,7 @@ error: dead end: no rule applies and no ending matches
 ```
 
 Shooting Tenpenny first closes the peaceful branch of the tower quest.
+A play ends when no rule applies, and then the first ending whose condition holds is reached. After the shooting no rule applies and `both_done` does not hold, so the play is stuck.
 
 ## Language
 
@@ -328,10 +329,9 @@ From tightest to loosest; `( )` groups any of them.
 1. `!` and `-` in front of a value
 2. `*` `/` `%`
 3. `+` `-`
-4. `<` `<=` `>` `>=`
-5. `==` `!=`
-6. `&&`
-7. `||`
+4. `<` `<=` `>` `>=` `==` `!=`: one comparison; two in a row need `( )`, as in `(x < 10) == ready`
+5. `&&`
+6. `||`
 
 - A fold reads its body inside its own brackets, after a comma. `sum(T x, price[x] * 2 + fee)` adds the fee for every constant, and `sum(T x, price[x] * 2) + fee` once.
 - `math.max(a, b)` compares two integers; `max(T x, a[x])` goes through the constants of an enum.
@@ -343,13 +343,13 @@ From tightest to loosest; `( )` groups any of them.
 ### Functions and parameters
 
 - A function is worked out at every call. It is called with `( )`, also without parameters.
-- A rule is never called, so it has no `( )`. Like a variable with a value for each constant, it has an instance for each constant: `rule help[companion x]`, and `rule rest` has one.
-  In a claim `fires(help)` names every instance, and `fires(help[dogmeat])` one of them.
-- It gives a `bool`, an `int` or a constant of an enum, by the type in front of its name.
-- It cannot change the state, print or call itself, and every way through it has to reach a `return`.
+- A function gives a `bool`, an `int` or a constant of an enum, by the type in front of its name.
+- A function cannot change the state, print or call itself, and every way through it has to reach a `return`.
   An `if` counts when both of its blocks do; a `foreach` counts when its block does, since every enum has a constant.
 - A function takes enums, `int`s and `bool`s; the instances of a rule go only by enums.
 - A parameter or a `const` in a block cannot be changed. It may hide a variable outside, but not a parameter or `const` around it.
+- A rule is never called, so it has no `( )`. Like a variable with a value for each constant, it has an instance for each constant: `rule help[companion x]`, and `rule rest` has one.
+  In a claim `fires(help)` names every instance, and `fires(help[dogmeat])` one of them.
 
 ### Modules
 
@@ -389,7 +389,7 @@ What an ending prints is told apart until the end, so it can add states. What a 
 
 A rule is not a function that something calls: it is a choice the player may take.
 
-1. Every rule of the current stage whose condition holds is a choice.
+1. Every ordinary rule of the current stage whose condition holds and whose `limit` and `total` allow it is a choice; an `optional rule` only until it is decided.
 2. If there is none, the `fallback` rules are the choices.
 3. If there is none either, the play is over, and the first ending whose condition holds is reached.
 
