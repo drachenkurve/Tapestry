@@ -193,9 +193,10 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 
 ### 키워드
 
-키워드는 문법상 키워드가 와야 하는 자리에서만 키워드입니다. 그래서 이름으로도 쓸 수 있습니다.
-예외는 `stage` 하나입니다. 현재 스테이지를 뜻하는 내장 값이라서 이름으로 쓸 수 없습니다.
-enum 이름으로는 타입 자리에 오는 `bool`, `int`, `clamp`, `const`를 쓸 수 없습니다.
+다음 단어는 예약어라서 이름으로 쓸 수 없습니다: `import`, `export`, `enum`, `const`, `clamp`, `start`, `ending`, `assert`, `checkpoint`, `rule`, `fallback`, `optional`, `limit`, `total`, `when`, `if`, `else`, `foreach`, `return`, `always`, `sometimes`, `inevitably`, `reaches`, `fires`.
+`stage`도 예약어입니다. 현재 스테이지를 뜻하는 내장 값입니다.
+fold인 `all`, `any`, `count`, `sum`, `min`, `max`와 `print`는 문법이 맞는 자리에서만 키워드라서 이름으로도 쓸 수 있습니다.
+enum 이름으로는 타입 자리에 오는 `bool`, `int`를 쓸 수 없습니다.
 
 | 키워드 | 위치 | 뜻 |
 | --- | --- | --- |

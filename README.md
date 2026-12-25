@@ -193,9 +193,10 @@ What each block holds:
 
 ### Keywords
 
-A word is a keyword only where the grammar expects one, so it can also be a name.
-The one exception is `stage`: it is a built-in value, the stage the play is in, so nothing else can have that name.
-An enum cannot be called `bool`, `int`, `clamp` or `const`, which stand where a type is written.
+These words are reserved and cannot be names: `import`, `export`, `enum`, `const`, `clamp`, `start`, `ending`, `assert`, `checkpoint`, `rule`, `fallback`, `optional`, `limit`, `total`, `when`, `if`, `else`, `foreach`, `return`, `always`, `sometimes`, `inevitably`, `reaches`, `fires`.
+`stage` is reserved too: it is a built-in value, the stage the play is in.
+The folds `all`, `any`, `count`, `sum`, `min`, `max` and `print` are keywords only where their grammar fits, so they can also be names.
+An enum cannot be called `bool` or `int`, which stand where a type is written.
 
 | Keyword | Where | Meaning |
 | --- | --- | --- |

@@ -29,6 +29,13 @@ pub fn parse(source: &str, base: usize, tree: &mut Tree) -> Parsed {
 // The words that are part of a type, so no enum can have their name.
 const TYPE_WORDS: [&str; 4] = ["bool", "int", "clamp", "const"];
 
+// The words that give a story its shape; none of them can be a name.
+// `stage` is reserved too, as the current stage, and the folds and `print` are keywords only where their grammar fits.
+const RESERVED: [&str; 24] = [
+    "import", "export", "enum", "const", "clamp", "start", "ending", "assert", "checkpoint", "rule", "fallback", "optional", "limit", "total", "when", "if", "else", "foreach", "return",
+    "always", "sometimes", "inevitably", "reaches", "fires",
+];
+
 const DECLARATION_WORDS: [&str; 11] = ["import", "enum", "bool", "int", "clamp", "const", "start", "stage", "ending", "assert", "checkpoint"];
 
 const DECLARATIONS: &str = "`import`, `export`, `enum`, `bool`, `int`, `clamp int`, an enum name, `const`, `start`, `stage`, `ending`, `assert` or `checkpoint`";
@@ -203,8 +210,7 @@ impl Parser<'_> {
         self.is_name_at(n + 2) && closes.iter().any(|close| self.is_symbol_at(n + 3, close))
     }
 
-    // Every keyword but `stage` is contextual: the word here is that keyword only where what follows fits its grammar.
-    // Otherwise it is a name, so such a keyword can also name a variable, a stage or a rule.
+    // A reserved word is always its keyword; a fold and `print` are keywords only where what follows fits their grammar, and names elsewhere.
     fn is_keyword(&self, word: &str) -> bool {
         if !self.is_word_at(0, word) {
             return false;
@@ -213,12 +219,7 @@ impl Parser<'_> {
         match word {
             // A fold written the old way, `all(T x) body`, is still read as one, to say where its body goes.
             "all" | "any" | "count" | "sum" | "min" | "max" => self.is_binder_at(1, &[",", ")"]),
-            "foreach" => self.is_binder_at(1, &[")"]),
-            "if" | "print" | "always" | "sometimes" | "reaches" | "fires" => self.is_symbol_at(1, "("),
-            "fallback" | "optional" => self.is_word_at(1, "rule"),
-            "return" => !self.is_symbol_at(1, "[") && !self.is_symbol_at(1, ".") && !ASSIGNMENTS.iter().any(|(symbol, _)| self.is_symbol_at(1, symbol)),
-            "const" => self.is_name_at(1),
-            // The rest only appear where no name could: `rule`, `limit`, `when` and `else`.
+            "print" => self.is_symbol_at(1, "("),
             _ => true,
         }
     }
@@ -333,6 +334,10 @@ impl Parser<'_> {
     // A name, or `stage` for the current stage.
     fn word(&mut self) -> Result<Name, Diagnostic> {
         if let TokenKind::Word(text) = self.peek() {
+            if RESERVED.contains(&text.as_str()) {
+                return Err(Diagnostic::error(format!("`{text}` is a keyword and cannot be a name"), self.span(), "reserved"));
+            }
+
             let text = text.clone();
             let span = self.span();
             self.advance();
@@ -451,16 +456,12 @@ impl Parser<'_> {
     }
 
     fn item(&mut self) -> Result<Item, Diagnostic> {
-        // `export` in front of a word is the specifier; an enum called `export` would need one in between.
-        let specifier = (self.is_word_at(0, "export") && self.is_name_at(1)).then(|| self.span());
+        let specifier = self.is_word_at(0, "export").then(|| self.span());
         if specifier.is_some() {
             self.keyword();
         }
 
         let word = if let TokenKind::Word(word) = self.peek() { word.clone() } else { String::new() };
-        // `start 방향 = 북쪽;`: an enum with the name of a declaration, in front of a variable.
-        let typed = !TYPE_WORDS.contains(&word.as_str()) && self.is_name_at(1) && (self.is_symbol_at(2, "=") || self.is_symbol_at(2, "["));
-        let word = if typed { String::new() } else { word };
         if let Some(span) = &specifier
             && ["import", "start", "assert", "checkpoint"].contains(&word.as_str())
         {
@@ -1041,6 +1042,15 @@ impl Parser<'_> {
 
             if !self.is_name_at(0) {
                 return Err(self.unexpected("a value"));
+            }
+
+            if let Some((word, function)) = CLAIMS.into_iter().find(|(word, _)| self.is_word_at(0, word)) {
+                let message = match (self.claims, function) {
+                    (Claims::Ahead, _) => format!("`{word}` cannot stand inside another claim"),
+                    (Claims::None, Function::Reaches | Function::Fires) => format!("`{word}` stands only in an `assert`"),
+                    _ => format!("`{word}` stands only in an `assert`, around a condition"),
+                };
+                return Err(Diagnostic::error(message, span, "a claim").note("for example `assert escape_stays_open always(reaches(escape));`"));
             }
 
             if [STAGE, "true", "false"].iter().any(|word| self.is_word_at(0, word)) {

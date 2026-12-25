@@ -307,50 +307,34 @@ fn parse_error_points_at_hangul_with_wide_carets() {
     assert!(out.contains(&format!("  | {}^^^^ here", " ".repeat(15))), "{out}");
 }
 
+// The folds, `print` and other words can be names; the reserved words cannot.
 #[test]
-fn keywords_are_contextual() {
+fn only_reserved_words_cannot_be_names() {
     let source = "
-        enum value { enum, rule }
+        enum value { sum, print }
         bool not = false;
         bool move[value] = false;
         int[0, 2] max = 0;
-        int[0, 1] times[value] = 0;
-        bool and() { return (!not) && max == 0; }
-        int[0, 1] return = 0;
-        start start;
-        stage start {
-            rule rule limit 1 when and() {
-                return = 1;
-                return -= 1;
-                max += 1;
-                move[enum] = true;
-                not = false;
-            }
-
-            fallback rule fallback when times[rule] == 0 { stage = end; }
+        int min() { return max; }
+        start count;
+        stage count {
+            rule all limit 1 when min() == 0 && !not { max += 1; move[sum] = true; }
         }
 
-        stage end {
-        }
-
-        ending ending when max == 1 && return == 0 && move[enum];
-        ending all;
-        ending or when not;
+        ending any when max == 1 && move[sum];
     ";
-
-    // `ending all:` has no condition because the next line starts a declaration; both later endings are shadowed.
-    let (diagnostics, summary) = run(source);
-    let found: Vec<(Level, &str)> = diagnostics.iter().map(|d| (d.level, d.message.as_str())).collect();
-    assert_eq!(
-        found,
-        vec![
-            (Level::Error, "ending `all` is unreachable"),
-            (Level::Hint, "ending `ending` always matches first"),
-            (Level::Error, "ending `or` is unreachable"),
-            (Level::Information, "its condition never holds when a play from `start` ends"),
-        ]
-    );
-    assert_eq!(summary.unwrap().reached, vec!["ending"]);
+    assert_eq!(messages(source), Vec::<String>::new());
+    for (declaration, word) in [
+        ("enum start { 가 }", "start"),
+        ("enum ending { 가 }", "ending"),
+        ("bool rule = false;", "rule"),
+        ("int[0, 1] return = 0;", "return"),
+        ("enum 방향 { when }", "when"),
+        ("bool reaches() { return true; }", "reaches"),
+        ("enum export { 가 }", "export"),
+    ] {
+        assert_eq!(messages(&format!("{declaration} start 메가톤; stage 메가톤 {{ }} ending 끝;")), [format!("`{word}` is a keyword and cannot be a name")], "{declaration}");
+    }
 }
 
 #[test]
@@ -364,31 +348,21 @@ fn the_lowest_int_is_written_with_its_sign() {
 fn a_claim_inside_a_claim_is_named_after_a_call_too() {
     let story = |claim: &str| messages(&format!("import math; int[0, 3] 캡 = math.min(0, 1); start 메가톤; stage 메가톤 {{ rule 줍기 limit 2 {{ 캡 += 1; }} }} ending 끝; assert 확인 {claim};"));
     for claim in ["always(캡 >= 0 && sometimes(캡 > 1))", "always(math.max(캡, 0) >= 0 && sometimes(캡 > 1))"] {
-        assert_eq!(story(claim), ["unknown name `sometimes`"], "{claim}");
+        assert_eq!(story(claim), ["`sometimes` cannot stand inside another claim"], "{claim}");
     }
 
     assert!(story("always(math.max(캡, 0) >= 0) && sometimes(캡 > 1)").is_empty());
 }
 
+// The words that stand where a type is written cannot name an enum either.
 #[test]
-fn an_enum_named_like_a_declaration_types_a_variable() {
-    let source = "
-        enum start { 북쪽, 남쪽 }
-        enum ending { 좋음, 나쁨 }
-        start 방향 = 북쪽;
-        export ending 결말[start] = 나쁨;
-        start 메가톤;
-        stage 메가톤 {
-            rule 걷기 limit 1 { 방향 = 남쪽; 결말[남쪽] = 좋음; }
-        }
-
-        ending 끝 when 방향 == 남쪽 && 결말[남쪽] == 좋음;
-    ";
-    let (diagnostics, summary) = run(source);
-    assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    assert_eq!(summary.unwrap().reached, ["끝"]);
-    for word in ["bool", "int", "clamp", "const"] {
+fn an_enum_cannot_be_named_like_a_type() {
+    for word in ["bool", "int"] {
         assert_eq!(messages(&format!("enum {word} {{ 가 }} start 메가톤; stage 메가톤 {{ }} ending 끝;")), [format!("an enum cannot be called `{word}`")]);
+    }
+
+    for word in ["clamp", "const"] {
+        assert_eq!(messages(&format!("enum {word} {{ 가 }} start 메가톤; stage 메가톤 {{ }} ending 끝;")), [format!("`{word}` is a keyword and cannot be a name")]);
     }
 }
 
@@ -482,7 +456,7 @@ fn a_condition_asks_what_is_still_ahead() {
     assert_eq!(diagnostics[0].notes, ["`always` is broken", "trace: start `텐페니_타워` -> 텐페니_타워.처형", "state: stage `텐페니_타워`, 텐페니_사망 = true (the rest as at the start)"]);
     assert_eq!(messages(&story("always(fires(이별(동행)))")), ["unknown name `동행`"]);
     assert_eq!(messages(&story("always(reaches(없음))")), ["unknown ending `없음`"]);
-    assert_eq!(messages(&story("always(sometimes(캡 > 0))")), ["unknown name `sometimes`"]);
+    assert_eq!(messages(&story("always(sometimes(캡 > 0))")), ["`sometimes` cannot stand inside another claim"]);
     // Two claims about one instance both see it fire.
     assert_eq!(messages(&(story("fires(이별(도그미트))") + " assert 또 fires(이별(도그미트));")), Vec::<String>::new());
 }
