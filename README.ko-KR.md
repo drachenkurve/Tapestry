@@ -111,9 +111,9 @@ start 메가톤;                                 // 메인 플레이의 첫 스�
 
 stage 메가톤 {
     rule 약탈 limit(3) { 캡 += 3; }              // 최대 3번
-    rule 돕기(동료 x) when(!떠남[x] && 호감[x] < 2) { 호감[x] += 1; }
+    rule 돕기[동료 x] when(!떠남[x] && 호감[x] < 2) { 호감[x] += 1; }
 
-    rule 내보내기(동료 x, 동료 y) limit(1) when(x != y && 친함(y) && !떠남[x]) {
+    rule 내보내기[동료 x, 동료 y] limit(1) when(x != y && 친함(y) && !떠남[x]) {
         떠남[x] = true;
         동행 = y;
         foreach (동료 z) { 호감[z] = 0; }
@@ -231,7 +231,7 @@ enum 이름으로는 타입 자리에 오는 `bool`, `int`를 쓸 수 없습니�
 | `possibly` | assert, `(` 앞 | `start`에서 도달할 수 있는 어떤 상태에서 조건이 참입니다 |
 | `inevitably` | assert, `(` 앞 | `start`에서 시작한 모든 플레이가 조건이 참인 상태에 닿습니다. `invariably`와 `possibly` 안에서는 그 상태에서 이어지는 모든 플레이가 닿습니다 |
 | `reaches` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이가 그 엔딩으로 끝납니다. `invariably`와 `possibly` 안에서는 그 상태에서 이어지는 플레이를 뜻합니다 |
-| `fires` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이에서 그 규칙이 발동합니다. 인자가 있으면 그 인스턴스 하나를 뜻합니다. `invariably`와 `possibly` 안에서는 그 상태에서 이어지는 플레이를 뜻합니다 |
+| `fires` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이에서 그 규칙이 발동합니다. `[ ]`가 있으면 그 인스턴스 하나를 뜻합니다. `invariably`와 `possibly` 안에서는 그 상태에서 이어지는 플레이를 뜻합니다 |
 | `stage` | 문장, `=` 앞 | 다른 스테이지로 옮깁니다. 뒤의 문장도 그대로 실행됩니다 |
 | `if`, `else` | 문장 | 조건에 따라 한쪽 블록만 실행합니다 |
 | `foreach` | 문장, `(T x)` 앞 | 상수마다 블록을 한 번씩 실행합니다 |
@@ -259,7 +259,7 @@ type        = "bool" | "int" | path ;
 indices     = "[" path { "," path } "]" ;
 initial     = expression | "{" entry { "," entry } [ "," ] "}" ;    (* 두 번째는 indices 뒤에만 *)
 entry       = "[" path { "," path } "]" "=" expression ;
-parameters  = "(" path name { "," path name } ")" ;    (* 규칙은 enum의 상수를 하나씩 돕니다 *)
+parameters  = "[" path name { "," path name } "]" ;    (* 상수 조합마다 인스턴스가 하나씩 *)
 parameter   = type name ;
 rule        = [ "fallback" ] "rule" name [ parameters ]
               [ "limit" "(" expression ")" ] [ "total" "(" expression ")" ] [ "when" "(" expression ")" ] block
@@ -304,7 +304,7 @@ claim_not   = "!" claim_not
             | ( "invariably" | "possibly" | "inevitably" ) "(" expression ")"
             | target ;
 target      = "reaches" "(" path ")"
-            | "fires" "(" path [ "(" expression { "," expression } ")" ] ")" ;    (* 인자는 상수만 *)
+            | "fires" "(" path [ "[" expression { "," expression } "]" ] ")" ;    (* 인덱스는 상수만 *)
 ```
 
 ### 값과 타입
@@ -344,11 +344,12 @@ target      = "reaches" "(" path ")"
 ### 함수와 파라미터
 
 - 함수는 부를 때마다 계산합니다. 파라미터가 없어도 `( )`로 부릅니다.
-- 규칙은 부르는 것이 아니라서, 파라미터가 없으면 `( )`도 쓰지 않습니다: `rule 쉬기 { ... }`. 주장에서 `fires(돕기)`는 모든 인스턴스를, `fires(돕기(도그미트))`는 그중 하나를 가리킵니다.
+- 규칙은 부르는 것이 아니라서 `( )`를 쓰지 않습니다. 상수마다 값이 있는 변수처럼, 상수마다 인스턴스가 있습니다: `rule 돕기[동료 x]`. `rule 쉬기`는 인스턴스가 하나입니다.
+  주장에서 `fires(돕기)`는 모든 인스턴스를, `fires(돕기[도그미트])`는 그중 하나를 가리킵니다.
 - 함수는 이름 앞의 타입에 따라 `bool`, `int`, enum의 상수 중 하나를 돌려줍니다.
 - 함수는 상태를 바꾸거나 출력하거나 자기 자신을 부를 수 없고, 어느 길로 가도 `return`에 닿아야 합니다.
   `if`는 두 블록이 모두 닿을 때, `foreach`는 블록이 닿을 때 닿은 것으로 칩니다. 모든 enum에는 상수가 있기 때문입니다.
-- 함수의 파라미터는 enum, `int`, `bool`이고, 규칙의 파라미터는 enum뿐입니다. 규칙은 상수마다 선택지가 하나씩 생깁니다.
+- 함수의 파라미터는 enum, `int`, `bool`이고, 규칙의 인스턴스는 enum으로만 나눕니다.
 - 파라미터와 블록 안의 `const`는 바꿀 수 없습니다. 바깥의 변수는 가릴 수 있지만, 자신을 둘러싼 파라미터나 `const`와는 이름이 달라야 합니다.
 
 ### 모듈
@@ -397,7 +398,7 @@ ending `둘_다_완료` prints:
 - 상태는 현재 스테이지, 모든 변수, 규칙 카운터로 이루어집니다.
 - 문장은 적힌 순서대로 실행됩니다. `stage = ...;` 뒤의 문장도 실행됩니다.
 - `optional rule`은 받거나 거절하고, 한 번만 결정합니다. 거절은 `fires`에서 발동으로 치지 않습니다.
-- 파라미터가 있는 규칙은 상수 조합마다 인스턴스가 하나씩입니다. `limit`은 인스턴스마다 따로 세고, `total`은 모두 합쳐 셉니다: `rule 고용(동료 x) total(1)`은 동료 한 명만 고용하고, `limit(1)`은 동료마다 한 번씩 고용합니다.
+- 파라미터가 있는 규칙은 상수 조합마다 인스턴스가 하나씩입니다. `limit`은 인스턴스마다 따로 세고, `total`은 모두 합쳐 셉니다: `rule 고용[동료 x] total(1)`은 동료 한 명만 고용하고, `limit(1)`은 동료마다 한 번씩 고용합니다.
 - `limit`과 `total`은 규칙을 막기만 하고 횟수를 읽을 수는 없습니다. 횟수를 세려면 규칙에서 변수를 바꿉니다: `int[0, 4] 상자_수 = 0;`과 `상자_수 += 1;`. 다섯 번째 발동이 가능하면 규칙이 조용히 멈추지 않고 재현 경로와 함께 오류가 납니다.
 - `int`가 범위를 벗어나면 오류입니다. `clamp`인 `int`는 경계에서 멈춥니다.
 

@@ -2030,7 +2030,7 @@ impl<'a> Grounder<'a> {
 
         let schema = self.schema(reference);
         // With arguments it is about that one instance.
-        let instance = schema.filter(|_| reference.brackets == Brackets::Round).and_then(|schema| self.instance(reference, schema, bindings));
+        let instance = schema.filter(|_| reference.brackets == Brackets::Square).and_then(|schema| self.instance(reference, schema, bindings));
         instance.map_or(Goal::Fires(schema.unwrap_or(0)), Goal::Instance)
     }
 
@@ -2116,7 +2116,7 @@ impl<'a> Grounder<'a> {
                 let types = self.enum_types(&written.parameters).unwrap_or_default();
                 let (mut counters, mut decided) = (HashMap::new(), HashMap::new());
                 for arguments in self.combinations(&types) {
-                    let instance = format!("{stage_label}.{}", self.instance_name(&written.name.text, &arguments, "()"));
+                    let instance = format!("{stage_label}.{}", self.instance_name(&written.name.text, &arguments, "[]"));
                     if let Some(limit) = limit {
                         counters.insert(arguments.clone(), self.hidden(format!("limit({instance})"), i64::from(limit), &written.name.span));
                     }
@@ -2162,7 +2162,7 @@ impl<'a> Grounder<'a> {
                     changes.push(Change::Update { variable: total, arithmetic: Arithmetic::Add, amount: Code::new(vec![Op::AddConstant(1)]), span: written.name.span.clone() });
                 }
 
-                let name = self.instance_name(&written.name.text, &arguments, "()");
+                let name = self.instance_name(&written.name.text, &arguments, "[]");
                 if let Some(&decided) = self.schemas[schema].decided.get(&arguments) {
                     let decide = Change::Set { variable: decided, value: Code::new(vec![Op::AddConstant(1)]), span: written.name.span.clone() };
                     // The test comes first, so that a decided one never fails in its condition.

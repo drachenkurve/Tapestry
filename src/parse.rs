@@ -425,9 +425,10 @@ impl Parser<'_> {
         Ok(parameter)
     }
 
+    // `[동료 x, 장소 y]`: one instance of a rule for each combination of constants.
     fn optional_parameters(&mut self) -> Result<Vec<Parameter>, Diagnostic> {
-        if self.eat_symbol("(") {
-            return self.list(")", Self::enum_parameter);
+        if self.eat_symbol("[") {
+            return self.list("]", Self::enum_parameter);
         }
 
         Ok(Vec::new())
@@ -719,7 +720,7 @@ impl Parser<'_> {
         Ok(entries)
     }
 
-    // `rule name(T x) limit(N) total(M) when(condition) { statements }`, with `fallback`, `optional` or both in front.
+    // `rule name[T x] limit(N) total(M) when(condition) { statements }`, with `fallback`, `optional` or both in front.
     fn rule(&mut self) -> Result<Rule, Diagnostic> {
         let fallback = self.eat_keyword("fallback");
         let optional = self.eat_keyword("optional");
@@ -1166,8 +1167,8 @@ impl Parser<'_> {
         if let ExpressionKind::Name(Reference { arguments, brackets, .. }) = &inside.kind {
             let wrong = match (function, brackets) {
                 (Function::Reaches, Brackets::Round | Brackets::Square) => Some(("an ending takes no arguments", "drop the brackets")),
-                (Function::Fires, Brackets::Square) => Some(("an instance of a rule is written with `( )`", "not `[ ]`")),
-                (Function::Fires, Brackets::Round) if arguments.is_empty() => Some(("empty `( )` belongs to a function", "drop the `( )`")),
+                (Function::Fires, Brackets::Round) => Some(("a rule is not called: one instance of it is written with `[ ]`", "not `( )`")),
+                (Function::Fires, Brackets::Square) if arguments.is_empty() => Some(("empty `[ ]`", "drop the `[ ]`")),
                 _ => None,
             };
             if let Some((message, label)) = wrong {

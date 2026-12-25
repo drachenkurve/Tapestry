@@ -111,9 +111,9 @@ start megaton;                              // first stage of the main play
 
 stage megaton {
     rule scavenge limit(3) { caps += 3; }    // at most 3 times
-    rule help(companion x) when(!left[x] && affinity[x] < 2) { affinity[x] += 1; }
+    rule help[companion x] when(!left[x] && affinity[x] < 2) { affinity[x] += 1; }
 
-    rule send_away(companion x, companion y) limit(1) when(x != y && friendly(y) && !left[x]) {
+    rule send_away[companion x, companion y] limit(1) when(x != y && friendly(y) && !left[x]) {
         left[x] = true;
         follower = y;
         foreach (companion z) { affinity[z] = 0; }
@@ -231,7 +231,7 @@ An enum cannot be called `bool` or `int`, which stand where a type is written.
 | `possibly` | assert, before `(` | some state reached from `start` satisfies the condition |
 | `inevitably` | assert, before `(` | every play from `start` comes to a state where the condition holds; inside `invariably` and `possibly`, every play that goes on from that state |
 | `reaches` | assert, before `(` | some play from `start` ends in the ending; inside `invariably` and `possibly`, one that goes on from that state |
-| `fires` | assert, before `(` | some play from `start` fires the rule, or with arguments that one instance; inside `invariably` and `possibly`, one that goes on from that state |
+| `fires` | assert, before `(` | some play from `start` fires the rule, or with `[ ]` that one instance; inside `invariably` and `possibly`, one that goes on from that state |
 | `stage` | statement, before `=` | goes on in another stage; the statements after it still run |
 | `if`, `else` | statement | runs one block or the other |
 | `foreach` | statement, before `(T x)` | runs a block once per constant |
@@ -259,7 +259,7 @@ type        = "bool" | "int" | path ;
 indices     = "[" path { "," path } "]" ;
 initial     = expression | "{" entry { "," entry } [ "," ] "}" ;    (* the second only after indices *)
 entry       = "[" path { "," path } "]" "=" expression ;
-parameters  = "(" path name { "," path name } ")" ;    (* a rule goes through the constants of enums *)
+parameters  = "[" path name { "," path name } "]" ;    (* one instance for each combination of constants *)
 parameter   = type name ;
 rule        = [ "fallback" ] "rule" name [ parameters ]
               [ "limit" "(" expression ")" ] [ "total" "(" expression ")" ] [ "when" "(" expression ")" ] block
@@ -304,7 +304,7 @@ claim_not   = "!" claim_not
             | ( "invariably" | "possibly" | "inevitably" ) "(" expression ")"
             | target ;
 target      = "reaches" "(" path ")"
-            | "fires" "(" path [ "(" expression { "," expression } ")" ] ")" ;    (* constants only *)
+            | "fires" "(" path [ "[" expression { "," expression } "]" ] ")" ;    (* constants only *)
 ```
 
 ### Values and types
@@ -344,11 +344,12 @@ From tightest to loosest; `( )` groups any of them.
 ### Functions and parameters
 
 - A function is worked out at every call. It is called with `( )`, also without parameters.
-- A rule is never called, so it has no `( )` without parameters: `rule rest { ... }`. In a claim `fires(help)` names every instance, and `fires(help(dogmeat))` one of them.
+- A rule is never called, so it has no `( )`. Like a variable with a value for each constant, it has an instance for each constant: `rule help[companion x]`, and `rule rest` has one.
+  In a claim `fires(help)` names every instance, and `fires(help[dogmeat])` one of them.
 - It gives a `bool`, an `int` or a constant of an enum, by the type in front of its name.
 - It cannot change the state, print or call itself, and every way through it has to reach a `return`.
   An `if` counts when both of its blocks do; a `foreach` counts when its block does, since every enum has a constant.
-- A function takes enums, `int`s and `bool`s; a rule takes only enums, with one choice for each constant.
+- A function takes enums, `int`s and `bool`s; the instances of a rule go only by enums.
 - A parameter or a `const` in a block cannot be changed. It may hide a variable outside, but not a parameter or `const` around it.
 
 ### Modules
@@ -397,7 +398,7 @@ A rule is not a function that something calls: it is a choice the player may tak
 - A state is the current stage, every variable and the rule counters.
 - Statements run in order, also those after `stage = ...;`.
 - An `optional rule` is accepted or declined, once. Declining does not count as firing in `fires`.
-- A rule with parameters is one instance for each combination of constants. `limit` counts each instance on its own, and `total` all of them together: `rule hire(companion x) total(1)` hires one companion, `limit(1)` each of them once.
+- A rule with parameters is one instance for each combination of constants. `limit` counts each instance on its own, and `total` all of them together: `rule hire[companion x] total(1)` hires one companion, `limit(1)` each of them once.
 - `limit` and `total` only hold a rule back, and their counts cannot be read. To count, change a variable in the rule: `int[0, 4] boxes = 0;` and `boxes += 1;`. A fifth time is then an error with its trace, not a rule that silently stops.
 - An `int` outside its range is an error, unless it is `clamp`: then it stops at the bound.
 
