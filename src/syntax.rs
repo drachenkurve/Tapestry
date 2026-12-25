@@ -299,6 +299,8 @@ pub enum ItemKind {
     Stage(Name, Vec<Rule>),
     // With its condition, and the block that prints when a play ends in it.
     Ending(Name, Option<usize>, Vec<usize>),
+    // `ending module.name;`: an ending of another file, put at this place of the order.
+    Placed(Path),
     Assert(Name, usize),
     Checkpoint(Name, Vec<usize>),
 }

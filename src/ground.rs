@@ -9,7 +9,7 @@ use crate::load::Loaded;
 use crate::model::{Assert, Change, Check, Checkpoint, Code, Ending, Goal, Model, Op, Part, Places, Reason, Rule, Schema, Stage, State, ValueKind, Variable, clamp, combine, run};
 use crate::names::{Names, Space, SymbolKind, duplicate};
 use crate::syntax::{
-    Arithmetic, Brackets, ConstDeclaration, Entry, ExpressionKind, Fold, FunctionDeclaration, ItemKind, Name, Operator, Parameter, Path, Piece, Reference, Rule as WrittenRule, Span,
+    Arithmetic, Brackets, ConstDeclaration, Entry, ExpressionKind, Fold, FunctionDeclaration, Item, ItemKind, Name, Operator, Parameter, Path, Piece, Reference, Rule as WrittenRule, Span,
     Statement, Tree, TypeName, VariableDeclaration, VariableKind, values_of,
 };
 
@@ -2015,7 +2015,13 @@ impl<'a> Grounder<'a> {
     fn goal(&mut self, claim: &'a ExpressionKind, bindings: &Bindings<'a>) -> Goal {
         if let ExpressionKind::Reaches(reference) = claim {
             let symbol = self.known(self.names.find(&reference.path, &[Space::Ending], "ending"));
-            return Goal::Ending(symbol.and_then(|symbol| self.ending_index.get(&symbol)).copied().unwrap_or(0));
+            let place = symbol.and_then(|symbol| self.ending_index.get(&symbol)).copied();
+            if let (Some(symbol), None) = (symbol, place) {
+                let error = Diagnostic::error(format!("ending `{}` is not in the story", self.names.label(symbol)), reference.span.clone(), "not placed");
+                self.errors.push(error.note("the checked file places an ending of another file with `ending <module>.<name>;`"));
+            }
+
+            return Goal::Ending(place.unwrap_or(0));
         }
 
         let ExpressionKind::Fires(reference) = claim else {
@@ -2354,31 +2360,91 @@ impl<'a> Grounder<'a> {
         }
     }
 
-    // The endings, and the place of each by its symbol.
+    // The endings in the order of the checked file: its own, and those of other files where it places them; and the place of each by its symbol.
+    // The endings of other files that it does not place are grounded for their mistakes, but end no play.
     fn endings(&mut self, loaded: &'a Loaded) -> Vec<Ending> {
+        let mut written = HashMap::new();
+        // The endings other files export, by name, with their module, for a mistaken new one of the same name.
+        let mut exported = HashMap::new();
+        for (index, module) in loaded.modules.iter().enumerate() {
+            for item in &module.items {
+                match &item.kind {
+                    ItemKind::Ending(name, ..) => {
+                        if let Some(symbol) = self.names.declared(name) {
+                            written.insert(symbol, item);
+                        }
+
+                        if index > 0 && item.exported {
+                            exported.insert(name.text.as_str(), module.name.as_str());
+                        }
+                    }
+                    ItemKind::Placed(path) if index > 0 => {
+                        self.errors.push(Diagnostic::error("only the checked file places endings of other files", path.span(), "not the checked file"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut order: Vec<usize> = Vec::new();
+        for item in loaded.modules.first().map_or(&[][..], |module| &module.items[..]) {
+            match &item.kind {
+                ItemKind::Ending(name, condition, block) => {
+                    if let (None, true, Some(module)) = (condition, block.is_empty(), exported.get(name.text.as_str())) {
+                        let error = Diagnostic::error(format!("this is a new ending, not the `{}` of `{module}`", name.text), name.span.clone(), "new");
+                        self.errors.push(error.note(format!("to place that one here, write `ending {module}.{};`", name.text)));
+                    }
+
+                    order.extend(self.names.declared(name));
+                }
+                ItemKind::Placed(path) => {
+                    let Some(symbol) = self.known(self.names.find(path, &[Space::Ending], "ending")) else {
+                        continue;
+                    };
+
+                    if order.contains(&symbol) {
+                        self.errors.push(Diagnostic::error(format!("ending `{}` is placed twice", self.names.label(symbol)), path.span(), "again"));
+                    } else {
+                        order.push(symbol);
+                    }
+                }
+                _ => {}
+            }
+        }
+
         let mut out = Vec::new();
+        for &symbol in &order {
+            if let Some(ending) = self.ending(symbol, written[&symbol]) {
+                self.ending_index.insert(symbol, out.len());
+                out.push(ending);
+            }
+        }
+
         for item in loaded.items() {
-            let ItemKind::Ending(name, expression, block) = &item.kind else {
-                continue;
-            };
-
-            let Some(symbol) = self.names.declared(name) else {
-                continue;
-            };
-
-            self.at = name.span.clone();
-            let (tree, nothing) = (self.tree, Bindings::default());
-            let condition = expression.map_or_else(|| Code::new(vec![Op::Constant(true)]), |e| self.condition(e, &nothing));
-            let parts = match expression.map(|e| &tree.expressions[e].kind) {
-                Some(ExpressionKind::And(parts)) => parts.iter().map(|&part| (tree.expressions[part].span.clone(), self.condition(part, &nothing))).collect(),
-                _ => Vec::new(),
-            };
-            let report = self.statements(block, &nothing, true);
-            self.ending_index.insert(symbol, out.len());
-            out.push(Ending { name: self.names.label(symbol), span: name.span.clone(), condition, parts, report });
+            if let ItemKind::Ending(name, ..) = &item.kind
+                && let Some(symbol) = self.names.declared(name).filter(|symbol| !order.contains(symbol))
+            {
+                self.ending(symbol, item);
+            }
         }
 
         out
+    }
+
+    fn ending(&mut self, symbol: usize, item: &'a Item) -> Option<Ending> {
+        let ItemKind::Ending(name, expression, block) = &item.kind else {
+            return None;
+        };
+
+        self.at = name.span.clone();
+        let (tree, nothing) = (self.tree, Bindings::default());
+        let condition = expression.map_or_else(|| Code::new(vec![Op::Constant(true)]), |e| self.condition(e, &nothing));
+        let parts = match expression.map(|e| &tree.expressions[e].kind) {
+            Some(ExpressionKind::And(parts)) => parts.iter().map(|&part| (tree.expressions[part].span.clone(), self.condition(part, &nothing))).collect(),
+            _ => Vec::new(),
+        };
+        let report = self.statements(block, &nothing, true);
+        Some(Ending { name: self.names.label(symbol), span: name.span.clone(), condition, parts, report })
     }
 }
 

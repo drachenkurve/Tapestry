@@ -252,6 +252,7 @@ declaration = "import" path ";"
             | [ "export" ] type name "(" [ parameter { "," parameter } ] ")" block
             | [ "export" ] "stage" name "{" { rule } "}"
             | [ "export" ] "ending" name [ "when" "(" expression ")" ] ( block | ";" )
+            | "ending" path ";"    (* 다른 파일의 엔딩을 이 자리에 둠, 검사하는 파일에서만 *)
             | "checkpoint" name block
             | "assert" name claim ";" ;
 type        = "bool" | "int" | path ;
@@ -358,7 +359,9 @@ target      = "reaches" "(" path ")"
 
 `start`는 검사하는 파일에만 씁니다. `start`가 없는 파일은 이름과 타입만 검사합니다.
 
-`import`한 파일의 assert와 체크포인트도 검사합니다. 엔딩은 `import`한 파일의 것부터 순서대로 맞춰 봅니다.
+`import`한 파일의 assert와 체크포인트도 검사합니다.
+다른 파일의 엔딩은 검사하는 파일이 자리를 정해 줄 때만 스토리에 들어갑니다: `ending 공용.포기;`는 그 엔딩을 이 자리의 순서에 둡니다.
+자리를 정하지 않은 엔딩으로는 어떤 플레이도 끝나지 않습니다. 그 엔딩으로만 끝날 수 있던 플레이는 막다른 길이 됩니다.
 
 `math`는 내장 모듈입니다. 쓰는 파일마다 `import math;`를 적습니다.
 

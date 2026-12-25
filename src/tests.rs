@@ -1157,13 +1157,21 @@ fn modules_may_use_each_other_and_are_read_once() {
 
 #[test]
 fn stages_rules_and_endings_cross_modules() {
-    let main = "import 볼트;\nstart 메가톤;\nstage 메가톤 { rule 떠나기 { stage = 볼트_안; } }\nending 여기 when(stage == 볼트_안);\nassert 쉼 fires(볼트_안.쉬기) && fires(볼트.쉬기) && fires(쉬기) && !reaches(여기);";
+    let main = "import 볼트;\nstart 메가톤;\nstage 메가톤 { rule 떠나기 { stage = 볼트_안; } }\nending 볼트.먼저;\nending 여기 when(stage == 볼트_안);\nassert 쉼 fires(볼트_안.쉬기) && fires(볼트.쉬기) && fires(쉬기) && !reaches(여기);";
     let vault = "bool 쉬었음 = false;\nexport stage 볼트_안 { rule 쉬기 limit(1) { 쉬었음 = true; } }\nexport ending 먼저 when(쉬었음);";
     let (_, model) = load_files(&[("main.tap", main), ("볼트.tap", vault)]);
     let (diagnostics, summary) = check::check(&model.unwrap().unwrap(), 4, search::STATE_LIMIT, false);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    // The endings of used modules are looked at first.
+    // An ending of another file goes where the checked file places it, and only there.
     assert_eq!(summary.reached, ["먼저"]);
+    let unplaced = main.replace("ending 볼트.먼저;\n", "");
+    let (_, model) = load_files(&[("main.tap", unplaced.as_str()), ("볼트.tap", vault)]);
+    assert_eq!(check::check(&model.unwrap().unwrap(), 4, search::STATE_LIMIT, false).1.reached, ["여기"]);
+    let wrong = |main: &str| file_messages(&[("main.tap", main), ("볼트.tap", vault)]);
+    assert_eq!(wrong(&main.replace("ending 볼트.먼저;", "ending 볼트.먼저;\nending 볼트.먼저;")), ["ending `먼저` is placed twice"]);
+    assert_eq!(wrong(&main.replace("ending 볼트.먼저;", "ending 먼저;")), ["this is a new ending, not the `먼저` of `볼트`"]);
+    assert_eq!(wrong(&format!("{unplaced}assert 닿음 reaches(먼저);")), ["ending `먼저` is not in the story"]);
+    assert_eq!(wrong(&main.replace("ending 볼트.먼저;", "ending 볼트.먼저 when(true);")), ["expected `;`, found `when`"]);
 
     assert_eq!(file_messages(&[("main.tap", &main.replace("import 볼트;", "import 볼트;\nimport 둘째;")), ("볼트.tap", vault), ("둘째.tap", "start 곳; export stage 곳 { }")])[0], "`start` is only allowed in the file that is checked");
     assert_eq!(file_messages(&[("볼트.tap", vault)]), ["no start"]);
@@ -2302,8 +2310,8 @@ fn a_long_chain_of_modules_works() {
         std::fs::write(directory.join(format!("m{i}.tap")), format!("import m{};", i + 1)).unwrap();
     }
 
-    std::fs::write(directory.join("m1000.tap"), "ending 끝;").unwrap();
-    std::fs::write(directory.join("m0.tap"), "import m1; start 메가톤; stage 메가톤 { }").unwrap();
+    std::fs::write(directory.join("m1000.tap"), "ending 깊은_끝;").unwrap();
+    std::fs::write(directory.join("m0.tap"), "import m1; start 메가톤; stage 메가톤 { } ending 끝;").unwrap();
     let model = load(&directory.join("m0.tap"), &mut SourceMap::default());
     assert_eq!(model.unwrap().unwrap().endings.len(), 1);
 }

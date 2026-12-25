@@ -252,6 +252,7 @@ declaration = "import" path ";"
             | [ "export" ] type name "(" [ parameter { "," parameter } ] ")" block
             | [ "export" ] "stage" name "{" { rule } "}"
             | [ "export" ] "ending" name [ "when" "(" expression ")" ] ( block | ";" )
+            | "ending" path ";"    (* an ending of another file, placed here; only in the checked file *)
             | "checkpoint" name block
             | "assert" name claim ";" ;
 type        = "bool" | "int" | path ;
@@ -358,7 +359,9 @@ One file is one module. `import common.state;` names `common/state.tap`.
 
 `start` stands only in the file that is checked. A file without `start` has only its names and types checked.
 
-The asserts and checkpoints of imported files are checked too, and their endings are tried first, in order.
+The asserts and checkpoints of imported files are checked too.
+An ending of another file joins the story only where the checked file places it: `ending common.abandoned;` puts it at that place of the order.
+One that is not placed ends no play, so a play that would end only there is a dead end.
 
 `math` is built in. Each file that uses it needs `import math;`.
 

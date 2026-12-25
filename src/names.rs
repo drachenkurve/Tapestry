@@ -205,7 +205,7 @@ impl Names {
                 ItemKind::Checkpoint(name, _) => {
                     names.declare(name, SymbolKind::Checkpoint, Space::Checkpoint, false);
                 }
-                ItemKind::Start(_) | ItemKind::Import(_) => {}
+                ItemKind::Start(_) | ItemKind::Import(_) | ItemKind::Placed(_) => {}
             }
         }
 

@@ -136,6 +136,7 @@ impl Index {
             }
             ItemKind::Function(declaration) => self.visit(tree, type_of(&declaration.type_name).chain(parameters(&declaration.parameters)).chain(statements(&declaration.statements))),
             ItemKind::Start(path) => self.mention(path, &[Space::Stage]),
+            ItemKind::Placed(path) => self.mention(path, &[Space::Ending]),
             ItemKind::Stage(_, rules) => {
                 for rule in rules {
                     self.visit(tree, expressions(rule.limit.iter()));

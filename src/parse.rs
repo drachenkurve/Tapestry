@@ -488,7 +488,12 @@ impl Parser<'_> {
             self.errors.push(Diagnostic::error(format!("`{word}` cannot be exported"), span.clone(), "here").note("no other file can name it"));
         }
 
-        Ok(Item { exported: specifier.is_some(), kind: self.declaration(&word)? })
+        let kind = self.declaration(&word)?;
+        if let (Some(span), ItemKind::Placed(_)) = (&specifier, &kind) {
+            self.errors.push(Diagnostic::error("a placed ending cannot be exported", span.clone(), "here").note("it is exported where it is written"));
+        }
+
+        Ok(Item { exported: specifier.is_some(), kind })
     }
 
     // One declaration, which starts with this word.
@@ -578,7 +583,14 @@ impl Parser<'_> {
                 ItemKind::Stage(name, rules)
             }
             "ending" => {
-                let name = self.name()?;
+                let path = self.path()?;
+                if !path.around.is_empty() {
+                    let note = "an ending of another file is placed by its name alone; its condition and block stay where it is written";
+                    self.semicolon().map_err(|error| error.note(note))?;
+                    return Ok(ItemKind::Placed(path));
+                }
+
+                let name = path.name;
                 let condition = self.clause("when")?;
                 let statements = if self.is_symbol("{") {
                     self.block()?
