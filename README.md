@@ -309,7 +309,9 @@ target      = "reaches" "(" path ")"
 
 ### Values and types
 
-- There are three types: `bool`, `int[min, max]` with both ends included, and `enum`. They never convert.
+- There are three types: `bool`, `int` and `enum`. They never convert.
+- A variable of `int` is stored in a range, `int[min, max]` with both ends included; a `const`, a parameter and what a function gives have none.
+  `clamp` says what storing a value outside the range does: it stops at the bound instead of failing. `math.clamp(...)` bounds one value where it is written.
 - A declaration with `[ ]` has one value for each constant. `= 0` starts them all with the same one, and `{ }` gives each its own: `int[0, 2] affinity[companion] = { [dogmeat] = 2, [fawkes] = 0 };`. A constant left out is an error.
 - A `const` with `[ ]` is a table of such values. It is read like a variable: `price[fawkes]`.
 - A value of an enum can be an index or an argument: `affinity[follower]` is the affinity of whoever follows now.
@@ -342,6 +344,7 @@ From tightest to loosest; `( )` groups any of them.
 ### Functions and parameters
 
 - A function is worked out at every call. It is called with `( )`, also without parameters.
+- A rule is never called, so it has no `( )` without parameters: `rule rest { ... }`. In a claim `fires(help)` names every instance, and `fires(help(dogmeat))` one of them.
 - It gives a `bool`, an `int` or a constant of an enum, by the type in front of its name.
 - It cannot change the state, print or call itself, and every way through it has to reach a `return`.
   An `if` counts when both of its blocks do; a `foreach` counts when its block does, since every enum has a constant.
@@ -389,6 +392,8 @@ A rule is not a function that something calls: it is a choice the player may tak
 2. If there is none, the `fallback` rules are the choices.
 3. If there is none either, the play is over, and the first ending whose condition holds is reached.
 
+`ending other;` is the same as `ending other {}`: an ending that prints nothing.
+
 - A state is the current stage, every variable and the rule counters.
 - Statements run in order, also those after `stage = ...;`.
 - An `optional rule` is accepted or declined, once. Declining does not count as firing in `fires`.
@@ -426,6 +431,9 @@ Inside `always` it asks from every state, so "after a loan, it is always paid ba
 ```
 assert loan_is_repaid always(!loan_taken || inevitably(loan_paid));
 ```
+
+Each claim of an assert is about plays of its own: `reaches(both_done) && fires(shoot_tenpenny)` holds when one play reaches the ending and another fires the rule.
+For one play that does both, use the flag the rule changes, `tenpenny_alive = false;`, and ask `possibly(!tenpenny_alive && reaches(both_done))`.
 
 The claims of an assert, and the "unreachable" and "never fires" diagnostics, look only at plays from `start`.
 
