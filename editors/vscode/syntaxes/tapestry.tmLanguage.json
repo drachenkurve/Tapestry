@@ -2,11 +2,11 @@
   "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
   "name": "Tapestry",
   "scopeName": "source.tapestry",
-  "comment": "Keywords are contextual, so only comments, strings, numbers, operators and declaration words at the start of a line are colored here; the language server colors the rest.",
+  "comment": "Keywords are reserved, so they are colored wherever they stand; the language server colors names by what they are.",
   "patterns": [
     { "include": "#comment" },
     { "include": "#string" },
-    { "include": "#declaration" },
+    { "include": "#keyword" },
     { "include": "#number" },
     { "include": "#operator" }
   ],
@@ -49,12 +49,11 @@
         }
       ]
     },
-    "declaration": {
-      "match": "^\\s*(?:(export)\\s+)?(import|enum|bool|int|clamp|const|start|stage|ending|assert|checkpoint)(?=\\s|\\[)",
-      "captures": {
-        "1": { "name": "keyword.control.tapestry" },
-        "2": { "name": "keyword.control.tapestry" }
-      }
+    "keyword": {
+      "patterns": [
+        { "name": "constant.language.tapestry", "match": "\\b(true|false)\\b" },
+        { "name": "keyword.control.tapestry", "match": "\\b(import|export|enum|bool|int|const|clamp|start|stage|ending|assert|checkpoint|rule|fallback|optional|limit|total|when|if|else|foreach|return|print|invariably|possibly|inevitably|ends|fires)\\b" }
+      ]
     },
     "number": {
       "name": "constant.numeric.tapestry",
