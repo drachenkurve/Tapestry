@@ -9,7 +9,7 @@ use crate::load::Loaded;
 use crate::model::{Assert, Change, Check, Checkpoint, Code, Ending, Goal, Model, Op, Part, Places, Reason, Rule, Schema, Stage, State, ValueKind, Variable, clamp, combine, run};
 use crate::names::{Names, Space, SymbolKind, duplicate};
 use crate::syntax::{
-    Arithmetic, Brackets, ConstDeclaration, Entry, ExpressionKind, Fold, FunctionDeclaration, ItemKind, Name, Operator, Parameter, Path, Piece, Reference, Rule as WrittenRule, RuleKind, Span,
+    Arithmetic, Brackets, ConstDeclaration, Entry, ExpressionKind, Fold, FunctionDeclaration, ItemKind, Name, Operator, Parameter, Path, Piece, Reference, Rule as WrittenRule, Span,
     Statement, Tree, TypeName, VariableDeclaration, VariableKind, values_of,
 };
 
@@ -2113,13 +2113,6 @@ impl<'a> Grounder<'a> {
                     continue;
                 };
 
-                for (word, given) in [("limit", written.limit.is_some()), ("total", written.total.is_some())] {
-                    if written.kind == RuleKind::Optional && given {
-                        let message = format!("an `optional rule` is decided once and takes no `{word}`");
-                        self.errors.push(Diagnostic::error(message, written.name.span.clone(), "optional"));
-                    }
-                }
-
                 let limit = self.limit(written.limit, "limit");
                 let total = self.limit(written.total, "total").map(|total| self.hidden(format!("total({stage_label}.{})", written.name.text), i64::from(total), &written.name.span));
                 let types = self.enum_types(&written.parameters).unwrap_or_default();
@@ -2130,7 +2123,7 @@ impl<'a> Grounder<'a> {
                         counters.insert(arguments.clone(), self.hidden(format!("limit({instance})"), i64::from(limit), &written.name.span));
                     }
 
-                    if written.kind == RuleKind::Optional {
+                    if written.optional {
                         decided.insert(arguments.clone(), self.hidden(format!("decided({instance})"), 1, &written.name.span));
                     }
                 }
@@ -2180,12 +2173,13 @@ impl<'a> Grounder<'a> {
 
                     // Declining has the same condition and only marks the rule as decided.
                     let declined = Rule { name: format!("{name}, declined"), schema, stage, condition: condition.clone(), limit: None, changes: vec![decide], declines: true, watched: None };
-                    self.stages[stage].rules.push(rules.len());
+                    let list = if written.fallback { &mut self.stages[stage].fallback } else { &mut self.stages[stage].rules };
+                    list.push(rules.len());
                     rules.push(declined);
                 }
 
                 let index = rules.len();
-                if written.kind == RuleKind::Fallback {
+                if written.fallback {
                     self.stages[stage].fallback.push(index);
                 } else {
                     self.stages[stage].rules.push(index);

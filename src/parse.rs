@@ -2,7 +2,7 @@ use crate::diagnostic::Diagnostic;
 use crate::lexer::{CLOSE_TEXT, OPEN_TEXT, Token, TokenKind, describe, tokenize};
 use crate::syntax::{
     Arithmetic, Brackets, ConstDeclaration, Entry, Expression, ExpressionKind, Fold, FunctionDeclaration, Item, ItemKind, MATH, Name, Operator, Parameter, Path, Piece,
-    Reference, Rule, RuleKind, STAGE, Span, Statement, Tree, TypeName, VariableDeclaration, VariableKind,
+    Reference, Rule, STAGE, Span, Statement, Tree, TypeName, VariableDeclaration, VariableKind,
 };
 
 // What one file holds, as far as it can be read.
@@ -267,7 +267,8 @@ impl Parser<'_> {
     // Whether a declaration starts here, or a rule: nothing in a block looks like either.
     fn starts_another(&self) -> bool {
         let declares = ["import", "export", "enum", "start", "stage", "ending", "assert", "checkpoint"].iter().any(|word| self.is_word_at(0, word));
-        self.is_name_at(1) && (declares || self.is_word_at(0, "rule") || (self.is_word_at(1, "rule") && ["fallback", "optional"].iter().any(|word| self.is_word_at(0, word))))
+        let prefixed = (self.is_word_at(1, "rule") && ["fallback", "optional"].iter().any(|word| self.is_word_at(0, word))) || (self.is_word_at(0, "fallback") && self.is_word_at(1, "optional"));
+        self.is_name_at(1) && (declares || self.is_word_at(0, "rule") || prefixed)
     }
 
     fn is_over(&self) -> bool {
@@ -557,7 +558,7 @@ impl Parser<'_> {
                     }
 
                     // Without its `}`, the stage ends where the next declaration starts.
-                    let is_rule = self.is_word_at(0, "rule") || self.is_word_at(1, "rule");
+                    let is_rule = (0..3).any(|n| self.is_word_at(n, "rule"));
                     if self.is_over() && !is_rule {
                         let error = self.unexpected("`rule`, `fallback rule`, `optional rule` or `}`");
                         self.report(error);
@@ -695,13 +696,12 @@ impl Parser<'_> {
         Ok(entries)
     }
 
-    // `rule name(T x) limit(N) total(M) when(condition) { statements }`, with `fallback` or `optional` in front.
+    // `rule name(T x) limit(N) total(M) when(condition) { statements }`, with `fallback`, `optional` or both in front.
     fn rule(&mut self) -> Result<Rule, Diagnostic> {
-        let mut kind = RuleKind::Normal;
-        for (word, k) in [("fallback", RuleKind::Fallback), ("optional", RuleKind::Optional)] {
-            if self.eat_keyword(word) {
-                kind = k;
-            }
+        let fallback = self.eat_keyword("fallback");
+        let optional = self.eat_keyword("optional");
+        if optional && self.is_word_at(0, "fallback") {
+            return Err(Diagnostic::error("`fallback` stands before `optional`", self.span(), "here").note("write `fallback optional rule`"));
         }
 
         if !self.eat_keyword("rule") {
@@ -710,7 +710,7 @@ impl Parser<'_> {
 
         let name = self.name()?;
         let parameters = self.optional_parameters()?;
-        let mut rule = Rule { name, parameters, limit: None, total: None, kind, condition: None, statements: Vec::new() };
+        let mut rule = Rule { name, parameters, limit: None, total: None, fallback, optional, condition: None, statements: Vec::new() };
         if let Err(error) = self.clauses(&mut rule) {
             self.report(error);
             // The block is read all the same.
@@ -730,8 +730,14 @@ impl Parser<'_> {
 
     // What stands between the name of a rule and its block.
     fn clauses(&mut self, rule: &mut Rule) -> Result<(), Diagnostic> {
-        rule.limit = self.clause("limit")?;
-        rule.total = self.clause("total")?;
+        for (word, at) in [("limit", &mut rule.limit), ("total", &mut rule.total)] {
+            let span = self.span();
+            *at = self.clause(word)?;
+            if rule.optional && at.is_some() {
+                return Err(Diagnostic::error(format!("an `optional rule` is decided once and takes no `{word}`"), span, "optional"));
+            }
+        }
+
         rule.condition = self.clause("when")?;
 
         for (word, given, after) in [("limit", rule.limit.is_some(), "`total` and `when`"), ("total", rule.total.is_some(), "`when`")] {

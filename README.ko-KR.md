@@ -215,7 +215,7 @@ enum 이름으로는 타입 자리에 오는 `bool`, `int`를 쓸 수 없습니�
 | `checkpoint` | 선언 | `start` 상태에 문장을 적용해 만든 추가 시작 상태 |
 | `rule` | 스테이지 본문 | 선택지: 생략할 수 있는 조건과 문장 블록 |
 | `fallback` | `rule` 앞 | 같은 스테이지의 일반 규칙이 하나도 적용되지 않을 때만 발동합니다 |
-| `optional` | `rule` 앞 | 받거나 거절할 수 있는 선택지. 한 번만 결정합니다 |
+| `optional` | `rule` 앞 | 받거나 거절할 수 있는 선택지. 한 번만 결정합니다. `fallback optional rule`은 스테이지의 일반 규칙이 하나도 적용되지 않을 때만 제안합니다 |
 | `limit` | 규칙 머리 | 인스턴스마다 최대 N번까지만 발동합니다 |
 | `total` | 규칙 머리 | 모든 인스턴스를 합쳐 최대 N번까지만 발동합니다 |
 | `when` | 규칙 머리, 엔딩 | 규칙이 발동하거나 엔딩이 맞는 조건 |
@@ -260,8 +260,9 @@ initial     = expression | "{" entry { "," entry } [ "," ] "}" ;    (* 두 번�
 entry       = "[" path { "," path } "]" "=" expression ;
 parameters  = "(" parameter { "," parameter } ")" ;
 parameter   = type name ;    (* "bool"과 "int"는 함수에만 *)
-rule        = [ "fallback" | "optional" ] "rule" name [ parameters ]
-              [ "limit" "(" expression ")" ] [ "total" "(" expression ")" ] [ "when" "(" expression ")" ] block ;
+rule        = [ "fallback" ] "rule" name [ parameters ]
+              [ "limit" "(" expression ")" ] [ "total" "(" expression ")" ] [ "when" "(" expression ")" ] block
+            | [ "fallback" ] "optional" "rule" name [ parameters ] [ "when" "(" expression ")" ] block ;
 
 block       = "{" { statement } "}" ;
 statement   = "stage" "=" path ";"

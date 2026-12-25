@@ -215,7 +215,7 @@ An enum cannot be called `bool` or `int`, which stand where a type is written.
 | `checkpoint` | declaration | an extra starting state, made by statements on the `start` state |
 | `rule` | stage body | a choice: an optional condition and a block of statements |
 | `fallback` | before `rule` | fires only when no ordinary rule of the stage applies |
-| `optional` | before `rule` | a choice the player can accept or decline, decided once |
+| `optional` | before `rule` | a choice the player can accept or decline, decided once; `fallback optional rule` offers it only when no ordinary rule of the stage applies |
 | `limit` | rule head | each instance fires at most N times |
 | `total` | rule head | all instances together fire at most N times |
 | `when` | rule head, ending | the condition under which the rule fires or the ending matches |
@@ -260,8 +260,9 @@ initial     = expression | "{" entry { "," entry } [ "," ] "}" ;    (* the secon
 entry       = "[" path { "," path } "]" "=" expression ;
 parameters  = "(" parameter { "," parameter } ")" ;
 parameter   = type name ;    (* only a function takes "bool" or "int" *)
-rule        = [ "fallback" | "optional" ] "rule" name [ parameters ]
-              [ "limit" "(" expression ")" ] [ "total" "(" expression ")" ] [ "when" "(" expression ")" ] block ;
+rule        = [ "fallback" ] "rule" name [ parameters ]
+              [ "limit" "(" expression ")" ] [ "total" "(" expression ")" ] [ "when" "(" expression ")" ] block
+            | [ "fallback" ] "optional" "rule" name [ parameters ] [ "when" "(" expression ")" ] block ;
 
 block       = "{" { statement } "}" ;
 statement   = "stage" "=" path ";"

@@ -200,15 +200,6 @@ pub enum Statement {
     Return(usize, Span),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum RuleKind {
-    Normal,
-    // Fires only when no ordinary rule of the stage applies.
-    Fallback,
-    // A choice the player can also decline; either way it is decided once.
-    Optional,
-}
-
 #[derive(Debug, Clone)]
 pub struct Rule {
     pub name: Name,
@@ -217,7 +208,10 @@ pub struct Rule {
     pub limit: Option<usize>,
     // All instances together fire at most this many times.
     pub total: Option<usize>,
-    pub kind: RuleKind,
+    // Fires only when no ordinary rule of the stage applies.
+    pub fallback: bool,
+    // A choice the player can also decline; either way it is decided once.
+    pub optional: bool,
     pub condition: Option<usize>,
     pub statements: Vec<usize>,
 }

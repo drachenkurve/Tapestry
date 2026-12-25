@@ -2688,3 +2688,15 @@ fn comparisons_do_not_chain() {
 
     assert!(story("(문 == 문) == 문 && 문 == (캡 < 3) && 0 <= 캡 && 캡 <= 10").is_empty());
 }
+
+// A `fallback optional rule` is offered only when no ordinary rule applies, and can be declined there.
+#[test]
+fn a_fallback_rule_can_be_optional() {
+    let source = "bool 일함 = false; bool 받음 = false; start 메가톤;
+        stage 메가톤 { rule 일하기 when(!일함) { 일함 = true; } fallback optional rule 제안 { 받음 = true; } }
+        ending 받고_끝 when(받음); ending 거절하고_끝;
+        assert 먼저_일한다 always(!받음 || 일함) && reaches(받고_끝) && reaches(거절하고_끝);";
+    assert_eq!(messages(source), Vec::<String>::new());
+    assert_eq!(messages(&source.replace("fallback optional rule", "optional fallback rule")), ["`fallback` stands before `optional`"]);
+    assert_eq!(messages(&source.replace("rule 제안 {", "rule 제안 limit(1) {")), ["an `optional rule` is decided once and takes no `limit`"]);
+}
