@@ -32,7 +32,6 @@ const USAGE: &str = "usage:
   tapestry [check] <file.tap> [--threads N] [--profile]
   tapestry run <file.tap> [--runs N] [--seed SEED] [--checkpoint NAME]
   tapestry play <file.tap> [--checkpoint NAME]
-  tapestry dot <file.tap> [--limit STATES]
   tapestry lsp
   tapestry --help | --version";
 
@@ -42,7 +41,6 @@ struct Arguments {
     runs: usize,
     seed: Option<u64>,
     checkpoint: Option<String>,
-    limit: usize,
     threads: usize,
     profile: bool,
 }
@@ -50,7 +48,7 @@ struct Arguments {
 fn parse_arguments(raw: &[String]) -> Result<Arguments, String> {
     let mut words = raw.iter();
     let first = words.next().ok_or(USAGE)?;
-    let alone = |command: &str| Arguments { command: command.to_string(), file: String::new(), runs: 0, seed: None, checkpoint: None, limit: 0, threads: 0, profile: false };
+    let alone = |command: &str| Arguments { command: command.to_string(), file: String::new(), runs: 0, seed: None, checkpoint: None, threads: 0, profile: false };
 
     if raw.iter().any(|word| word == "--help" || word == "-h") || first == "help" {
         return Ok(alone("help"));
@@ -64,13 +62,13 @@ fn parse_arguments(raw: &[String]) -> Result<Arguments, String> {
         return Ok(alone("lsp"));
     }
 
-    let (command, file) = if ["check", "run", "play", "dot"].contains(&first.as_str()) {
+    let (command, file) = if ["check", "run", "play"].contains(&first.as_str()) {
         (first.clone(), words.next().ok_or(USAGE)?.clone())
     } else {
         ("check".to_string(), first.clone())
     };
 
-    let mut arguments = Arguments { command, file, runs: 1000, seed: None, checkpoint: None, limit: 5000, threads: search::default_threads(), profile: false };
+    let mut arguments = Arguments { command, file, runs: 1000, seed: None, checkpoint: None, threads: search::default_threads(), profile: false };
     while let Some(option) = words.next() {
         if option == "--profile" {
             arguments.profile = true;
@@ -82,7 +80,6 @@ fn parse_arguments(raw: &[String]) -> Result<Arguments, String> {
         match option.as_str() {
             "--runs" => arguments.runs = number()? as usize,
             "--seed" => arguments.seed = Some(number()?),
-            "--limit" => arguments.limit = number()? as usize,
             "--threads" => match number()? as usize {
                 0 => return Err("`--threads` must be at least 1".to_string()),
                 threads => arguments.threads = threads,
@@ -175,7 +172,8 @@ fn main() -> ExitCode {
         Some(name) => match model.checkpoints.iter().position(|s| s.name == *name) {
             Some(index) => index,
             None => {
-                complain(&format!("error: unknown checkpoint `{name}`\n"));
+                let known: Vec<String> = model.checkpoints.iter().map(|checkpoint| format!("`{}`", checkpoint.name)).collect();
+                complain(&format!("error: unknown checkpoint `{name}`; the checkpoints are {}\n", known.join(", ")));
                 return ExitCode::from(2);
             }
         },
@@ -195,19 +193,13 @@ fn main() -> ExitCode {
                 }
             }
         }
-        "play" => {
+        // `play`, the only command left.
+        _ => {
             if let Err(error) = run::play(&model, checkpoint, &mut std::io::stdin().lock(), &mut std::io::stdout()) {
                 complain(&format!("error: {error}\n"));
                 return ExitCode::FAILURE;
             }
         }
-        _ => match run::dot(&model, arguments.limit) {
-            Ok(text) => return print(&text),
-            Err(message) => {
-                complain(&format!("error: {message}\n"));
-                return ExitCode::FAILURE;
-            }
-        },
     }
 
     ExitCode::SUCCESS

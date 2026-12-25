@@ -132,6 +132,8 @@ pub struct Symbol {
 
 struct Module {
     name: String,
+    // As `common.state`, for telling apart modules of the same name in other folders.
+    path: String,
     base: usize,
     // Its own symbol, for the places that name the module.
     symbol: usize,
@@ -153,8 +155,8 @@ pub struct Names {
     at: HashMap<usize, usize>,
     // The rules of each stage by name.
     rules: HashMap<(usize, String), usize>,
-    // How many modules declare each name.
-    shared: HashMap<(Space, String), usize>,
+    // How many modules declare each name, in all and by the name of the module.
+    shared: HashMap<(Space, String), (usize, HashMap<String, usize>)>,
 }
 
 pub fn duplicate(what: &str, name: &Name) -> Diagnostic {
@@ -168,7 +170,7 @@ impl Names {
             let text = |path: &Path| path.around.iter().chain([&path.name]).map(|name| name.text.clone()).collect();
             let uses = module.uses.iter().map(|(path, used)| (text(path), *used)).collect();
             let symbol = names.add(Symbol { name: module.name.clone(), kind: SymbolKind::Module, span: module.base..module.base, module: i, exported: true });
-            names.modules.push(Module { name: module.name.clone(), base: module.base, symbol, uses, declared: HashMap::new(), rules: HashMap::new() });
+            names.modules.push(Module { name: module.name.clone(), path: module.path.clone(), base: module.base, symbol, uses, declared: HashMap::new(), rules: HashMap::new() });
         }
 
         for item in loaded.items() {
@@ -205,7 +207,7 @@ impl Names {
                 ItemKind::Checkpoint(name, _) => {
                     names.declare(name, SymbolKind::Checkpoint, Space::Checkpoint, false);
                 }
-                ItemKind::Start(_) | ItemKind::Import(_) | ItemKind::Placed(_) => {}
+                ItemKind::Start(_) | ItemKind::Import(_) => {}
             }
         }
 
@@ -222,6 +224,7 @@ impl Names {
         let module = self.module_at(name.span.start);
         let symbol = self.add(Symbol { name: name.text.clone(), kind, span: name.span.clone(), module, exported });
         self.at.insert(name.span.start, symbol);
+        let module_name = self.modules[module].name.clone();
         let declared = self.modules[module].declared.entry(name.text.clone()).or_default();
         // Where a value stands, a name is looked up among the values and the constants alike.
         let other = match space {
@@ -234,7 +237,9 @@ impl Names {
         } else if let Some((_, what)) = other.filter(|(other, _)| declared.iter().any(|(known, _)| known == other)) {
             self.errors.push(Diagnostic::error(format!("`{}` is already {what}", name.text), name.span.clone(), "second declaration").note("where a value stands, one name means one thing"));
         } else {
-            *self.shared.entry((space, name.text.clone())).or_default() += 1;
+            let (count, by_module) = self.shared.entry((space, name.text.clone())).or_default();
+            *count += 1;
+            *by_module.entry(module_name).or_default() += 1;
         }
 
         declared.push((space, symbol));
@@ -311,20 +316,19 @@ impl Names {
             return Ok(Some(symbol));
         }
 
-        for space in spaces {
-            let mut hits = self.modules[from].uses.iter().filter_map(|(_, used)| self.own(*used, text, &[*space])).filter(|&symbol| self.symbols[symbol].exported);
-            if let Some(first) = hits.next() {
-                return match hits.next() {
-                    None => Ok(Some(first)),
-                    Some(second) => {
-                        let [first, second] = [first, second].map(|symbol| self.modules[self.symbols[symbol].module].name.as_str());
-                        Err(Diagnostic::error(format!("`{text}` is exported by both `{first}` and `{second}`"), path.name.span.clone(), "ambiguous").note(format!("write `{first}.{text}` or `{second}.{text}`")))
-                    }
-                };
+        // Two used modules that both have the name, in any of these kinds, make it ambiguous: a constant of one and a variable of the other too.
+        let mut hits = self.modules[from].uses.iter().filter_map(|(_, used)| self.own(*used, text, spaces)).filter(|&symbol| self.symbols[symbol].exported);
+        match (hits.next(), hits.next()) {
+            (None, _) => Ok(None),
+            (Some(first), None) => Ok(Some(first)),
+            (Some(first), Some(second)) => {
+                // Two modules of one name in other folders are told apart by their paths.
+                let modules = [first, second].map(|symbol| &self.modules[self.symbols[symbol].module]);
+                let same = modules[0].name == modules[1].name;
+                let [first, second] = modules.map(|module| if same { module.path.as_str() } else { module.name.as_str() });
+                Err(Diagnostic::error(format!("`{text}` is exported by both `{first}` and `{second}`"), path.name.span.clone(), "ambiguous").note(format!("write `{first}.{text}` or `{second}.{text}`")))
             }
         }
-
-        Ok(None)
     }
 
     fn not_exported(&self, symbol: usize, name: &Name) -> Diagnostic {
@@ -410,16 +414,16 @@ impl Names {
     // How a report calls a symbol: with its module in front if another module has the same name.
     pub fn label(&self, symbol: usize) -> String {
         let Symbol { name, kind, module, .. } = &self.symbols[symbol];
-        let space = match kind {
-            SymbolKind::Stage => Space::Stage,
-            SymbolKind::Ending => Space::Ending,
-            SymbolKind::Assertion => Space::Assertion,
-            SymbolKind::Checkpoint => Space::Checkpoint,
-            _ => Space::Value,
-        };
+        let space = kind.space().unwrap_or(Space::Value);
 
-        if self.shared.get(&(space, name.clone())).is_some_and(|&count| count > 1) {
-            return format!("{}.{name}", self.modules[*module].name);
+        if let Some((count, by_module)) = self.shared.get(&(space, name.clone()))
+            && *count > 1
+        {
+            // With the name of its module; where another module of that name has one too, with the whole path of the module.
+            let short = &self.modules[*module].name;
+            let clash = by_module.get(short).is_some_and(|&count| count > 1);
+            let prefix = if clash { &self.modules[*module].path } else { short };
+            return format!("{prefix}.{name}");
         }
 
         name.clone()

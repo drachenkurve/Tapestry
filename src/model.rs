@@ -1,6 +1,9 @@
 use crate::diagnostic::Diagnostic;
 use crate::syntax::{Arithmetic, Bounded, Operator, Span};
 
+// The label of a claim in a state where working out its condition failed; holding is 1 and not holding 0.
+pub const LABEL_FAILED: i64 = 2;
+
 // One step of a grounded expression. Steps work on a running number and on an answer, the last condition that was decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Op {
@@ -11,6 +14,8 @@ pub enum Op {
     Test(Operator, i64),
     // The same for one variable, without the running number.
     TestVariable(u32, Operator, i64),
+    // Whether the claim in this place holds; where working out its condition failed, this fails.
+    Claim(u32),
     // Whether the play is in this stage, or whether it is not.
     Stage(u32, bool),
     Constant(bool),
@@ -41,6 +46,10 @@ pub enum Reason {
     Overflow,
     // `math.clamp` or `math.wrap` with its low bound above its high one.
     EmptyRange(Bounded),
+    // Two endings that match one end state.
+    Endings(usize, usize),
+    // A claim inside, in this place, whose condition failed where its answer is needed.
+    Claim(u32),
 }
 
 // What goes wrong in a play, and where it is written.
@@ -48,6 +57,14 @@ pub enum Reason {
 pub struct Fault {
     pub reason: Reason,
     pub span: Span,
+}
+
+impl Fault {
+    // Where it is reported once: its place, and for two endings that match, also the first of them.
+    pub fn place(&self) -> (usize, usize) {
+        let other = if let Reason::Endings(first, _) = self.reason { first + 1 } else { 0 };
+        (self.span.start, other)
+    }
 }
 
 impl Fault {
@@ -59,6 +76,8 @@ impl Fault {
             Reason::Overflow => "does not fit in 64 bits",
             Reason::EmptyRange(Bounded::Clamp) => "has an empty `math.clamp`",
             Reason::EmptyRange(Bounded::Wrap) => "has an empty `math.wrap`",
+            Reason::Endings(..) => "matches two endings",
+            Reason::Claim(_) => "reads a claim that cannot be worked out",
         }
     }
 
@@ -72,6 +91,9 @@ impl Fault {
             (Reason::Range(..), None) => ("a variable goes out of range".to_string(), "here".to_string()),
             (Reason::DivisionByZero, _) => ("division by zero".to_string(), "divides by 0".to_string()),
             (Reason::Overflow, _) => ("number does not fit in 64 bits".to_string(), "too large".to_string()),
+            (Reason::Endings(first, second), Some(model)) => (format!("endings `{}` and `{}` both match", model.endings[first].name, model.endings[second].name), "matches as well".to_string()),
+            (Reason::Endings(..), None) => ("two endings match".to_string(), "matches as well".to_string()),
+            (Reason::Claim(_), _) => ("a claim inside cannot be worked out".to_string(), "here".to_string()),
             (Reason::EmptyRange(bounded), _) => {
                 let name = if bounded == Bounded::Clamp { "clamp" } else { "wrap" };
                 (format!("`math.{name}` has its low bound above its high bound"), "no value fits".to_string())
@@ -238,6 +260,10 @@ pub fn run<N: Running>(steps: &[Op], from: usize, state: &[i64]) -> Result<(i64,
                 number = N::default();
             }
             Op::TestVariable(variable, operator, n) => answer = operator.evaluate(state[variable as usize + 1], n),
+            Op::Claim(place) => match state[place as usize + 1] {
+                LABEL_FAILED => return Err((Reason::Claim(place), at)),
+                label => answer = label == 1,
+            },
             Op::Stage(stage, equal) => answer = (state[0] == i64::from(stage)) == equal,
             Op::Constant(constant) => answer = constant,
             Op::Flip => answer = !answer,
@@ -261,7 +287,9 @@ pub fn run<N: Running>(steps: &[Op], from: usize, state: &[i64]) -> Result<(i64,
                     kept.resize(place + 1, N::default());
                 }
 
-                kept[place] = std::mem::take(&mut number);
+                let value = std::mem::take(&mut number);
+                value.finish().map_err(failed)?;
+                kept[place] = value;
             }
             Op::Load(times, place) => number = number.plus(times, kept.get(place as usize).copied().unwrap_or_default()).map_err(failed)?,
         }
@@ -303,7 +331,7 @@ impl Code {
     // The variables it looks at, some of them more than once.
     pub fn reads(&self) -> impl Iterator<Item = usize> {
         self.steps.iter().filter_map(|op| match op {
-            Op::Add(_, variable) | Op::TestVariable(variable, ..) => Some(*variable as usize),
+            Op::Add(_, variable) | Op::TestVariable(variable, ..) | Op::Claim(variable) => Some(*variable as usize),
             _ => None,
         })
     }
@@ -387,8 +415,6 @@ pub struct Rule {
     pub changes: Vec<Change>,
     // The choice that turns an optional rule down, which does not count as firing.
     pub declines: bool,
-    // Its place in `Model::watched`, if an assert asks whether this instance fires.
-    pub watched: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -398,6 +424,8 @@ pub struct Ending {
     pub condition: Code,
     // Top-level `&&` pieces with their source spans, for explaining an unreachable ending.
     pub parts: Vec<(Span, Code)>,
+    // The one that ends the plays that no other ending matches.
+    pub fallback: bool,
     // Prints and what decides about them; nothing here changes a variable.
     pub report: Vec<Change>,
 }
@@ -421,26 +449,45 @@ pub struct Model {
     pub rules: Vec<Rule>,
     pub endings: Vec<Ending>,
     pub asserts: Vec<Assert>,
-    // Conditions under `invariably(...)` and `possibly(...)`, indexed by Check.
+    // Conditions of the outermost `invariably(...)` and `possibly(...)` of the asserts, indexed by Check.
     pub invariably: Vec<Code>,
     pub possibly: Vec<Code>,
-    // Conditions under `inevitably(...)`, by `Goal::Inevitably`.
-    pub inevitable: Vec<Code>,
-    // What `reaches` and `fires` inside those ask about.
-    // Whether a play can still get there from a state is known once the search is done, and then stands behind the variables of the state.
-    pub ahead: Vec<Goal>,
-    // The rule instances that asserts name, indexed by Check.
-    pub watched: Vec<usize>,
+    // The conditions inside the claims of `Model::claims`.
+    pub nested: Vec<Code>,
+    pub picks: Vec<Pick>,
+    // The claims inside conditions, each worked out for every state once the search is done, after the ones it reads.
+    // Each then stands behind the variables of the state.
+    pub claims: Vec<Claim>,
     pub checkpoints: Vec<Checkpoint>,
 }
 
-// What a play can get to: an ending, some instance of a rule, or one rule instance.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Goal {
-    Ending(usize),
-    Fires(usize),
+// A rule schema, one instance of it, or the instance that indexes following the state name there, by its place in `Model::picks`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Fired {
+    Schema(usize),
     Instance(usize),
-    // A state where this condition of `Model::inevitable` holds, which every play has to come to.
+    Picked(usize),
+}
+
+// How `fires(rule[value])` picks its instance in a state: the code gives a place in `rules`.
+#[derive(Debug, Clone)]
+pub struct Pick {
+    pub code: Code,
+    pub rules: Vec<usize>,
+}
+
+// A claim inside a condition, which holds or not in each state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Claim {
+    // `ends` or `ends(ending)`: the play has ended here, in any ending or in this one.
+    Ends(Option<usize>),
+    // `fires(rule)`: the rule can fire here.
+    Fires(Fired),
+    // `fires(rule, claim)`: some firing of the rule here leads to a state where this condition of `Model::nested` holds.
+    FiresThen(Fired, usize),
+    // This condition of `Model::nested` holds in every state on every play from here, in some state on some play, or comes on every play.
+    Invariably(usize),
+    Possibly(usize),
     Inevitably(usize),
 }
 
@@ -449,11 +496,7 @@ pub enum Goal {
 pub enum Check {
     Invariably(usize),
     Possibly(usize),
-    Reaches(usize),
-    // Some instance of a rule fires, or the one watched instance does.
-    Fires(usize),
-    Instance(usize),
-    // The goal of an `inevitably`, from `start`.
+    // The place in `Model::claims` of an `inevitably`, asked from `start`.
     Inevitably(usize),
     Not,
     // This many claims before it.
@@ -708,14 +751,33 @@ impl Model {
         }
     }
 
+    // The one ending whose condition holds, or else the fallback ending; two that hold are a fault at the second.
     pub fn ending(&self, state: &State) -> Result<Option<usize>, Box<Fault>> {
-        for (i, ending) in self.endings.iter().enumerate() {
-            if ending.condition.holds(state)? {
-                return Ok(Some(i));
+        let (ending, faults) = self.ending_and_faults(state);
+        faults.into_iter().next().map_or(Ok(ending), |fault| Err(Box::new(fault)))
+    }
+
+    // The same, with every fault: each condition that fails, and each pair of endings that match together.
+    // Every ending is worked out, so what is found does not depend on their order.
+    pub fn ending_and_faults(&self, state: &State) -> (Option<usize>, Vec<Fault>) {
+        let (mut matched, mut faults) = (Vec::new(), Vec::new());
+        for (i, ending) in self.endings.iter().enumerate().filter(|(_, ending)| !ending.fallback) {
+            match ending.condition.holds(state) {
+                Ok(true) => matched.push(i),
+                Ok(false) => {}
+                Err(fault) => faults.push(*fault),
             }
         }
 
-        Ok(None)
+        for (at, &second) in matched.iter().enumerate() {
+            faults.extend(matched[..at].iter().map(|&first| Fault { reason: Reason::Endings(first, second), span: self.endings[second].span.clone() }));
+        }
+
+        if !faults.is_empty() {
+            return (None, faults);
+        }
+
+        (matched.first().copied().or_else(|| self.endings.iter().position(|ending| ending.fallback)), faults)
     }
 
     pub fn rule_label(&self, rule: usize) -> String {

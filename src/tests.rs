@@ -312,11 +312,11 @@ fn parse_error_points_at_hangul_with_wide_carets() {
     assert!(out.contains(&format!("  | {}^^^^ here", " ".repeat(15))), "{out}");
 }
 
-// The folds, `print` and other words can be names; the reserved words cannot.
+// The functions of the built-in modules and other words can be names; the reserved words cannot.
 #[test]
 fn only_reserved_words_cannot_be_names() {
     let source = "
-        enum value { sum, print }
+        enum value { sum, abs }
         bool not = false;
         bool move[value] = false;
         int[0, 2] max = 0;
@@ -335,8 +335,9 @@ fn only_reserved_words_cannot_be_names() {
         ("bool rule = false;", "rule"),
         ("int[0, 1] return = 0;", "return"),
         ("enum 방향 { when }", "when"),
-        ("bool reaches() { return true; }", "reaches"),
+        ("bool ends() { return true; }", "ends"),
         ("enum export { 가 }", "export"),
+        ("bool print = false;", "print"),
     ] {
         assert_eq!(messages(&format!("{declaration} start 메가톤; stage 메가톤 {{ }} ending 끝;")), [format!("`{word}` is a keyword and cannot be a name")], "{declaration}");
     }
@@ -353,17 +354,18 @@ fn the_lowest_int_is_written_with_its_sign() {
 fn a_claim_inside_a_claim_is_named_after_a_call_too() {
     let story = |claim: &str| messages(&format!("import math; int[0, 3] 캡 = math.min(0, 1); start 메가톤; stage 메가톤 {{ rule 줍기 limit(2) {{ 캡 += 1; }} }} ending 끝; assert 확인 {claim};"));
     for claim in ["invariably(캡 >= 0 && possibly(캡 > 1))", "invariably(math.max(캡, 0) >= 0 && possibly(캡 > 1))"] {
-        assert_eq!(story(claim), ["`possibly` cannot stand inside another claim"], "{claim}");
+        assert!(story(claim).is_empty(), "{claim}");
     }
 
     assert!(story("invariably(math.max(캡, 0) >= 0) && possibly(캡 > 1)").is_empty());
 }
 
-// The words that stand where a type is written cannot name an enum either.
+// The words that stand where a type is written are reserved, so nothing can have them as its name.
 #[test]
-fn an_enum_cannot_be_named_like_a_type() {
+fn nothing_can_be_named_like_a_type() {
     for word in ["bool", "int"] {
-        assert_eq!(messages(&format!("enum {word} {{ 가 }} start 메가톤; stage 메가톤 {{ }} ending 끝;")), [format!("an enum cannot be called `{word}`")]);
+        assert_eq!(messages(&format!("enum {word} {{ 가 }} start 메가톤; stage 메가톤 {{ }} ending 끝;")), [format!("`{word}` is a keyword and cannot be a name")]);
+        assert_eq!(messages(&format!("enum 사람 {{ 가 }} int[0, 1] {word}[사람] = 0; start 메가톤; stage 메가톤 {{ }} ending 끝;"))[0], format!("`{word}` is a keyword and cannot be a name"));
     }
 
     for word in ["clamp", "const"] {
@@ -434,20 +436,22 @@ fn a_condition_asks_what_is_still_ahead() {
             }}
             stage 결말 {{ }}
             ending 평화 when(stage == 결말 && !텐페니_사망);
-            ending 유혈 when(stage == 결말 && 캡 >= 0 && !(떠남[도그미트] && 떠남[포크스] && 캡 > 9));
+            ending 유혈 when(stage == 결말 && 텐페니_사망 && 캡 >= 0 && !(떠남[도그미트] && 떠남[포크스] && 캡 > 9));
             assert 확인 {claim};"
         )
     };
     for claim in [
-        "reaches(평화) && possibly(!reaches(평화))",
-        "invariably(텐페니_사망 || stage == 결말 || reaches(평화))",
-        "invariably(stage != 텐페니_타워 || reaches(유혈))",
-        "invariably(!텐페니_사망 || !reaches(평화) && !fires(처형))",
-        "invariably(stage != 텐페니_타워 || 캡 == 2 || fires(약탈)) && invariably(캡 < 2 || !fires(약탈))",
-        "invariably(fold.all(동료 x, stage == 결말 || 떠남[x] || fires(이별[x])))",
-        "possibly(떠남[도그미트] && !fires(이별[도그미트]) && fires(이별[포크스]))",
-        "invariably(fold.count(동료 x, fires(이별[x])) <= 2) && fires(이별[도그미트]) && !invariably(fires(이별[도그미트]))",
-        "invariably((reaches(평화) == true) == (!텐페니_사망 && (stage == 결말 || reaches(평화))))",
+        "possibly(ends(평화)) && possibly(!possibly(ends(평화)))",
+        "invariably(텐페니_사망 || stage == 결말 || possibly(ends(평화)))",
+        "invariably(stage != 텐페니_타워 || possibly(ends(유혈)))",
+        "invariably(!텐페니_사망 || !possibly(ends(평화)) && !possibly(fires(처형)))",
+        "invariably(stage != 텐페니_타워 || 캡 == 2 || possibly(fires(약탈))) && invariably(캡 < 2 || !possibly(fires(약탈)))",
+        "invariably(fold.all(동료 x, stage == 결말 || 떠남[x] || possibly(fires(이별[x]))))",
+        "possibly(떠남[도그미트] && !possibly(fires(이별[도그미트])) && possibly(fires(이별[포크스])))",
+        "invariably(fold.count(동료 x, possibly(fires(이별[x]))) <= 2) && possibly(fires(이별[도그미트])) && !invariably(possibly(fires(이별[도그미트])))",
+        "invariably((possibly(ends(평화)) == true) == (!텐페니_사망 && (stage == 결말 || possibly(ends(평화)))))",
+        "possibly(fires(처형, possibly(ends(유혈)))) && !possibly(fires(처형, possibly(ends(평화))))",
+        "invariably(possibly(stage == 결말)) && possibly(fires(약탈, 캡 == 2))",
     ] {
         for threads in [1, 4] {
             let model = model(&story(claim)).1.unwrap_or_else(|errors| panic!("{claim}: {errors:?}"));
@@ -457,13 +461,14 @@ fn a_condition_asks_what_is_still_ahead() {
         }
     }
 
-    let (diagnostics, _) = run(&story("invariably(stage == 결말 || reaches(평화))"));
+    let (diagnostics, _) = run(&story("invariably(stage == 결말 || possibly(ends(평화)))"));
     assert_eq!(diagnostics[0].notes, ["`invariably` is broken", "trace: start `텐페니_타워` -> 텐페니_타워.처형", "state: stage `텐페니_타워`, 텐페니_사망 = true (the rest as at the start)"]);
-    assert_eq!(messages(&story("invariably(fires(이별[동행]))")), ["unknown name `동행`"]);
-    assert_eq!(messages(&story("invariably(reaches(없음))")), ["unknown ending `없음`"]);
-    assert_eq!(messages(&story("invariably(possibly(캡 > 0))")), ["`possibly` cannot stand inside another claim"]);
+    assert_eq!(messages(&story("invariably(possibly(fires(이별[동행])))")), ["unknown name `동행`"]);
+    assert_eq!(messages(&story("invariably(possibly(ends(없음)))")), ["unknown ending `없음`"]);
+    // Once the play is over with nothing taken, there is no way back to it.
+    assert_eq!(messages(&story("invariably(possibly(캡 > 0))")), ["assert `확인` failed"]);
     // Two claims about one instance both see it fire.
-    assert_eq!(messages(&(story("fires(이별[도그미트])") + " assert 또 fires(이별[도그미트]);")), Vec::<String>::new());
+    assert_eq!(messages(&(story("possibly(fires(이별[도그미트]))") + " assert 또 possibly(fires(이별[도그미트]));")), Vec::<String>::new());
 }
 
 #[test]
@@ -543,7 +548,7 @@ fn a_function_and_a_const_give_a_constant_of_an_enum() {
                 rule 돕기 when(호감[포크스] < 2 && 동행 == 첫_동료) {{ 호감[포크스] += 1; }}
             }}
             ending 단짝과 when(단짝() == 포크스) {{ print($\"{{단짝()}}, {{다음(카론)}}\"); }}
-            ending 따로;"
+            fallback ending 따로;"
         )
     };
     let (diagnostics, summary) = run(&story(""));
@@ -587,7 +592,7 @@ fn a_value_of_an_enum_is_an_index_and_an_argument() {
                 rule 들르기 limit(2) {part}
             }}
             ending 끝 when(떠남[포크스] && 들름[포크스, 리벳_시티]);
-            ending 그_외;"
+            fallback ending 그_외;"
         )
     };
     let short = story(
@@ -694,7 +699,7 @@ fn a_const_with_an_index_is_a_table() {
                 rule 사기 limit(1) when(캡 >= 값[여기]) {{ 캡 -= 값[여기]; }}
             }}
             ending 끝 when(밤에_엶[여기] || 가격대[여기] == 비싼) {{ print($\"{{값[여기]}} {{가격대[여기]}}\"); }}
-            ending 그_외;
+            fallback ending 그_외;
             assert 표 invariably(값[고물상] == 3 && 값[술집] == 5 && 값[병원] == 10 && 밤에_엶[술집] && !밤에_엶[병원] && 가격대[고물상] == 싼);
             assert 남는_돈 invariably(캡 == 20 || 캡 == 17 || 캡 == 15 || 캡 == 10);"
         )
@@ -734,17 +739,21 @@ fn a_claim_names_one_instance_of_a_rule() {
         )
     };
     let both = "x == 도그미트 || 떠남[도그미트]";
-    let found = messages(&story(both, "fires(이별[도그미트]) && fires(메가톤.이별[포크스]) && fires(이별)"));
+    let found = messages(&story(both, "possibly(fires(이별[도그미트])) && possibly(fires(메가톤.이별[포크스])) && possibly(fires(이별))"));
     assert!(found.is_empty(), "{found:?}");
 
-    let (diagnostics, _) = run(&story("x == 도그미트", "fires(이별[도그미트]) && fires(이별[포크스])"));
+    let (diagnostics, _) = run(&story("x == 도그미트", "possibly(fires(이별[도그미트])) && possibly(fires(이별[포크스]))"));
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     assert_eq!(diagnostics[0].message, "assert `확인` failed");
     assert!(diagnostics[0].notes.iter().any(|note| note == "rule `메가톤.이별[포크스]` never fires in a play from `start`"), "{:?}", diagnostics[0].notes);
     assert!(diagnostics[0].notes.iter().any(|note| note.ends_with("-> 메가톤.이별[도그미트]")), "{:?}", diagnostics[0].notes);
-    assert_eq!(messages(&story(both, "fires(이별[동행])")), ["a claim names one instance of a rule, whatever the state is"]);
+    // An index that follows the state picks, in each state, the instance it names there.
+    let by_state = "possibly(fires(이별[동행])) && possibly(fires(이별[동행], 떠남[도그미트])) && invariably(fires(이별[동행]) == fold.any(동료 x, x == 동행 && fires(이별[x])))";
+    assert_eq!(messages(&story(both, by_state)), Vec::<String>::new());
+    let model = model(&story(both, by_state)).1.unwrap();
+    assert!(check::check_unmasked(&model).0.is_empty());
     assert_eq!(messages(&story(both, "fires(이별(도그미트))")), ["a rule is not called: one instance of it is written with `[ ]`"]);
-    assert_eq!(messages(&story(both, "fires(이별[도그미트, 포크스])")), ["`이별` takes 1 argument(s), got 2"]);
+    assert_eq!(messages(&story(both, "possibly(fires(이별[도그미트, 포크스]))")), ["`이별` takes 1 argument(s), got 2"]);
 }
 
 #[test]
@@ -934,15 +943,16 @@ fn asserts_combine_search_results() {
 
         ending 처형 when(텐페니_사망);
         ending 숨겨진_엔딩 when(캡 > 100);
-        assert 처형할_수_있다 reaches(처형) && possibly(텐페니_사망);
-        assert 체납은_미정 !fires(체납);
-        assert 숨겨진_엔딩은_막힘 !reaches(숨겨진_엔딩);
-        assert 둘_중_하나 reaches(숨겨진_엔딩) || fires(텐페니_처형);
+        assert 처형할_수_있다 possibly(ends(처형)) && possibly(텐페니_사망);
+        assert 체납은_미정 !possibly(fires(체납));
+        assert 숨겨진_엔딩은_막힘 !possibly(ends(숨겨진_엔딩));
+        assert 둘_중_하나 possibly(ends(숨겨진_엔딩)) || possibly(fires(텐페니_처형));
     ";
 
-    // The asserts hold, and they silence the unreachable ending and the rule that never fires.
+    // The asserts hold; the unreachable ending and the rule that never fires are reported all the same.
     let (diagnostics, summary) = run(source);
-    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let found: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(found, ["ending `숨겨진_엔딩` is unreachable", "its condition never holds when a play from `start` ends", "rule `텐페니_타워.체납` never fires"]);
     assert_eq!(summary.unwrap().reached, vec!["처형"]);
 }
 
@@ -956,7 +966,7 @@ fn failing_assert_reports_each_part() {
         }
 
         ending 처형 when(텐페니_사망);
-        assert 처형하지_않는다 !fires(텐페니_처형);
+        assert 처형하지_않는다 !possibly(fires(텐페니_처형));
     ";
     let (diagnostics, _) = run(source);
     let failed = diagnostics.iter().find(|d| d.message == "assert `처형하지_않는다` failed").expect("not reported");
@@ -972,7 +982,7 @@ fn assert_names_must_exist() {
         }
 
         ending 끝;
-        assert 가 reaches(없는_엔딩) || fires(없는_규칙);
+        assert 가 possibly(ends(없는_엔딩)) || possibly(fires(없는_규칙));
     ";
     let found = messages(source);
     assert!(has(&found, "unknown ending `없는_엔딩`"), "{found:?}");
@@ -1152,6 +1162,20 @@ fn a_name_exported_by_two_modules_needs_its_module() {
     assert_eq!(used(&format!("import 가;\nimport 나;\nint[0, 3] 캡 = 0;\nassert 안_씀 invariably(가.캡 == 0);\n{LOOT}")), Vec::<String>::new());
 }
 
+// The endings, asserts and checkpoints of every loaded file are in the story, exported or not.
+#[test]
+fn what_imported_files_hold_joins_the_story() {
+    let main = "import 볼트;\nstart 메가톤;\nstage 메가톤 { rule 떠나기 { stage = 볼트_안; } }\nfallback ending 끝;";
+    let vault = "bool 쉬었음 = false;\nexport stage 볼트_안 { rule 쉬기 when(!쉬었음) { 쉬었음 = true; } }\nassert 안_쉼 !possibly(fires(볼트_안.쉬기));\ncheckpoint 안에서 { stage = 볼트_안; }";
+    let messages = file_messages(&[("main.tap", main), ("볼트.tap", vault)]);
+    assert!(messages.iter().any(|message| message == "assert `안_쉼` failed"), "{messages:?}");
+    let (_, model) = load_files(&[("main.tap", main), ("볼트.tap", vault)]);
+    let model = model.unwrap().unwrap();
+    // The checkpoints hold `start` first.
+    assert_eq!((model.asserts.len(), model.checkpoints.len()), (1, 2));
+    assert_eq!(file_messages(&[("main.tap", main), ("볼트.tap", &vault.replace("assert 안_쉼", "export assert 안_쉼"))])[0], "`assert` cannot be exported");
+}
+
 #[test]
 fn modules_may_use_each_other_and_are_read_once() {
     let main = format!("import 가;\nimport 나;\nimport 상태;\n{LOOT}");
@@ -1162,21 +1186,16 @@ fn modules_may_use_each_other_and_are_read_once() {
 
 #[test]
 fn stages_rules_and_endings_cross_modules() {
-    let main = "import 볼트;\nstart 메가톤;\nstage 메가톤 { rule 떠나기 { stage = 볼트_안; } }\nending 볼트.먼저;\nending 여기 when(stage == 볼트_안);\nassert 쉼 fires(볼트_안.쉬기) && fires(볼트.쉬기) && fires(쉬기) && !reaches(여기);";
+    let main = "import 볼트;\nstart 메가톤;\nstage 메가톤 { rule 떠나기 { stage = 볼트_안; } }\nfallback ending 여기;\nassert 쉼 possibly(fires(볼트_안.쉬기)) && possibly(fires(볼트.쉬기)) && possibly(fires(쉬기)) && !possibly(ends(여기));";
     let vault = "bool 쉬었음 = false;\nexport stage 볼트_안 { rule 쉬기 limit(1) { 쉬었음 = true; } }\nexport ending 먼저 when(쉬었음);";
     let (_, model) = load_files(&[("main.tap", main), ("볼트.tap", vault)]);
     let (diagnostics, summary) = check::check(&model.unwrap().unwrap(), 4, search::STATE_LIMIT, false);
-    assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    // An ending of another file goes where the checked file places it, and only there.
+    let found: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(found, ["ending `여기` is unreachable", "every play from `start` that ends matches another ending"]);
+    // An ending of another file is in the story, exported or not.
     assert_eq!(summary.reached, ["먼저"]);
-    let unplaced = main.replace("ending 볼트.먼저;\n", "");
-    let (_, model) = load_files(&[("main.tap", unplaced.as_str()), ("볼트.tap", vault)]);
-    assert_eq!(check::check(&model.unwrap().unwrap(), 4, search::STATE_LIMIT, false).1.reached, ["여기"]);
-    let wrong = |main: &str| file_messages(&[("main.tap", main), ("볼트.tap", vault)]);
-    assert_eq!(wrong(&main.replace("ending 볼트.먼저;", "ending 볼트.먼저;\nending 볼트.먼저;")), ["ending `먼저` is placed twice"]);
-    assert_eq!(wrong(&main.replace("ending 볼트.먼저;", "ending 먼저;")), ["this is a new ending, not the `먼저` of `볼트`"]);
-    assert_eq!(wrong(&format!("{unplaced}assert 닿음 reaches(먼저);")), ["ending `먼저` is not in the story"]);
-    assert_eq!(wrong(&main.replace("ending 볼트.먼저;", "ending 볼트.먼저 when(true);")), ["expected `;`, found `when`"]);
+    let (_, model) = load_files(&[("main.tap", main), ("볼트.tap", &vault.replace("export ending", "ending"))]);
+    assert_eq!(check::check(&model.unwrap().unwrap(), 4, search::STATE_LIMIT, false).1.reached, ["먼저"]);
 
     assert_eq!(file_messages(&[("main.tap", &main.replace("import 볼트;", "import 볼트;\nimport 둘째;")), ("볼트.tap", vault), ("둘째.tap", "start 곳; export stage 곳 { }")])[0], "`start` is only allowed in the file that is checked");
     assert_eq!(file_messages(&[("볼트.tap", vault)]), ["no start"]);
@@ -1269,20 +1288,6 @@ fn play_follows_typed_choices() {
 }
 
 #[test]
-fn dot_marks_endings() {
-    let source = "
-        start 볼트101;
-        stage 볼트101 {
-        }
-
-        ending 끝;
-    ";
-    let text = run::dot(&model(source).1.unwrap(), 100).unwrap();
-    assert!(text.starts_with("digraph"), "{text}");
-    assert!(text.contains("doublecircle"), "{text}");
-}
-
-#[test]
 fn declarations_need_a_start_value() {
     let found = messages("bool 핍보이\nstart 볼트101;\nstage 볼트101 {\n}\n");
     assert!(has(&found, "start value of `핍보이` is required"), "{found:?}");
@@ -1340,7 +1345,7 @@ fn count_and_sum_aggregate_over_a_type() {
         }
 
         ending 둘이_떠남 when(fold.count(동료 x, 떠남[x]) == 2 && fold.sum(동료 x, 호감[x]) >= 3);
-        ending 그_외 when(1 == 1);
+        fallback ending 그_외;
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.iter().all(|d| !d.is_error()), "{diagnostics:?}");
@@ -1472,7 +1477,7 @@ fn unreachable_ending_parts_are_explained() {
         }
 
         ending 부자 when(캡 >= 9 && !방사능);
-        ending 평범;
+        fallback ending 평범;
     ";
     let (diagnostics, _) = run(source);
     let information = diagnostics.iter().find(|d| d.level == Level::Information).expect("no explanation");
@@ -1552,7 +1557,7 @@ fn enum_variables_hold_one_constant() {
         }
 
         ending 파우크스와 when(동행 == 파우크스);
-        ending 그대로;
+        fallback ending 그대로;
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1694,7 +1699,7 @@ fn end_states_are_counted_per_ending() {
 
         stage 끝 { }
         ending 부자 when(캡 == 2);
-        ending 그_외;
+        fallback ending 그_외;
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1802,7 +1807,7 @@ fn abstraction_keeps_a_limit_that_bounds_a_value() {
 
         stage 끝 { }
         ending 부자 when(캡 == 3);
-        ending 그_외;
+        fallback ending 그_외;
     ";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1822,7 +1827,7 @@ fn holds(condition: &str) -> bool {
         stage 메가톤 {{ rule 이별 limit(1) {{ 떠남[도그미트] = true; stage = 끝; }} }}
         stage 끝 {{ }}
         ending 참 when({condition});
-        ending 거짓;"
+        fallback ending 거짓;"
     );
     let (diagnostics, summary) = run(&source);
     let errors: Vec<_> = diagnostics.iter().filter(|d| d.level == Level::Error && !d.message.contains("unreachable")).collect();
@@ -1920,9 +1925,9 @@ fn claims_about_the_story_ignore_checkpoints() {
         stage 메가톤 { rule 약탈 when(캡 >= 5) { 캡 += 1; } }
         checkpoint 부자 { 캡 = 5; }
         ending 끝남;
-        assert 약탈_없음 !fires(약탈);
+        assert 약탈_없음 !possibly(fires(약탈));
     ";
-    assert_eq!(messages(source), ["`캡` goes out of range [0, 5]"]);
+    assert_eq!(messages(source), ["`캡` goes out of range [0, 5]", "rule `메가톤.약탈` never fires"]);
 }
 
 #[test]
@@ -1933,14 +1938,14 @@ fn declining_an_offer_is_not_firing_it() {
         start 메가톤;
         stage 메가톤 { optional rule 거래 { 캡 += 1; } }
         ending 끝 when(캡 == 1);
-        assert 거래는_없다 !fires(거래) && invariably(캡 == 1);
+        assert 거래는_없다 !possibly(fires(거래)) && invariably(캡 == 1);
     ";
     assert_eq!(messages(source), ["`캡` goes out of range [0, 1]"]);
 }
 
 #[test]
 fn a_parameter_hides_outer_names() {
-    let story = |rule: &str| format!("enum 동료 {{ 도그미트, 포크스 }} int[0, 3] x = 0; bool 떠남 = false; bool 개인가(동료 x) {{ return x == 도그미트; }} start 메가톤; stage 메가톤 {{ {rule} }} ending 끝 when(떠남); ending 남음 when(x == 0);");
+    let story = |rule: &str| format!("enum 동료 {{ 도그미트, 포크스 }} int[0, 3] x = 0; bool 떠남 = false; bool 개인가(동료 x) {{ return x == 도그미트; }} start 메가톤; stage 메가톤 {{ {rule} }} ending 끝 when(떠남); ending 남음 when(x == 0 && !떠남);");
     for rule in ["rule 이별[동료 x] limit(1) when(x == 도그미트) { 떠남 = true; }", "rule 이별 limit(1) when(fold.any(동료 x, x == 도그미트) && x == 0) { 떠남 = true; }", "rule 이별 limit(1) when(개인가(도그미트)) { 떠남 = true; }"] {
         assert_eq!(run(&story(rule)).1.expect(rule).reached, ["끝"], "{rule}");
     }
@@ -2015,7 +2020,7 @@ fn broken_sources_never_crash() {
 #[test]
 fn stage_is_the_current_stage_everywhere() {
     let story = |rule: &str, ending: &str| {
-        let source = format!("int[0, 3] 캡 = 0; start 메가톤; stage 메가톤 {{ rule 떠나기 limit(1) {{ {rule} }} }} stage 볼트 {{ }} ending 맞음 when({ending}); ending 틀림;");
+        let source = format!("int[0, 3] 캡 = 0; start 메가톤; stage 메가톤 {{ rule 떠나기 limit(1) {{ {rule} }} }} stage 볼트 {{ }} ending 맞음 when({ending}); fallback ending 틀림;");
         run(&source).1.map(|s| s.reached).unwrap_or_else(|| messages(&source))
     };
 
@@ -2043,10 +2048,10 @@ fn stage_is_the_only_reserved_word() {
 #[test]
 fn an_assert_is_a_name_and_a_claim() {
     let story = |claim: &str| messages(&format!("start 곳; stage 곳 {{ }} ending 끝; assert {claim};"));
-    assert_eq!(story("하나 reaches(끝)"), Vec::<String>::new());
-    assert_eq!(story("하나 (reaches(끝) || !reaches(끝)) && invariably(stage == 곳)"), Vec::<String>::new());
+    assert_eq!(story("하나 possibly(ends(끝))"), Vec::<String>::new());
+    assert_eq!(story("하나 (possibly(ends(끝)) || !possibly(ends(끝))) && invariably(stage == 곳)"), Vec::<String>::new());
     assert_eq!(story("invariably(stage == 곳)"), ["expected a name for the assert, found `invariably`"]);
-    assert_eq!(story("하나: reaches(끝)"), ["unexpected character `:`"]);
+    assert_eq!(story("하나: possibly(ends(끝))"), ["unexpected character `:`"]);
 }
 
 #[test]
@@ -2196,7 +2201,7 @@ fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
 
     out += &format!("assert x1 invariably({});\n", condition(&mut pick));
     out += &format!("assert x2 possibly({});\n", condition(&mut pick));
-    out += &format!("assert x3 fires({}) || !reaches(e1);\n", names[pick(names.len() as u64)]);
+    out += &format!("assert x3 fires({}) || !possibly(ends(e1));\n", names[pick(names.len() as u64)]);
     out
 }
 
@@ -2272,8 +2277,13 @@ fn extreme_stories_give_errors_not_crashes() {
         story("", &nested("if (!떠남) { ", "", "}", n), "떠남"),
         story("enum 상점 { 고물상 }", &nested("foreach (상점 x) { ", "", "}", n), "떠남"),
         story("", &format!("if (떠남) {{ }} {}", "else if (떠남) { } ".repeat(n)), "떠남"),
-        story("", "", "떠남") + &format!(" assert 확인 {};", nested("!", "reaches(끝)", "", n)),
-        story("", "", "떠남") + &format!(" assert 확인 {};", nested("(", "reaches(끝)", ")", n)),
+        story("", "", "떠남") + &format!(" assert 확인 {};", nested("!", "possibly(ends(끝))", "", n)),
+        story("", "", "떠남") + &format!(" assert 확인 {};", nested("(", "possibly(ends(끝))", ")", n)),
+        story("", "", "떠남") + &format!(" assert 확인 {};", nested("possibly(", "true", ")", n)),
+        // Each const reads the one before three times, and the sum is multiplied as it grows: both stay linear.
+        story(&format!("int 사슬(int x) {{ const int a0 = x; {} return a{}; }}", (1..n).map(|i| format!("const int a{i} = a{} + a{} - a{};", i - 1, i - 1, i - 1)).collect::<String>(), n - 1), "", "떠남 && 사슬(1) == 1"),
+        story("", "", &format!("떠남 && {}1{} >= 0", "(".repeat(n), ") * 1 + 1".repeat(n))),
+        story("enum 상점 { 고물상 }", "", "떠남") + &format!(" assert 확인 possibly({});", nested("fold.any(상점 x, possibly(", "true", "))", n)),
         story(&calls("떠남", ""), "", &format!("c{}()", n - 1)),
         story(&calls("!떠남", "!"), "", &format!("c{}()", n - 1)),
         story(&backward("true"), "", &format!("떠남 && !c{}", n - 1)),
@@ -2282,7 +2292,9 @@ fn extreme_stories_give_errors_not_crashes() {
         story(&format!("{} int[0, c{}] 캡 = 0;", chain("1", "int"), n - 1), "", "떠남 && 캡 == 0"),
         story(&format!("{} bool 켜짐 = c{};", chain("true", "bool"), n - 1), "", "떠남 && 켜짐"),
     ] {
-        assert_eq!(messages(&source), Vec::<String>::new(), "{}", source.chars().take(200).collect::<String>());
+        // A binder that hides the one around it is the only mistake.
+        let found = messages(&source);
+        assert!(found.iter().all(|message| message == "name `x` is declared twice"), "{}: {:?}", source.chars().take(200).collect::<String>(), found.first());
     }
 
     let circle = format!("const bool c0 = c{}; {}", n - 1, chain("true", "bool").split_once(';').unwrap().1);
@@ -2318,7 +2330,8 @@ fn a_long_chain_of_modules_works() {
     std::fs::write(directory.join("m1000.tap"), "ending 깊은_끝;").unwrap();
     std::fs::write(directory.join("m0.tap"), "import m1; start 메가톤; stage 메가톤 { } ending 끝;").unwrap();
     let model = load(&directory.join("m0.tap"), &mut SourceMap::default());
-    assert_eq!(model.unwrap().unwrap().endings.len(), 1);
+    // The ending at the far end of the chain is in the story too.
+    assert_eq!(model.unwrap().unwrap().endings.len(), 2);
 }
 
 #[test]
@@ -2549,7 +2562,7 @@ fn every_path_starts_at_the_folder_of_the_root() {
 #[test]
 fn assert_faults_do_not_depend_on_threads() {
     let source = "int[0, 1] 물 = 1; start 메가톤; stage 메가톤 { rule 마시기 { 물 = 0; stage = 텐페니_타워; } } stage 텐페니_타워 {} ending 끝;
-        assert 마실_수_있음 possibly(reaches(끝) && 1 / 물 > 0);";
+        assert 마실_수_있음 possibly(possibly(ends(끝)) && 1 / 물 > 0);";
     let model = model(source).1.unwrap();
     let found = |threads: usize| check::check(&model, threads, search::STATE_LIMIT, false).0.iter().map(|d| d.message.clone()).collect::<Vec<_>>();
     assert_eq!(found(1), Vec::<String>::new());
@@ -2571,12 +2584,11 @@ fn sums_and_comparisons_are_exact() {
     assert!(has(&messages(printed), "number does not fit in 64 bits"), "{:?}", messages(printed));
 }
 
-// An ending that an assert names inside `invariably` or `possibly` is left to the assert, like one it names on its own.
+// An ending that an assert names is still reported when no play reaches it: naming it does not ask about it.
 #[test]
-fn an_ending_named_inside_a_condition_is_left_to_the_assert() {
-    let source = "start 메가톤; stage 메가톤 {} ending 불가능 when(false); ending 보통; assert 금지 invariably(!reaches(불가능));";
-    let found = messages(source);
-    assert!(found.iter().all(|message| !message.contains("unreachable")), "{found:?}");
+fn an_ending_named_in_an_assert_is_still_reported() {
+    let source = "start 메가톤; stage 메가톤 {} ending 불가능 when(false); fallback ending 보통; assert 금지 invariably(!ends(불가능) || false);";
+    assert_eq!(messages(source), ["ending `불가능` is unreachable", "its condition never holds when a play from `start` ends"]);
 }
 
 // An int or an enum compared with 1 inside `count` counts 1 only where it is 1; only a bool counts for its own value.
@@ -2624,12 +2636,161 @@ fn an_unread_argument_is_checked() {
     assert_eq!(messages(&inside), ["`true` is a bool, not an int"]);
 }
 
-// An ending that loses to different endings in different plays is not said to lose to one of them always.
+// Endings have no order: two that match one end state are an error with its trace, and a fallback ending that nothing needs is unreachable.
+// `ends` asks how plays end, and `fires` with a claim what comes right after a rule fires; both need a claim around them.
 #[test]
-fn an_unreachable_ending_names_every_ending_that_wins() {
-    let source = "bool 고름 = false; start 메가톤; stage 메가톤 { optional rule 고르기 { 고름 = true; } } ending 예 when(고름); ending 아니오 when(!고름); ending 그_밖;";
+fn ends_and_fires_ask_about_the_state() {
+    let story = |claim: &str| format!("int[0, 3] 캡 = 0; bool 처형 = false; start 메가톤; stage 메가톤 {{ rule 약탈 when(캡 < 3) {{ 캡 += 1; }} rule 쏘기 when(!처형) {{ 처형 = true; }} }} ending 끝 when(캡 == 3); assert 확인 {claim};");
+    for claim in [
+        "invariably(!ends(끝) || 캡 == 3)",
+        "invariably(!ends || 캡 == 3)",
+        "inevitably(ends(끝))",
+        "!invariably(!ends(끝) || !처형) && possibly(!처형)",
+        "possibly(fires(쏘기, possibly(ends(끝))))",
+        "!possibly(fires(쏘기, !possibly(ends(끝))))",
+        "invariably(possibly(캡 == 3))",
+        "!possibly(fires(쏘기, !처형))",
+    ] {
+        let found = messages(&story(claim));
+        assert!(found.is_empty(), "{claim}: {found:?}");
+    }
+
+    let failed = run(&story("invariably(!ends(끝) || !처형)")).0;
+    let notes = &failed.iter().find(|d| d.message == "assert `확인` failed").expect("failed").notes;
+    assert_eq!(notes[0], "`invariably` is broken");
+    assert!(notes[1].contains("메가톤.쏘기"), "{notes:?}");
+
+    assert_eq!(messages(&story("ends(끝)")), ["this asks about the state it is asked in, so it needs a claim around it"]);
+    assert_eq!(messages(&story("possibly(fires(쏘기)) && fires(쏘기, true)")), ["this asks about the state it is asked in, so it needs a claim around it"]);
+    assert_eq!(messages(&story("possibly(fires(쏘기, true, true))")), ["`fires` takes 1 or 2 arguments, got 3"]);
+    assert_eq!(messages(&story("possibly(fires(캡 + 1, true))")), ["expected the name of a rule"]);
+    assert_eq!(messages(&story("possibly(fires(쏘기(), true))")), ["a rule is not called: one instance of it is written with `[ ]`"]);
+    assert_eq!(messages(&story("possibly(ends(없음))")), ["unknown ending `없음`"]);
+    assert_eq!(messages(&story("possibly(ends(끝)) && invariably(처형 || !ends(끝[1]))")), ["an ending takes no arguments"]);
+}
+
+// A const keeps the value of its line, a value handed to a function is the one kept, and a binder hides no name around it.
+#[test]
+fn values_of_a_function_keep_their_place() {
+    let story = |functions: &str, claim: &str| format!("{functions} start 곳; stage 곳 {{ }} ending 끝; assert 확인 invariably({claim});");
+    assert_eq!(messages(&story("int 처음() { int x = 1; const int 보관 = x; x = 2; return 보관; }", "처음() == 1")), Vec::<String>::new());
+    assert_eq!(messages(&story("int 두_배(int n) { return n * 2; } int 보상() { int x = 5; return 두_배(x); }", "보상() == 10")), Vec::<String>::new());
+    assert_eq!(messages(&story("int 처음() { int x = 1; const int 보관 = x; 보관 = 2; return 보관; }", "처음() == 1")), ["`보관` is a const and cannot be changed"]);
+    assert_eq!(messages(&story("int 처음() { const int 보관 = 1; 보관 = 2; return 보관; }", "처음() == 1")), ["`보관` is a const and cannot be changed"]);
+    assert_eq!(messages(&story("int 처음(int n) { n = 2; return n; }", "처음(1) == 1")), ["`n` is a parameter and cannot be changed"]);
+    let binder = "enum 동료 { 도그미트, 포크스 } bool 도움[동료] = false; start 곳; stage 곳 { rule 돕기[동료 x] limit(1) { foreach (동료 x) { 도움[x] = true; } } } fallback ending 끝; assert 읽음 invariably(도움[도그미트] || true);";
+    assert_eq!(messages(binder), ["name `x` is declared twice"]);
+}
+
+// A const table cannot change, arguments are worked out at the call, and a nested condition fails only where its answer matters.
+#[test]
+fn values_and_arguments_hold_what_they_say() {
+    let table = "enum 물건 { 사과 } const int 값[물건] = 3; start 가게; stage 가게 { rule 할인 limit(1) { 값[사과] = 1; } } ending 끝; assert 그대로 invariably(값[사과] == 3);";
+    assert_eq!(messages(table), ["`값` is a const and cannot be changed"]);
+    assert_eq!(messages(&table.replace("값[사과] = 1;", "값[사과] += 1;")), ["`값` is a const and cannot be changed"]);
+    assert_eq!(messages("enum 사람 { 갑 } bool 끝남 = false; start 곳; stage 곳 { rule 가기 limit(1) { int x = 0; x[갑] = 1; 끝남 = true; } } ending 끝 when(끝남); fallback ending 그_외;")[0], "`x` is a value of its block and takes no arguments");
+
+    // A value of a function that changes, used as an index, is worked out once.
+    let index = "enum 사람 { 갑, 을 } bool 준비[사람] = true; bool 다_됨() { 사람 누구 = 갑; 누구 = 을; return 준비[누구]; } start 집; stage 집 { rule 바꾸기 limit(1) { 준비[을] = false; } } ending 끝 when(!다_됨()); fallback ending 그_외;";
+    assert_eq!(messages(index), ["ending `그_외` is unreachable", "every play from `start` that ends matches another ending"]);
+
+    // An argument that the function never reads is worked out all the same.
+    let unread = "bool 받기(bool 안_씀) { return true; } int 답(int 안_씀) { return 42; } int[0, 1] 사람 = 0; start 집; stage 집 {} ending 끝;";
+    assert_eq!(messages(&format!("{unread} assert 가 invariably(받기(ends(없음)));")), ["unknown ending `없음`"]);
+    assert!(messages(&format!("{unread} assert 나 invariably(답(1 / 사람) == 42);")).contains(&"division by zero".to_string()));
+
+    // The condition after a firing is asked where the firing leads, and a state only a checkpoint reaches does not count.
+    assert_eq!(messages("int[0, 1] 사람 = 0; start 홀; stage 홀 { rule 도착 when(사람 == 0) { 사람 = 1; } } ending 끝; assert 안전 possibly(fires(도착, 1 / 사람 == 1));"), Vec::<String>::new());
+    assert_eq!(messages("int[0, 1] 사람 = 1; start 홀; stage 홀 {} checkpoint 빈 { 사람 = 0; } ending 끝; assert 안전 inevitably(1 / 사람 == 1);"), Vec::<String>::new());
+
+    // A constant of one used module and a variable of another of the same name are ambiguous.
+    let cast = "export enum 사람 { 앤, 밥 }\nexport const bool 준비[사람] = { [앤] = true, [밥] = false };";
+    let main = "import 출연;\nimport 파티;\nstart 집;\nstage 집 {}\nending 끝;\nassert 이상 invariably(앤 == 밥 && 준비[앤]);";
+    assert_eq!(file_messages(&[("main.tap", main), ("출연.tap", cast), ("파티.tap", "import 출연;\nexport 사람 앤 = 밥;")])[0], "`앤` is exported by both `출연` and `파티`");
+
+    // Modules of one name in other folders are told apart by their path.
+    let (_, model) = load_files(&[("main.tap", "import 동.준비;\nimport 서.준비;\nstart 집;\nstage 집 {}\nending 끝;"), ("동/준비.tap", "checkpoint 시험 { }"), ("서/준비.tap", "checkpoint 시험 { }")]);
+    let names: Vec<String> = model.unwrap().unwrap().checkpoints.iter().map(|checkpoint| checkpoint.name.clone()).collect();
+    assert_eq!(names, ["start", "동.준비.시험", "서.준비.시험"]);
+
+    // A hint names the function it is about.
+    let (diagnostics, _) = run("import math; int[0, 9] 캡 = math.max(1); start 곳; stage 곳 {} ending 끝;");
+    assert_eq!(diagnostics[0].notes[0], "write `math.max(a, b)`; for one value per constant, write `fold.max(T x, a[x])`");
+}
+
+// What the fifth review found: kept values, retries, threads, picked instances, endings, labels and refinement.
+#[test]
+fn kept_values_and_claims_hold_up() {
+    // A value kept for an argument leaves the sum around the call alone, and one past 64 bits fails.
+    assert_eq!(messages("int 두_배(int x) { return x + x; } start 곳; stage 곳 {} ending 끝; assert 가 invariably(10 + 두_배(2 * 3) == 22);"), Vec::<String>::new());
+    assert!(messages("int 크게() { int x = 2000000000 * 2000000000; x += x; x += x; return 0; } start 곳; stage 곳 {} ending 끝 when(크게() == 0);").contains(&"number does not fit in 64 bits".to_string()));
+
+    // An argument worked out between rounds gives its places back, so the next round finds it.
+    assert_eq!(messages("enum T { 가, 나 } bool 됨[T] = true; T 열쇠() { T t = 가; return t; } bool 확인() { int n = 0; return 됨[열쇠()]; } start 곳; stage 곳 {} ending 끝 when(확인());"), Vec::<String>::new());
+
+    // The faults of a nested condition are the same with any number of threads.
+    let faults = "int[0, 1] n = 0; start 곳; stage 곳 { rule 가기 when(n == 0) { n = 1; } } ending 끝; assert 가 inevitably(1 / n > 0 && 1 / (1 - n) > 0);";
+    let threaded = model(faults).1.unwrap();
+    let found = |threads: usize| check::check(&threaded, threads, search::STATE_LIMIT, false).0.iter().map(|d| (d.message.clone(), d.span.clone())).collect::<Vec<_>>();
+    assert_eq!(found(1), found(4));
+
+    // An instance picked by the state is the only one looked at.
+    let picked = "enum T { 가, 나 } T 고름 = 가; int[0, 1] n = 1; start 곳; stage 곳 { rule 가기[T x] { if (x == 나) { n = 0; } stage = 끝_곳; } } stage 끝_곳 {} ending 끝; assert 가 possibly(fires(가기[고름], 1 / n > 0));";
+    assert_eq!(messages(picked), Vec::<String>::new());
+    assert!(messages(&picked.replace("T 고름 = 가;", "T 고름 = 나;")).contains(&"division by zero".to_string()));
+
+    // Every ending is worked out: a fault after two that match is found too.
+    let endings = "int[0, 1] n = 0; start 곳; stage 곳 {} ending 가 when(true); ending 나 when(true); ending 다 when(1 / n > 0);";
+    let found = messages(endings);
+    assert!(found.contains(&"endings `가` and `나` both match".to_string()) && found.contains(&"division by zero".to_string()), "{found:?}");
+
+    // Same names of one kind in modules of one name in other folders are told apart by their paths.
+    let main = "import 동.상태;\nimport 서.상태;\nstart 곳;\nstage 곳 {}\nending 끝;\nassert 가 invariably(동.상태.x || 서.상태.x == 0);";
+    let (_, loaded) = load_files(&[("main.tap", main), ("동/상태.tap", "export bool x = false;\nassert 바뀜 invariably(!x);"), ("서/상태.tap", "export int[0, 1] x = 0;\nassert 바뀜 invariably(x == 0);")]);
+    let names: Vec<String> = loaded.unwrap().unwrap().asserts.iter().map(|assert| assert.name.clone()).collect();
+    assert_eq!(names, ["동.상태.바뀜", "서.상태.바뀜", "가"]);
+    assert!(crate::parse::is_reserved("print") && crate::parse::is_reserved("int") && crate::parse::is_reserved("stage") && !crate::parse::is_reserved("abs"));
+
+    // A claim about one rule brings back only the counter of that rule.
+    let rules: String = (0..30).map(|i| format!("rule r{i} limit(1) {{ }} ")).collect();
+    // With every counter the story has 2^30 states, so it is checked only the usual way.
+    let counted = model(&format!("start 곳; stage 곳 {{ {rules}rule 떠나기 {{ stage = 끝_곳; }} }} stage 끝_곳 {{ }} ending 끝; assert 가 possibly(fires(r0));")).1.unwrap();
+    let (diagnostics, summary) = check::check(&counted, 4, search::STATE_LIMIT, false);
+    assert!(diagnostics.is_empty() && summary.states < 10, "{diagnostics:?} {}", summary.states);
+
+    // Nested calls that pick a constant by the state work each argument out once.
+    let nested = format!("enum T {{ 가, 나, 다 }} T 고름 = 가; T 다음(T x) {{ if (x == 가) {{ return 나; }} return 다; }} bool 켜짐[T] = true; start 곳; stage 곳 {{ rule 가기 limit(1) {{ 고름 = 나; }} }} ending 끝 when(켜짐[{}고름{}]); fallback ending 그_외;", "다음(".repeat(40), ")".repeat(40));
+    assert_eq!(messages(&nested), ["ending `그_외` is unreachable", "every play from `start` that ends matches another ending"]);
+}
+
+// A claim inside a condition fails only where the condition reads it: `||` and `&&` that do not get to it leave it alone.
+#[test]
+fn a_failing_claim_shows_only_where_it_is_read() {
+    let story = |claim: &str| messages(&format!("int[0, 1] n = 0; start 곳; stage 곳 {{ rule 가기 when(n == 0) {{ n = 1; }} }} ending 끝; assert 가 {claim};"));
+    assert_eq!(story("invariably(true || possibly(1 / n > 0))"), Vec::<String>::new());
+    assert_eq!(story("invariably(stage != 곳 || n == 1 || possibly(1 / n > 0))"), Vec::<String>::new());
+    // Some play gets to where it holds, so where it fails does not matter.
+    assert_eq!(story("possibly(possibly(1 / n > 0))"), Vec::<String>::new());
+    // Read where it cannot be worked out, it shows the fault inside it, where that is written.
+    let (diagnostics, _) = run("int[0, 1] n = 0; start 곳; stage 곳 {} ending 끝; assert 가 invariably(false || possibly(1 / n > 0));");
+    let fault = diagnostics.iter().find(|d| d.message == "division by zero").expect("not shown");
+    assert_eq!(fault.span.start, "int[0, 1] n = 0; start 곳; stage 곳 {} ending 끝; assert 가 invariably(false || possibly(".len());
+}
+
+#[test]
+fn two_endings_that_match_together_are_an_error() {
+    let source = "bool 고름 = false; start 메가톤; stage 메가톤 { optional rule 고르기 { 고름 = true; } } ending 예 when(고름); ending 아니오 when(!고름); fallback ending 그_밖;";
     let (diagnostics, _) = run(source);
-    assert!(diagnostics.iter().any(|d| d.message == "where its condition holds, an earlier ending matches first: `예`, `아니오`"), "{diagnostics:?}");
+    let found: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(found, ["ending `그_밖` is unreachable", "every play from `start` that ends matches another ending"]);
+    let (diagnostics, _) = run(&source.replace("ending 아니오 when(!고름);", "ending 아니오 when(true);"));
+    let overlap = diagnostics.iter().find(|d| d.message == "endings `예` and `아니오` both match").expect("no overlap");
+    assert!(overlap.notes[0].starts_with("trace: start `메가톤` -> 메가톤.고르기"), "{:?}", overlap.notes);
+    assert_eq!(messages(&source.replace("fallback ending 그_밖;", "fallback ending 그_밖 when(true);")), ["a fallback ending takes no condition"]);
+    // Each pair is reported, also two that share their second ending.
+    let three = "bool 고름 = false; start 메가톤; stage 메가톤 { optional rule 고르기 { 고름 = true; } } ending 예 when(고름); ending 늘 when(!고름); ending 또 when(true);";
+    assert_eq!(messages(three), ["endings `예` and `또` both match", "endings `늘` and `또` both match"]);
+    assert_eq!(messages(&format!("{source} fallback ending 또;"))[0], "a story has one fallback ending");
 }
 
 // Of the instances of a rule that fail the same way, the one met first gives the shortest trace.
@@ -2644,7 +2805,7 @@ fn a_fault_shows_its_shortest_trace() {
 // An earlier ending that could not be worked out is reported, and the later one is not said to lose to itself.
 #[test]
 fn an_ending_does_not_win_over_itself() {
-    let source = "int[0, 1] 캡 = 0; start 메가톤; stage 메가톤 {} ending 고장 when(1 / 캡 > 0); ending 끝;";
+    let source = "int[0, 1] 캡 = 0; start 메가톤; stage 메가톤 {} ending 고장 when(1 / 캡 > 0); fallback ending 끝;";
     let (diagnostics, _) = run(source);
     assert!(!diagnostics.iter().any(|d| d.message.contains("matches first")), "{diagnostics:?}");
 }
@@ -2688,7 +2849,7 @@ fn inevitably_asks_every_play() {
     assert_eq!(around[..2], ["`inevitably` is broken: this play comes back to a state it was in, so it can go around forever without it", "trace: start `방` -> 방.기다리기"]);
     let ends = notes("rule 멈추기 { stage = 바깥; }", "inevitably(밖)").unwrap();
     assert_eq!(ends[..2], ["`inevitably` is broken: this play ends without it", "trace: start `방` -> 방.멈추기"]);
-    assert_eq!(messages("bool 밖 = false; start 방; stage 방 {} ending 끝; assert 확인 invariably(inevitably(possibly(밖)));"), ["`possibly` cannot stand inside `inevitably`"]);
+    assert_eq!(messages("bool 밖 = false; start 방; stage 방 {} ending 끝; assert 확인 invariably(inevitably(possibly(밖)));"), ["assert `확인` failed"]);
 
     // Inside `invariably`, the trace goes to where it breaks, and a note shows how a play goes on from there without the condition.
     let inside = notes("rule 빚지기 when(!빚) { 빚 = true; } rule 놀기 when(빚) { }", "invariably(!빚 || inevitably(밖))").unwrap();
@@ -2711,8 +2872,8 @@ fn comparisons_do_not_chain() {
 fn a_fallback_rule_can_be_optional() {
     let source = "bool 일함 = false; bool 받음 = false; start 메가톤;
         stage 메가톤 { rule 일하기 when(!일함) { 일함 = true; } fallback optional rule 제안 { 받음 = true; } }
-        ending 받고_끝 when(받음); ending 거절하고_끝;
-        assert 먼저_일한다 invariably(!받음 || 일함) && reaches(받고_끝) && reaches(거절하고_끝);";
+        ending 받고_끝 when(받음); fallback ending 거절하고_끝;
+        assert 먼저_일한다 invariably(!받음 || 일함) && possibly(ends(받고_끝)) && possibly(ends(거절하고_끝));";
     assert_eq!(messages(source), Vec::<String>::new());
     assert_eq!(messages(&source.replace("fallback optional rule", "optional fallback rule")), ["`fallback` stands before `optional`"]);
     assert_eq!(messages(&source.replace("rule 제안 {", "rule 제안 limit(1) {")), ["an `optional rule` is decided once and takes no `limit`"]);
@@ -2722,10 +2883,10 @@ fn a_fallback_rule_can_be_optional() {
 #[test]
 fn claim_targets_and_foreach_returns() {
     let story = |more: &str| messages(&format!("enum 동료 {{ 도그미트 }} bool 떠남 = false; start 메가톤; stage 메가톤 {{ rule 이별[동료 x] when(!떠남) {{ 떠남 = true; }} }} ending 끝 when(떠남); {more}"));
-    assert_eq!(story("assert 가 reaches(끝[도그미트]);"), ["an ending takes no arguments"]);
-    assert_eq!(story("assert 가 reaches(끝(도그미트));"), ["an ending takes no arguments"]);
-    assert_eq!(story("assert 가 fires(이별(도그미트));"), ["a rule is not called: one instance of it is written with `[ ]`"]);
-    assert_eq!(story("assert 가 fires(이별[도그미트]) && fires(이별);"), Vec::<String>::new());
+    assert_eq!(story("assert 가 possibly(ends(끝[도그미트]));"), ["an ending takes no arguments"]);
+    assert_eq!(story("assert 가 possibly(ends(끝(도그미트)));"), ["an ending takes no arguments"]);
+    assert_eq!(story("assert 가 possibly(fires(이별(도그미트)));"), ["a rule is not called: one instance of it is written with `[ ]`"]);
+    assert_eq!(story("assert 가 possibly(fires(이별[도그미트])) && possibly(fires(이별));"), Vec::<String>::new());
     assert_eq!(story("int 첫째() { foreach (동료 x) { return 1; } } assert 가 invariably(첫째() == 1);"), Vec::<String>::new());
     assert_eq!(story("int 첫째() { foreach (동료 x) { if (떠남) { return 1; } } } assert 가 invariably(첫째() == 1);"), ["function `첫째` can end without a `return`"]);
 }
@@ -2742,12 +2903,12 @@ fn reserved_values_brackets_and_qualified_rules() {
     assert_eq!(diagnostics[0].notes, ["`!` applies before a comparison: write `!(a == b)`, and join comparisons with `&&`"]);
 
     // A stage and a module of one name: the module is meant where the stage has no such rule.
-    let main = "import 메가톤;\nstart 메가톤;\nstage 메가톤 { rule 쉬기 limit(1) { } }\nending 끝;\nassert 쉼 fires(메가톤.쉬기) && fires(메가톤.볼트.자기);";
+    let main = "import 메가톤;\nstart 메가톤;\nstage 메가톤 { rule 쉬기 limit(1) { } }\nending 끝;\nassert 쉼 possibly(fires(메가톤.쉬기)) && possibly(fires(메가톤.볼트.자기));";
     let module = |rule: &str| format!("export stage 볼트 {{ rule {rule} limit(1) {{ }} }}");
     let files = |main: &str, rule: &str| file_messages(&[("main.tap", main), ("메가톤.tap", module(rule).as_str())]);
     // The stage `볼트` is never reached, so only the assert fails: both names were found.
-    assert_eq!(files(&main.replace("메가톤.볼트.자기", "메가톤.자기"), "자기"), ["assert `쉼` failed"]);
-    let ambiguous = main.replace(" && fires(메가톤.볼트.자기)", "");
+    assert_eq!(files(&main.replace("메가톤.볼트.자기", "메가톤.자기"), "자기"), ["assert `쉼` failed", "rule `볼트.자기` never fires"]);
+    let ambiguous = main.replace(" && possibly(fires(메가톤.볼트.자기))", "");
     assert_eq!(files(&ambiguous, "쉬기"), ["`메가톤` is both a stage and a module with the rule `쉬기`"]);
 }
 
@@ -2774,12 +2935,12 @@ fn math_has_the_integer_functions() {
         "math.wrap(7, 0, 6) == 0 && math.wrap(-1, 0, 6) == 6 && math.wrap(15, 1, 7) == 1 && math.wrap(3, 3, 3) == 3",
         "math.abs(캡 - 5) == 2 && math.wrap(캡 + 4, 0, 6) == 0 && math.divide_and_round_up(캡, 2) == 2",
     ] {
-        let source = format!("import math; int[0, 9] 캡 = 3; start 메가톤; stage 메가톤 {{}} ending 끝 when({condition}); ending 아님;");
+        let source = format!("import math; int[0, 9] 캡 = 3; start 메가톤; stage 메가톤 {{}} ending 끝 when({condition}); fallback ending 아님;");
         let (diagnostics, summary) = run(&source);
         assert_eq!(summary.map(|summary| summary.reached), Some(vec!["끝".to_string()]), "{condition}: {diagnostics:?}");
     }
 
-    let story = |condition: &str| messages(&format!("import math; int[0, 9] 캡 = 0; start 메가톤; stage 메가톤 {{}} ending 끝 when({condition}); ending 아님;"));
+    let story = |condition: &str| messages(&format!("import math; int[0, 9] 캡 = 0; start 메가톤; stage 메가톤 {{}} ending 끝 when({condition}); fallback ending 아님;"));
     assert!(story("math.divide_and_round_up(3, 캡) == 0")[0].starts_with("division by zero"));
     assert_eq!(story("math.wrap(1, 5, 2) == 1"), ["`math.wrap` has its low bound above its high bound"]);
     assert_eq!(story("math.sign(1, 2) == 1"), ["this function takes 1 argument(s), got 2"]);
@@ -2791,7 +2952,7 @@ fn a_value_of_a_block_can_change() {
     let source = "enum 동료 { 도그미트, 포크스 } int[0, 20] 캡 = 0; bool 떠남[동료] = false; start 메가톤;
         stage 메가톤 { rule 세기 limit(1) { int 합 = 1; foreach (동료 x) { if (!떠남[x]) { 합 += 2; } } 합 *= 2; 캡 = 합; } }
         ending 끝 when(캡 == 10) { int 보임 = 캡; 보임 -= 1; print($\"{보임}\"); }
-        ending 그_외;";
+        fallback ending 그_외;";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.iter().all(|d| d.level != Level::Error || d.message.contains("unreachable")), "{diagnostics:?}");
     let summary = summary.unwrap();
@@ -2811,11 +2972,11 @@ fn a_value_of_a_function_can_change() {
         bool 하나라도() { bool 찾음 = false; foreach (물건 x) { if (고침[x]) { 찾음 = true; } } return 찾음; }
         int 두_배() { int 값_하나 = 고친_값(); 값_하나 *= 2; return 값_하나; }
         start 가게; stage 가게 { rule 고치기[물건 x] when(!고침[x]) { 고침[x] = true; } }
-        ending 끝 when(고친_값() == 12); ending 그_외;
+        ending 끝 when(고친_값() == 12); fallback ending 그_외;
         assert 함께 invariably(두_배() == 고친_값() * 2 && 하나라도() == (고친_값() > 0) && 고친_값() <= 12);";
     let (diagnostics, summary) = run(source);
     assert!(diagnostics.iter().all(|d| d.level != Level::Error || d.message.contains("unreachable")), "{diagnostics:?}");
     assert_eq!(summary.unwrap().reached, ["끝"]);
-    assert_eq!(messages(&source.replace("bool 찾음 = false;", "const bool 찾음 = false;")), ["a function cannot change the story"]);
+    assert_eq!(messages(&source.replace("bool 찾음 = false;", "const bool 찾음 = false;")), ["`찾음` is a const and cannot be changed"]);
     assert_eq!(messages(&source.replace("값_하나 *= 2;", "값_하나 = true;")), ["`true` is a bool, not an int"]);
 }

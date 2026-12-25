@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use crate::memory;
 use crate::model::{Fault, Model, State, ValueKind};
 use crate::report::Report;
-use crate::search::{Choices, STATE_LIMIT, Search, Visit, explore};
-use crate::store::{Bits, States, hash};
+use crate::search::STATE_LIMIT;
+use crate::store::{States, hash};
 
 // How often a long play says that it is still going.
 const PATIENCE: Duration = Duration::from_secs(1);
@@ -267,57 +267,4 @@ pub fn play(model: &Model, checkpoint: usize, input: &mut impl BufRead, output: 
             _ => writeln!(output, "enter a number from 0 to {}", choices.len())?,
         }
     }
-}
-
-#[derive(Default)]
-struct Drawn {
-    terminal: Vec<bool>,
-    // From, to and the rule between them.
-    edges: Vec<(usize, usize, usize)>,
-}
-
-impl Visit for Drawn {
-    fn visit(&mut self, at: usize, _: &State, choices: &Choices, _: bool, _: bool) {
-        self.terminal.push(choices.is_empty());
-        self.edges.extend(choices.iter().filter_map(|(rule, _, next)| next.as_ref().ok().map(|&to| (at, to, *rule))));
-    }
-
-    fn edges(&self) -> usize {
-        self.edges.len()
-    }
-
-    fn join(&mut self, later: Self) {
-        self.terminal.extend(later.terminal);
-        self.edges.extend(later.edges);
-    }
-}
-
-// The full state graph in GraphViz format; endings are double circles, dead ends red.
-pub fn dot(model: &Model, limit: usize) -> Result<String, String> {
-    // Every state as it is: the graph is for reading.
-    let search = Search { mask: &vec![false; model.variables.len()], forgotten: &vec![Bits::default(); model.stages.len()], limit, threads: 1, profile: false, stop: &|_| false };
-    let (graph, Drawn { terminal, edges }) = explore(model, &search, Drawn::default);
-    if let Some(stopped) = graph.truncated {
-        return Err(format!("{stopped}; narrow the model or raise --limit"));
-    }
-
-    let escape = |text: &str| text.replace('"', "\\\"");
-    let mut out = String::from("digraph tapestry {\n  node [shape=box, fontsize=10];\n");
-    for (i, state) in graph.states.iter().enumerate() {
-        let style = match (terminal[i], model.ending(&state).ok().flatten()) {
-            (true, Some(ending)) => format!(", shape=doublecircle, xlabel=\"{}\"", escape(&model.endings[ending].name)),
-            (true, None) => ", color=red".to_string(),
-            _ => String::new(),
-        };
-
-        let root = if graph.parent(i).is_none() { ", penwidth=2" } else { "" };
-        out += &format!("  s{i} [label=\"{}\"{style}{root}];\n", escape(&model.describe_state(&state)));
-    }
-
-    for &(from, to, rule) in &edges {
-        out += &format!("  s{from} -> s{to} [label=\"{}\"];\n", escape(&model.rule_label(rule)));
-    }
-
-    out += "}\n";
-    Ok(out)
 }

@@ -50,7 +50,7 @@ pub fn slim(model: &Model) -> Model {
         fixed[variable] = Some(model.variables[variable].initial);
     }
 
-    model.invariably.iter_mut().chain(&mut model.possibly).chain(&mut model.inevitable).for_each(|condition| settle_condition(condition, &fixed));
+    model.invariably.iter_mut().chain(&mut model.possibly).chain(&mut model.nested).for_each(|condition| settle_condition(condition, &fixed));
     let rules = &model.rules;
     for stage in &mut model.stages {
         for list in [&mut stage.rules, &mut stage.fallback] {
@@ -78,11 +78,11 @@ fn drop_unused(model: &mut Model, writes: &[usize]) {
         kept += usize::from(used);
     }
 
-    // The places of local consts come after the variables.
+    // The places after the variables, of the values of blocks and of the claims, move down with them.
     let number = |place: usize| if place < count { numbers[place] } else { place - count + kept };
     for code in codes(model) {
         for op in &mut code.steps {
-            if let Op::Add(_, variable) | Op::TestVariable(variable, ..) = op {
+            if let Op::Add(_, variable) | Op::TestVariable(variable, ..) | Op::Claim(variable) = op {
                 *variable = number(*variable as usize) as u32;
             }
         }
@@ -112,7 +112,8 @@ fn drop_unused(model: &mut Model, writes: &[usize]) {
 
 // Every code of the model that looks at variables.
 fn codes(model: &mut Model) -> Vec<&mut Code> {
-    let mut out: Vec<&mut Code> = model.invariably.iter_mut().chain(&mut model.possibly).chain(&mut model.inevitable).collect();
+    let picks = model.picks.iter_mut().map(|pick| &mut pick.code);
+    let mut out: Vec<&mut Code> = model.invariably.iter_mut().chain(&mut model.possibly).chain(&mut model.nested).chain(picks).collect();
     for rule in &mut model.rules {
         out.push(&mut rule.condition);
         rule.changes.iter_mut().for_each(|change| change_codes(change, &mut out));
@@ -220,7 +221,7 @@ fn settle_condition(code: &mut Code, fixed: &[Option<i64>]) {
         return;
     }
 
-    let looks = code.steps.iter().any(|op| matches!(op, Op::Add(..) | Op::TestVariable(..) | Op::Stage(..)));
+    let looks = code.steps.iter().any(|op| matches!(op, Op::Add(..) | Op::TestVariable(..) | Op::Claim(_) | Op::Stage(..)));
     let always = if looks { answers(&code.steps)[code.steps.len()].flatten() } else { code.holds(&[]).ok() };
     if let Some(on) = always {
         code.steps = vec![Op::Constant(on)];
@@ -267,7 +268,7 @@ pub fn answers(steps: &[Op]) -> Vec<Known> {
         let after = match *op {
             Op::Constant(on) => Some(Some(on)),
             Op::Flip => Some(answer.map(|on| !on)),
-            Op::Test(..) | Op::TestVariable(..) | Op::Stage(..) => Some(None),
+            Op::Test(..) | Op::TestVariable(..) | Op::Claim(_) | Op::Stage(..) => Some(None),
             Op::SkipIf(when, to) => {
                 if answer != Some(!when) {
                     known[to as usize] = either(known[to as usize], Some(Some(when)));
@@ -311,7 +312,7 @@ pub fn simplified(mut steps: Vec<Op>) -> Vec<Op> {
         };
         let keep = match op {
             Op::Constant(on) => wanted && answer != Some(on),
-            Op::TestVariable(..) | Op::Stage(..) | Op::Flip => wanted,
+            Op::TestVariable(..) | Op::Claim(_) | Op::Stage(..) | Op::Flip => wanted,
             Op::SkipIf(when, to) => answer != Some(!when) && to as usize > next,
             _ => true,
         };
@@ -320,7 +321,7 @@ pub fn simplified(mut steps: Vec<Op>) -> Vec<Op> {
         }
 
         match op {
-            Op::Constant(_) | Op::Test(..) | Op::TestVariable(..) | Op::Stage(..) => wanted = false,
+            Op::Constant(_) | Op::Test(..) | Op::TestVariable(..) | Op::Claim(_) | Op::Stage(..) => wanted = false,
             Op::SkipIf(..) | Op::Count(_) => wanted = true,
             _ => {}
         }

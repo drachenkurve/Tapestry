@@ -26,11 +26,15 @@ pub fn parse(source: &str, base: usize, tree: &mut Tree) -> Parsed {
     Parsed { items, keywords: parser.keywords, errors }
 }
 
+// Whether a word can never be a name: one of the words below, or `stage`, the current stage.
+pub fn is_reserved(word: &str) -> bool {
+    word == STAGE || RESERVED.contains(&word)
+}
+
 // The words that give a story its shape; none of them can be a name.
-// `stage` is reserved too, as the current stage, and `print` is a keyword only where its grammar fits.
-const RESERVED: [&str; 26] = [
-    "import", "export", "enum", "const", "clamp", "start", "ending", "assert", "checkpoint", "rule", "fallback", "optional", "limit", "total", "when", "if", "else", "foreach", "return",
-    "invariably", "possibly", "inevitably", "reaches", "fires", "true", "false",
+const RESERVED: [&str; 29] = [
+    "import", "export", "enum", "bool", "int", "const", "clamp", "start", "ending", "assert", "checkpoint", "rule", "fallback", "optional", "limit", "total", "when", "if", "else", "foreach", "return", "print",
+    "invariably", "possibly", "inevitably", "ends", "fires", "true", "false",
 ];
 
 const DECLARATION_WORDS: [&str; 11] = ["import", "enum", "bool", "int", "clamp", "const", "start", "stage", "ending", "assert", "checkpoint"];
@@ -57,7 +61,7 @@ const CLAIMS: [(&str, Function); 5] = [
     ("invariably", Function::Invariably),
     ("possibly", Function::Possibly),
     ("inevitably", Function::Inevitably),
-    ("reaches", Function::Reaches),
+    ("ends", Function::Ends),
     ("fires", Function::Fires),
 ];
 
@@ -74,10 +78,7 @@ const ASSIGNMENTS: [(&str, Option<Arithmetic>); 6] = [
 #[derive(Clone, Copy, PartialEq)]
 enum Claims {
     None,
-    // Inside `invariably` and `possibly`, about the state: `reaches`, `fires` and `inevitably`.
-    Ahead,
-    // Inside `inevitably`: a condition and no claim.
-    Plain,
+    // In an assert, and inside any claim there.
     All,
 }
 
@@ -140,7 +141,7 @@ enum Function {
     Invariably,
     Possibly,
     Inevitably,
-    Reaches,
+    Ends,
     Fires,
 }
 
@@ -154,7 +155,7 @@ enum Open {
     // The arguments of a name or of a function, which are the operands from this one on.
     Arguments { path: Path, brackets: Brackets, first: usize },
     // With the claims that could stand where it was written.
-    Call { function: Function, start: usize, first: usize, claims: Claims },
+    Call { function: Function, start: usize, first: usize },
 }
 
 // An operand that was read, and whether it is a row of `&&` or `||` that can still grow.
@@ -224,18 +225,9 @@ impl Parser<'_> {
     }
 
 
-    // A reserved word is always its keyword; `print` is one only where what follows fits its grammar, and a name elsewhere.
-    fn is_keyword(&self, word: &str) -> bool {
-        if !self.is_word_at(0, word) {
-            return false;
-        }
-
-        word != "print" || self.is_symbol_at(1, "(")
-    }
-
     // Records a hit for highlighting.
     fn eat_keyword(&mut self, word: &str) -> bool {
-        let hit = self.is_keyword(word);
+        let hit = self.is_word_at(0, word);
         if hit {
             self.keyword();
         }
@@ -267,7 +259,8 @@ impl Parser<'_> {
     // Whether a declaration starts here, or a rule: nothing in a block looks like either.
     fn starts_another(&self) -> bool {
         let declares = ["import", "export", "enum", "start", "stage", "ending", "assert", "checkpoint"].iter().any(|word| self.is_word_at(0, word));
-        let prefixed = (self.is_word_at(1, "rule") && ["fallback", "optional"].iter().any(|word| self.is_word_at(0, word))) || (self.is_word_at(0, "fallback") && self.is_word_at(1, "optional"));
+        let prefixed = (self.is_word_at(1, "rule") && ["fallback", "optional"].iter().any(|word| self.is_word_at(0, word)))
+            || (self.is_word_at(0, "fallback") && ["optional", "ending"].iter().any(|word| self.is_word_at(1, word)));
         self.is_name_at(1) && (declares || self.is_word_at(0, "rule") || prefixed)
     }
 
@@ -483,6 +476,12 @@ impl Parser<'_> {
             self.keyword();
         }
 
+        // `fallback ending name;`: the ending of the end states that no other ending matches.
+        let fallback = (self.is_word_at(0, "fallback") && self.is_word_at(1, "ending")).then(|| self.span());
+        if fallback.is_some() {
+            self.keyword();
+        }
+
         let word = if let TokenKind::Word(word) = self.peek() { word.clone() } else { String::new() };
         if let Some(span) = &specifier
             && ["import", "start", "assert", "checkpoint"].contains(&word.as_str())
@@ -491,9 +490,14 @@ impl Parser<'_> {
             self.errors.push(Diagnostic::error(format!("`{word}` cannot be exported"), span.clone(), "here").note("no other file can name it"));
         }
 
-        let kind = self.declaration(&word)?;
-        if let (Some(span), ItemKind::Placed(_)) = (&specifier, &kind) {
-            self.errors.push(Diagnostic::error("a placed ending cannot be exported", span.clone(), "here").note("it is exported where it is written"));
+        let mut kind = self.declaration(&word)?;
+        match (&mut kind, fallback) {
+            (ItemKind::Ending(_, Some(condition), ..), Some(_)) => {
+                let span = self.tree.expressions[*condition].span.clone();
+                self.errors.push(Diagnostic::error("a fallback ending takes no condition", span, "a condition").note("it matches where no other ending does"));
+            }
+            (ItemKind::Ending(.., is_fallback), Some(_)) => *is_fallback = true,
+            _ => {}
         }
 
         Ok(Item { exported: specifier.is_some(), kind })
@@ -525,11 +529,6 @@ impl Parser<'_> {
             }
             "enum" => {
                 let name = self.name()?;
-                // `clamp` and `const` are reserved, and were reported as such.
-                if ["bool", "int"].contains(&name.text.as_str()) {
-                    return Err(Diagnostic::error(format!("an enum cannot be called `{}`", name.text), name.span, "part of a type").note("`bool` and `int` stand where a type is written"));
-                }
-
                 self.expect_symbol("{")?;
                 let mut constants = vec![self.value_name()?];
                 while self.eat_symbol(",") && !self.is_symbol("}") {
@@ -587,14 +586,7 @@ impl Parser<'_> {
                 ItemKind::Stage(name, rules)
             }
             "ending" => {
-                let path = self.path()?;
-                if !path.around.is_empty() {
-                    let note = "an ending of another file is placed by its name alone; its condition and block stay where it is written";
-                    self.semicolon().map_err(|error| error.note(note))?;
-                    return Ok(ItemKind::Placed(path));
-                }
-
-                let name = path.name;
+                let name = self.name()?;
                 let condition = self.clause("when")?;
                 let statements = if self.is_symbol("{") {
                     self.block()?
@@ -602,7 +594,7 @@ impl Parser<'_> {
                     self.semicolon()?;
                     Vec::new()
                 };
-                ItemKind::Ending(name, condition, statements)
+                ItemKind::Ending(name, condition, statements, false)
             }
             "assert" => {
                 // `assert invariably(...)`: without this, the claim would be read as the name.
@@ -831,10 +823,10 @@ impl Parser<'_> {
     fn statement(&mut self, open: &mut Vec<(Block, Vec<usize>)>) -> Result<(), Diagnostic> {
         if let Some((block, statements)) = open.last_mut() {
             if !self.eat_symbol("}") {
-                if self.is_keyword("if") {
+                if self.is_word_at(0, "if") {
                     let condition = self.if_condition()?;
                     open.push((Block::Then(condition), Vec::new()));
-                } else if self.is_keyword("foreach") {
+                } else if self.is_word_at(0, "foreach") {
                     let parameter = self.binder()?;
                     self.expect_symbol("{")?;
                     open.push((Block::Foreach(parameter), Vec::new()));
@@ -856,7 +848,7 @@ impl Parser<'_> {
             let statement = match block {
                 Block::Foreach(parameter) => Statement::Foreach(parameter, inside),
                 Block::Then(condition) if self.eat_keyword("else") => {
-                    if self.is_keyword("if") {
+                    if self.is_word_at(0, "if") {
                         let next = self.if_condition()?;
                         open.push((Block::ElseIf(condition, inside), Vec::new()));
                         open.push((Block::Then(next), Vec::new()));
@@ -1073,9 +1065,8 @@ impl Parser<'_> {
                         let reference = Reference { path, arguments, brackets, span: span.clone() };
                         operands.push((self.add(ExpressionKind::Name(reference), span), false));
                     }
-                    Some(Open::Call { function, start, first, claims }) => {
+                    Some(Open::Call { function, start, first }) => {
                         self.expect_symbol(")")?;
-                        self.claims = claims;
                         let arguments: Vec<usize> = operands.drain(first..).map(|(argument, _)| argument).collect();
                         let span = start..self.previous_end();
                         let kind = self.call(function, &arguments, &span)?;
@@ -1113,16 +1104,14 @@ impl Parser<'_> {
 
                 self.keyword();
                 Some(Open::Fold(fold, self.fold_binder(word)?, span.start))
+            } else if self.claims == Claims::All && self.is_word_at(0, "ends") && !self.is_symbol_at(1, "(") {
+                // `ends` alone: the play has ended here, in any ending.
+                self.keyword();
+                operands.push((self.add(ExpressionKind::Ends(None), span), false));
+                return Ok(());
             } else if let Some(function) = self.built_in()? {
                 self.expect_symbol("(")?;
-                let claims = self.claims;
-                if matches!(function, Function::Invariably | Function::Possibly) {
-                    self.claims = Claims::Ahead;
-                } else if function == Function::Inevitably {
-                    self.claims = Claims::Plain;
-                }
-
-                Some(Open::Call { function, start: span.start, first: operands.len(), claims })
+                Some(Open::Call { function, start: span.start, first: operands.len() })
             } else {
                 None
             };
@@ -1137,13 +1126,11 @@ impl Parser<'_> {
             }
 
             if let Some((word, function)) = CLAIMS.into_iter().find(|(word, _)| self.is_word_at(0, word)) {
-                let message = match (self.claims, function) {
-                    (Claims::Ahead, _) => format!("`{word}` cannot stand inside another claim"),
-                    (Claims::Plain, _) => format!("`{word}` cannot stand inside `inevitably`"),
-                    (Claims::None, Function::Reaches | Function::Fires) => format!("`{word}` stands only in an `assert`"),
+                let message = match function {
+                    Function::Ends | Function::Fires => format!("`{word}` stands only in an `assert`"),
                     _ => format!("`{word}` stands only in an `assert`, around a condition"),
                 };
-                return Err(Diagnostic::error(message, span, "a claim").note("for example `assert escape_stays_open invariably(reaches(escape));`"));
+                return Err(Diagnostic::error(message, span, "a claim").note("for example `assert escape_stays_open invariably(possibly(ends(escape)));`"));
             }
 
             if [STAGE, "true", "false"].iter().any(|word| self.is_word_at(0, word)) {
@@ -1189,12 +1176,8 @@ impl Parser<'_> {
             return Err(self.unexpected(&names.join(", ")).note("these are the functions of `math`"));
         }
 
-        let stands = |claims: Claims, function: Function| match claims {
-            Claims::None | Claims::Plain => false,
-            Claims::Ahead => matches!(function, Function::Reaches | Function::Fires | Function::Inevitably),
-            Claims::All => true,
-        };
-        Ok(CLAIMS.into_iter().find(|(word, function)| stands(self.claims, *function) && self.eat_keyword(word)).map(|(_, function)| function))
+        let stands = self.claims == Claims::All;
+        Ok(CLAIMS.into_iter().find(|(word, _)| stands && self.eat_keyword(word)).map(|(_, function)| function))
     }
 
     // A built-in function with its arguments.
@@ -1221,23 +1204,31 @@ impl Parser<'_> {
         }
 
         let wrong = |note: &str| Err(Diagnostic::error(format!("this function takes {takes} argument(s), got {}", arguments.len()), span.clone(), "wrong number of arguments").note(note));
+        let word = MATH_FUNCTIONS.iter().find(|(_, known)| *known == function).map_or("", |(word, _)| *word);
         let argument = match (function, arguments) {
             (Function::Min, &[a, b]) => return Ok(ExpressionKind::Arithmetic(Arithmetic::Min, a, b)),
             (Function::Max, &[a, b]) => return Ok(ExpressionKind::Arithmetic(Arithmetic::Max, a, b)),
             (Function::Clamp, &[value, low, high]) => return Ok(ExpressionKind::Clamp(Bounded::Clamp, [value, low, high])),
-            (Function::Min | Function::Max, _) => return wrong("write `math.min(a, b)`; for one value per constant, write `fold.min(T x, a[x])`"),
+            (Function::Min | Function::Max, _) => return wrong(&format!("write `math.{word}(a, b)`; for one value per constant, write `fold.{word}(T x, a[x])`")),
             (Function::Clamp, _) => return wrong("write `math.clamp(value, low, high)`"),
             (Function::Wrap, _) => return wrong("write `math.wrap(value, low, high)`"),
-            (Function::DivideUp | Function::DivideDown | Function::DivideNearest, _) => return wrong("write `math.divide_and_round_up(a, b)`"),
+            (Function::DivideUp | Function::DivideDown | Function::DivideNearest, _) => return wrong(&format!("write `math.{word}(a, b)`")),
             (Function::Abs | Function::Sign, _) => return wrong("it takes one number"),
-            (_, &[argument]) => argument,
+            (Function::Fires, &[rule, condition]) => (rule, Some(condition)),
+            (Function::Fires, &[rule]) => (rule, None),
+            (Function::Fires, _) => {
+                let error = Diagnostic::error(format!("`fires` takes 1 or 2 arguments, got {}", arguments.len()), span.clone(), "wrong number of arguments");
+                return Err(error.note("write `fires(rule)`, or `fires(rule, claim)` for where its firing leads"));
+            }
+            (_, &[argument]) => (argument, None),
             _ => return wrong("it takes one condition or one name"),
         };
+        let (argument, then) = argument;
 
         let inside = &self.tree.expressions[argument];
         if let ExpressionKind::Name(Reference { arguments, brackets, .. }) = &inside.kind {
             let wrong = match (function, brackets) {
-                (Function::Reaches, Brackets::Round | Brackets::Square) => Some(("an ending takes no arguments", "drop the brackets")),
+                (Function::Ends, Brackets::Round | Brackets::Square) => Some(("an ending takes no arguments", "drop the brackets")),
                 (Function::Fires, Brackets::Round) => Some(("a rule is not called: one instance of it is written with `[ ]`", "not `( )`")),
                 (Function::Fires, Brackets::Square) if arguments.is_empty() => Some(("empty `[ ]`", "drop the `[ ]`")),
                 _ => None,
@@ -1251,10 +1242,10 @@ impl Parser<'_> {
             (Function::Invariably, _) => ExpressionKind::Invariably(argument),
             (Function::Possibly, _) => ExpressionKind::Possibly(argument),
             (Function::Inevitably, _) => ExpressionKind::Inevitably(argument),
-            (Function::Reaches, ExpressionKind::Name(reference)) => ExpressionKind::Reaches(reference.clone()),
-            (Function::Fires, ExpressionKind::Name(reference)) => ExpressionKind::Fires(reference.clone()),
+            (Function::Ends, ExpressionKind::Name(reference)) => ExpressionKind::Ends(Some(reference.clone())),
+            (Function::Fires, ExpressionKind::Name(reference)) => ExpressionKind::Fires(reference.clone(), then),
             _ => {
-                let wanted = if function == Function::Reaches { "an ending" } else { "a rule" };
+                let wanted = if function == Function::Ends { "an ending" } else { "a rule" };
                 return Err(Diagnostic::error(format!("expected the name of {wanted}"), inside.span.clone(), "not a name"));
             }
         })

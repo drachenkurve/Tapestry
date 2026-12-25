@@ -9,6 +9,8 @@ use crate::parse;
 // One file: its name is the name of the module.
 pub struct Module {
     pub name: String,
+    // The path an `import` names it by, as `common.state`; for the checked file, its name.
+    pub path: String,
     // Where its text starts in the shared offset space.
     pub base: usize,
     pub items: Vec<Item>,
@@ -105,6 +107,7 @@ pub fn load(root: &Path, map: &mut SourceMap, files: &dyn Files) -> Result<Loade
                 None
             };
 
+            let dotted = uses.as_ref().map(|(_, import)| import.around.iter().chain([&import.name]).map(|name| name.text.as_str()).collect::<Vec<_>>().join("."));
             if let Some((user, import)) = uses {
                 let uses = &mut loaded.modules[user].uses;
                 if !uses.iter().any(|(_, known)| *known == module) {
@@ -124,7 +127,8 @@ pub fn load(root: &Path, map: &mut SourceMap, files: &dyn Files) -> Result<Loade
                 loaded.errors.extend(built_in.iter().map(named));
                 let used: Vec<(syntax::Path, PathBuf)> = own.into_iter().map(|import| (import.clone(), folder.join(file_of(import)))).collect();
                 let name = path.file_stem().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
-                loaded.modules.push(Module { name, base, items, uses: Vec::new() });
+                let path = dotted.unwrap_or_else(|| name.clone());
+                loaded.modules.push(Module { name, path, base, items, uses: Vec::new() });
                 open.push((module, used.into_iter()));
             }
         }

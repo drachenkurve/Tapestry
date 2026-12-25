@@ -172,9 +172,10 @@ pub enum ExpressionKind {
     Possibly(usize),
     // Every play from the state comes to a state where the condition holds.
     Inevitably(usize),
-    // Some play ends in this ending, or fires this rule.
-    Reaches(Reference),
-    Fires(Reference),
+    // The play has ended here, in this ending or in any.
+    Ends(Option<Reference>),
+    // The rule can fire here; with a condition, some firing of it here leads to a state where the condition holds.
+    Fires(Reference, Option<usize>),
 }
 
 impl Tree {
@@ -317,10 +318,8 @@ pub enum ItemKind {
     Function(FunctionDeclaration),
     Start(Path),
     Stage(Name, Vec<Rule>),
-    // With its condition, and the block that prints when a play ends in it.
-    Ending(Name, Option<usize>, Vec<usize>),
-    // `ending module.name;`: an ending of another file, put at this place of the order.
-    Placed(Path),
+    // With its condition, the block that prints when a play ends in it, and whether it is the `fallback ending`.
+    Ending(Name, Option<usize>, Vec<usize>, bool),
     Assert(Name, usize),
     Checkpoint(Name, Vec<usize>),
 }

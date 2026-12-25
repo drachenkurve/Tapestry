@@ -139,6 +139,12 @@ impl Stored {
         values.extend(self.fields.iter().map(|f| f.value(packed)));
     }
 
+    // The same into the front of a row at least as long, leaving what comes after as it was.
+    pub fn read_front(&self, at: usize, values: &mut [i64]) {
+        let packed = self.packed_at(at);
+        values.iter_mut().zip(&self.fields).for_each(|(value, field)| *value = field.value(packed));
+    }
+
     // A row as it is stored.
     pub fn pack(&self, values: &[i64], packed: &mut Vec<u32>) {
         packed.clear();
@@ -351,8 +357,13 @@ impl States {
         self.stored.read(at, state);
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = State> {
-        (0..self.len()).map(|at| self.get(at))
+    pub fn read_front(&self, at: usize, state: &mut [i64]) {
+        self.stored.read_front(at, state);
+    }
+
+    // The values of a state: the stage and the variables.
+    pub fn width(&self) -> usize {
+        self.stored.fields.len()
     }
 
     // `state` as it is stored, for `find` and `add`.

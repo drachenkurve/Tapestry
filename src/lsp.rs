@@ -22,12 +22,12 @@ use crate::memory;
 use crate::model::Model;
 use crate::names::{Symbol, SymbolKind};
 use crate::search;
-use crate::syntax::{STAGE, Span};
+use crate::syntax::Span;
 
 pub const KEYWORDS: [&str; 32] = [
     "import", "export", "enum", "bool", "int", "const", "start", "stage", "rule", "fallback", "optional", "limit", "total", "when", "clamp", "ending", "assert",
     "checkpoint", "math", "fold", "if", "else", "foreach", "print", "return", "true", "false", "invariably", "possibly", "inevitably",
-    "reaches", "fires",
+    "ends", "fires",
 ];
 
 const TOKEN_TYPES: [&str; 12] = ["keyword", "type", "enumMember", "variable", "property", "function", "namespace", "method", "event", "macro", "class", "parameter"];
@@ -929,7 +929,7 @@ impl Server {
     #[allow(clippy::mutable_key_type)]
     fn rename(&self, request: &lsp::RenameParams) -> Result<lsp::WorkspaceEdit, String> {
         let single_word = matches!(lexer::tokenize(&request.new_name, 0).0.as_slice(), [word, end] if word.kind == TokenKind::Word(request.new_name.clone()) && end.kind == TokenKind::End);
-        if !single_word || request.new_name == STAGE {
+        if !single_word || crate::parse::is_reserved(&request.new_name) {
             return Err(format!("`{}` is not a valid name", request.new_name));
         }
 

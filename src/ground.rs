@@ -6,7 +6,7 @@ use crate::diagnostic::Diagnostic;
 use crate::index::Index;
 use crate::lexer::{INT, INT_NOTE};
 use crate::load::Loaded;
-use crate::model::{Assert, Change, Check, Checkpoint, Code, Ending, Goal, Model, Op, Part, Places, Reason, Rule, Schema, Stage, State, ValueKind, Variable, bound, combine, run};
+use crate::model::{Assert, Change, Check, Checkpoint, Code, Ending, Fired, Pick, Claim, Model, Op, Part, Places, Reason, Rule, Schema, Stage, State, ValueKind, Variable, bound, combine, run};
 use crate::names::{Names, Space, SymbolKind, duplicate};
 use crate::syntax::{
     Arithmetic, Bounded, Brackets, ConstDeclaration, Entry, ExpressionKind, Fold, FunctionDeclaration, Item, ItemKind, Name, Operator, Parameter, Path, Piece, Reference, Rule as WrittenRule, Span,
@@ -28,8 +28,6 @@ struct Assertions {
     asserts: Vec<Assert>,
     invariably: Vec<Code>,
     possibly: Vec<Code>,
-    // The rule instances that `fires` names.
-    watched: Vec<usize>,
 }
 
 // Parameters and local consts, shared by every part inside them.
@@ -41,6 +39,73 @@ struct Binding<'a> {
     name: &'a str,
     bound: Bound<'a>,
     around: Bindings<'a>,
+    // How many bindings the chain has, this one included.
+    depth: u32,
+    // At every `INDEXED`th binding, every name of the chain up to here and what it stands for.
+    index: Option<Rc<Trie<'a>>>,
+}
+
+// A binding is found by walking at most this many bindings, then the index of the last one.
+const INDEXED: u32 = 32;
+// The levels of an index, each choosing one of 16 by four bits of the hash of a name.
+const TRIE_LEVELS: u32 = 4;
+
+// A map from names to what they stand for, of which adding a name copies only the nodes on its path.
+#[derive(Clone, Default)]
+struct Trie<'a> {
+    below: [Option<Rc<Trie<'a>>>; 16],
+    // At the last level: the names whose hashes lead here.
+    names: Vec<(&'a str, Bound<'a>)>,
+}
+
+impl<'a> Trie<'a> {
+    fn hash(name: &str) -> u64 {
+        use std::hash::Hasher;
+        let mut hasher = crate::store::FxHasher::default();
+        hasher.write(name.as_bytes());
+        hasher.finish()
+    }
+
+    fn slot(hash: u64, level: u32) -> usize {
+        ((hash >> (60 - 4 * level)) & 15) as usize
+    }
+
+    // A new root with the name standing for this, over what `root` holds.
+    fn with(root: Option<&Rc<Trie<'a>>>, name: &'a str, bound: Bound<'a>) -> Rc<Trie<'a>> {
+        let hash = Self::hash(name);
+        let mut path: Vec<Trie<'a>> = Vec::with_capacity(TRIE_LEVELS as usize);
+        let mut at = root.cloned();
+        for level in 0..TRIE_LEVELS {
+            let node = at.as_deref().cloned().unwrap_or_default();
+            at = node.below[Self::slot(hash, level)].clone();
+            path.push(node);
+        }
+
+        let mut last = at.as_deref().cloned().unwrap_or_default();
+        match last.names.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, known)) => *known = bound,
+            None => last.names.push((name, bound)),
+        }
+
+        let mut built = Rc::new(last);
+        for level in (0..TRIE_LEVELS).rev() {
+            let mut node = path.pop().unwrap_or_default();
+            node.below[Self::slot(hash, level)] = Some(built);
+            built = Rc::new(node);
+        }
+
+        built
+    }
+
+    fn get(&self, name: &str) -> Option<&Bound<'a>> {
+        let hash = Self::hash(name);
+        let mut at = self;
+        for level in 0..TRIE_LEVELS {
+            at = at.below[Self::slot(hash, level)].as_deref()?;
+        }
+
+        at.names.iter().find(|(known, _)| *known == name).map(|(_, bound)| bound)
+    }
 }
 
 // What a parameter or a local const stands for.
@@ -53,8 +118,8 @@ enum Bound<'a> {
     Local(usize, ValueKind, bool),
     // A value of this type that only a call gives.
     Unknown(ValueKind),
-    // A value of a function that can change, in a place of the steps.
-    Kept(u32, ValueKind),
+    // A value of a function in a place of the steps, and whether statements may change it.
+    Kept(u32, ValueKind, bool),
 }
 
 impl<'a> Bindings<'a> {
@@ -67,7 +132,23 @@ impl<'a> Bindings<'a> {
     }
 
     fn with(self, name: &'a str, bound: Bound<'a>) -> Self {
-        Bindings(Some(Rc::new(Binding { name, bound, around: self })))
+        let depth = self.0.as_ref().map_or(0, |binding| binding.depth) + 1;
+        // The index of the nearest binding below that has one, with the names since then added, this one last.
+        let index = depth.is_multiple_of(INDEXED).then(|| {
+            let mut since = vec![(name, bound.clone())];
+            let mut root = None;
+            for binding in self.iter() {
+                if let Some(index) = &binding.index {
+                    root = Some(index.clone());
+                    break;
+                }
+
+                since.push((binding.name, binding.bound.clone()));
+            }
+
+            since.into_iter().rev().fold(root, |root, (name, bound)| Some(Trie::with(root.as_ref(), name, bound))).unwrap_or_default()
+        });
+        Bindings(Some(Rc::new(Binding { name, bound, around: self, depth, index })))
     }
 
     fn iter(&self) -> impl Iterator<Item = &Binding<'a>> {
@@ -75,7 +156,17 @@ impl<'a> Bindings<'a> {
     }
 
     fn get(&self, name: &str) -> Option<&Bound<'a>> {
-        self.iter().find(|binding| binding.name == name).map(|binding| &binding.bound)
+        for binding in self.iter() {
+            if binding.name == name {
+                return Some(&binding.bound);
+            }
+
+            if let Some(index) = &binding.index {
+                return index.get(name);
+            }
+        }
+
+        None
     }
 }
 
@@ -197,6 +288,8 @@ enum Task<'a> {
     // Makes one number of the last two that were begun, or of the last three.
     // The flag says that a mistake with constants is certain, whatever the parameters are.
     Combine(Arithmetic, &'a Span, bool),
+    // Keeps the number worked out since the last `Begin` in a place of the steps; where it may not fit in 64 bits, this is where it fails.
+    Store(u32, &'a Span),
     Clamp(Bounded, &'a Span, bool),
     // The number between these two is compared with 0.
     Open,
@@ -214,6 +307,12 @@ enum Task<'a> {
     Block(&'a [usize], Bindings<'a>, ValueKind, usize, bool),
     // The end of a const's value in a function: it is only kept here if it can fail.
     Attempt,
+    // A value that follows the state, and can fail if so, for judging what reads it.
+    Opaque(bool, &'a Span),
+    // Starts the steps of the condition of a claim, on top of those it is read in.
+    ClaimOpen,
+    // Ends them, and reads the claim in the steps below: what kind it is, and where it is written.
+    ClaimClose(Shape, &'a Span),
     // The end of a const or a function, with whether it gives a bool and the constants it was called with.
     Leave(usize, bool, Option<Vec<usize>>),
 }
@@ -299,11 +398,12 @@ struct Grounder<'a> {
     bytes: usize,
     room: usize,
     stop: &'a AtomicBool,
-    // The place of each ending, by its symbol, and what conditions in asserts ask to be still ahead.
+    // The place of each ending, by its symbol, and the claims inside conditions in asserts.
     ending_index: HashMap<usize, usize>,
-    ahead: Vec<Goal>,
+    claims: Interned<Claim>,
     // The conditions that `inevitably` names, each once.
-    inevitable: Vec<Code>,
+    nested: Interned<Code>,
+    picks: Vec<Pick>,
     // Set once there is no more room; from then on nothing more is grounded, and this is the one error reported.
     too_large: Option<Diagnostic>,
     // Arguments of an enum whose steps can fail.
@@ -321,6 +421,10 @@ struct Grounder<'a> {
     asked: Vec<(usize, ValueKind, Bindings<'a>)>,
     // What each enum argument came out as, by the argument, its type and the shape of its bindings, with the errors to say again each time it is used.
     worked: HashMap<(usize, ValueKind, usize), (Code, Vec<Diagnostic>)>,
+    // The enum arguments that follow the state, by expression and the shape of their bindings, with whether they can fail.
+    follows: HashMap<(usize, usize), bool>,
+    // While an argument is compiled only to judge it, one inside it that is judged already stands for itself and is not unfolded.
+    judging: bool,
     // The shape of each bindings by its address, kept alive with it: the same number for the same contents.
     shapes: HashMap<usize, (usize, Bindings<'a>)>,
     shape_numbers: HashMap<(&'a str, BoundShape, usize), usize>,
@@ -371,8 +475,9 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
         room,
         stop,
         ending_index: HashMap::new(),
-        ahead: Vec::new(),
-        inevitable: Vec::new(),
+        claims: Interned::default(),
+        nested: Interned::default(),
+        picks: Vec::new(),
         too_large: None,
         failing: HashSet::new(),
         found: None,
@@ -381,6 +486,8 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
         kept: 0,
         asked: Vec::new(),
         worked: HashMap::new(),
+        follows: HashMap::new(),
+        judging: false,
         shapes: HashMap::new(),
         shape_numbers: HashMap::new(),
         settled: Vec::new(),
@@ -438,7 +545,7 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
 
     let schemas = g.declare_schemas(loaded);
     g.check_definitions(loaded);
-    let mut rules = g.ground_rules();
+    let rules = g.ground_rules();
     let endings = g.endings(loaded);
     let mut assertions = Assertions::default();
     for item in loaded.items() {
@@ -449,10 +556,6 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
             let checks = g.checks(*claim, &mut assertions);
             assertions.asserts.push(Assert { name: names.label(symbol), span: name.span.clone(), checks });
         }
-    }
-
-    for (place, &rule) in assertions.watched.iter().enumerate() {
-        rules[rule].watched = Some(place);
     }
 
     let mut checkpoint_changes = Vec::new();
@@ -497,9 +600,9 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
         asserts: assertions.asserts,
         invariably: assertions.invariably,
         possibly: assertions.possibly,
-        ahead: g.ahead,
-        inevitable: g.inevitable,
-        watched: assertions.watched,
+        claims: g.claims.items,
+        nested: g.nested.items,
+        picks: g.picks,
         checkpoints: vec![Checkpoint { name: "start".to_string(), state: state.clone(), printed: Vec::new() }],
     };
 
@@ -836,7 +939,7 @@ impl<'a> Grounder<'a> {
         let named = self.name_of(argument).filter(|name| name.brackets == Brackets::None && !name.is_stage());
         let constant = match named.map(|name| (&name.path, name.path.alone().and_then(|alone| bindings.get(alone)))) {
             Some((_, Some(Bound::Constant(constant)))) => Some(*constant),
-            Some((path, None)) => match self.names.look(path, &[Space::Constant, Space::Value]) {
+            Some((path, None)) => match self.names.look(path, &[Space::Value, Space::Constant]) {
                 Ok(Some(symbol)) if self.names.symbols[symbol].kind == SymbolKind::Constant => self.constant_index.get(&symbol).copied(),
                 _ => None,
             },
@@ -869,7 +972,9 @@ impl<'a> Grounder<'a> {
             self.failing.insert(argument);
         }
 
-        if code.places.is_some() || code.steps.iter().any(|op| matches!(op, Op::Add(..) | Op::TestVariable(..) | Op::Stage(..))) {
+        if code.places.is_some() || code.steps.iter().any(|op| matches!(op, Op::Add(..) | Op::TestVariable(..) | Op::Claim(_) | Op::Stage(..) | Op::Load(..))) {
+            let shape = self.shape(bindings);
+            self.follows.insert((argument, shape), code.places.is_some());
             return Some(Chosen::Follows(argument));
         }
 
@@ -898,7 +1003,9 @@ impl<'a> Grounder<'a> {
         }
 
         let errors = self.errors.len();
+        let judging = std::mem::replace(&mut self.judging, true);
         let code = self.value(argument, wanted, bindings);
+        self.judging = judging;
         self.worked.insert(key, (code.clone(), self.errors[errors..].to_vec()));
         Some(code)
     }
@@ -938,7 +1045,7 @@ impl<'a> Grounder<'a> {
                 Bound::Written(expression, kind, _) => (1, expression, Some(kind), within),
                 Bound::Local(place, kind, _) => (2, place, Some(kind), 0),
                 Bound::Unknown(kind) => (3, 0, Some(kind), 0),
-                Bound::Kept(place, kind) => (4, place as usize, Some(kind), 0),
+                Bound::Kept(place, kind, _) => (4, place as usize, Some(kind), 0),
             };
             let next = self.shape_numbers.len() + 1;
             let n = *self.shape_numbers.entry((node.name, bound, around)).or_insert(next);
@@ -1065,6 +1172,35 @@ impl<'a> Grounder<'a> {
         found
     }
 
+    // An argument that cannot fail and calls nothing, so working it out where it is read gives the same and costs little:
+    // names, numbers, indexes, sums, comparisons and `!`, `&&`, `||` of them.
+    fn plain(&self, expression: usize) -> bool {
+        let mut left = vec![expression];
+        while let Some(at) = left.pop() {
+            match &self.tree.expressions[at].kind {
+                ExpressionKind::Integer(_) => {}
+                ExpressionKind::Name(reference) if reference.brackets != Brackets::Round => left.extend(&reference.arguments),
+                ExpressionKind::Negate(inner) | ExpressionKind::Not(inner) => left.push(*inner),
+                ExpressionKind::Arithmetic(Arithmetic::Add | Arithmetic::Subtract | Arithmetic::Min | Arithmetic::Max, a, b) | ExpressionKind::Compare(_, a, b) => left.extend([*a, *b]),
+                ExpressionKind::And(parts) | ExpressionKind::Or(parts) => left.extend(parts),
+                _ => return false,
+            }
+        }
+
+        true
+    }
+
+    // What a name bound in a block is, for a message.
+    fn bound_kind(&self, bound: &Bound<'a>) -> &'static str {
+        match bound {
+            Bound::Local(.., true) | Bound::Kept(.., true) => "value of its block",
+            Bound::Local(..) | Bound::Kept(..) => "const",
+            // A const of a function before any value of it changes is written where it is read, as an argument is.
+            Bound::Written(body, ..) if self.tree.statements.iter().any(|statement| matches!(statement, Statement::Local(declaration) if declaration.body == *body)) => "const",
+            _ => "parameter",
+        }
+    }
+
     fn find_now(&mut self, reference: &'a Reference, bindings: &Bindings<'a>) -> Option<Found<'a>> {
         let (path, span) = (&reference.path, &reference.span);
         if reference.is_stage() {
@@ -1075,7 +1211,7 @@ impl<'a> Grounder<'a> {
         let n = path.name.text.as_str();
         if let Some(bound) = path.alone().and_then(|name| bindings.get(name)) {
             if reference.brackets != Brackets::None {
-                let what = if let Bound::Local(..) = bound { "const" } else { "parameter" };
+                let what = self.bound_kind(bound);
                 self.errors.push(Diagnostic::error(format!("`{n}` is a {what} and takes no arguments"), span.clone(), "here"));
                 return None;
             }
@@ -1088,7 +1224,7 @@ impl<'a> Grounder<'a> {
                 Bound::Written(value, kind, around) => Found::Written(*value, *kind, around.clone()),
                 Bound::Local(place, kind, _) => Found::Variable(*place, *kind),
                 Bound::Unknown(kind) => Found::Unknown(*kind),
-                Bound::Kept(place, kind) => Found::Kept(*place, *kind),
+                Bound::Kept(place, kind, _) => Found::Kept(*place, *kind),
             });
         }
 
@@ -1265,6 +1401,10 @@ impl<'a> Grounder<'a> {
 
     // The bindings with the parameter bound, once per constant of its enum; none when that is too many.
     fn each(&mut self, parameter: &'a Parameter, bindings: &Bindings<'a>) -> Vec<Bindings<'a>> {
+        if bindings.get(&parameter.name.text).is_some() {
+            self.errors.push(duplicate("name", &parameter.name));
+        }
+
         let Some(&[enumeration]) = self.enum_types(std::slice::from_ref(parameter)).as_deref() else {
             return Vec::new();
         };
@@ -1353,7 +1493,7 @@ impl<'a> Grounder<'a> {
 
                     gives
                 }
-                ExpressionKind::Invariably(_) | ExpressionKind::Possibly(_) | ExpressionKind::Inevitably(_) | ExpressionKind::Reaches(_) | ExpressionKind::Fires(_) => ValueKind::Bool,
+                ExpressionKind::Invariably(_) | ExpressionKind::Possibly(_) | ExpressionKind::Inevitably(_) | ExpressionKind::Ends(_) | ExpressionKind::Fires(..) => ValueKind::Bool,
             };
 
             if let Some(wanted) = wanted
@@ -1433,7 +1573,10 @@ impl<'a> Grounder<'a> {
                 break code;
             }
 
+            // What is worked out for the arguments only decides how they are written, so its places are given back for the next round.
+            let kept = self.kept;
             self.work_asked();
+            self.kept = kept;
         };
 
         self.depth = 0;
@@ -1447,7 +1590,7 @@ impl<'a> Grounder<'a> {
     // One try: None, with what it did taken back, if it asked for enum arguments that are not worked out yet.
     fn code_round(&mut self, whole: &Span, tasks: Vec<Task<'a>>) -> Option<Code> {
         let (errors, bytes, settled, remembered) = (self.errors.len(), self.bytes, self.settled.len(), self.remembered.len());
-        let (ahead, inevitable) = (self.ahead.len(), self.inevitable.len());
+        let (claims, nested, kept) = (self.claims.len(), self.nested.len(), self.kept);
         let code = self.code_once(whole, tasks);
         if self.asked.is_empty() {
             return Some(code);
@@ -1456,8 +1599,10 @@ impl<'a> Grounder<'a> {
         // What it found came with errors that are taken back, so none of it is kept.
         self.errors.truncate(errors);
         self.bytes = bytes;
-        self.ahead.truncate(ahead);
-        self.inevitable.truncate(inevitable);
+        self.claims.truncate(claims);
+        self.nested.truncate(nested);
+        // The values of functions get the same places again, so what was worked out for them is found again.
+        self.kept = kept;
         for key in self.settled.drain(settled..) {
             self.constant_values.remove(&key);
         }
@@ -1472,6 +1617,7 @@ impl<'a> Grounder<'a> {
     }
 
     // Works out the enum arguments asked for, each after those it asks for in turn, from a list and not by calls.
+
     fn work_asked(&mut self) {
         let mut left: Vec<(usize, ValueKind, Bindings<'a>)> = std::mem::take(&mut self.asked).into_iter().rev().collect();
         while let Some((argument, wanted, bindings)) = left.pop() {
@@ -1481,7 +1627,11 @@ impl<'a> Grounder<'a> {
             }
 
             let errors = self.errors.len();
-            match self.code_round(self.span(argument), value_tasks(argument, wanted, &bindings)) {
+            // Only judged here, so the arguments inside that are judged already are not unfolded again.
+            let judging = std::mem::replace(&mut self.judging, true);
+            let round = self.code_round(self.span(argument), value_tasks(argument, wanted, &bindings));
+            self.judging = judging;
+            match round {
                 Some(code) => {
                     let said = self.errors.split_off(errors);
                     self.worked.insert(key, (code, said));
@@ -1496,13 +1646,19 @@ impl<'a> Grounder<'a> {
     }
 
     fn code_once(&mut self, whole: &Span, first: Vec<Task<'a>>) -> Code {
+        // Only the variables added since are looked at; the steps that held it last are done with it, so it is not copied either.
         if self.binary.len() != self.variables.len() {
-            self.binary = Rc::new(self.variables.iter().map(|v| v.min >= 0 && v.max <= 1).collect());
+            let known = self.binary.len().min(self.variables.len());
+            let binary = Rc::make_mut(&mut self.binary);
+            binary.truncate(known);
+            binary.extend(self.variables[known..].iter().map(|v| v.min >= 0 && v.max <= 1));
         }
 
         let mut out = Steps { binary: self.binary.clone(), ..Steps::default() };
         // The skips that wait for each landing place.
         let mut skips: Vec<Vec<usize>> = Vec::new();
+        // The steps and skips below the condition of each claim being compiled.
+        let mut below: Vec<(Steps, Vec<Vec<usize>>)> = Vec::new();
         let mut inside = first;
         let mut left: Vec<Task> = Vec::new();
         loop {
@@ -1534,6 +1690,7 @@ impl<'a> Grounder<'a> {
                 Task::Emit(op) => out.emit(op),
                 Task::Begin => out.begin(),
                 Task::Join(times) => out.join(times),
+                Task::Store(place, span) => out.store(place, span, &|steps| self.largest(steps).is_some()),
                 Task::Combine(arithmetic, span, certain) => {
                     let mistake = out.combine(arithmetic, span, &|steps| self.largest(steps).is_some());
                     self.certain(mistake, span, certain);
@@ -1568,6 +1725,36 @@ impl<'a> Grounder<'a> {
                 }
                 Task::Block(statements, bindings, kind, end, last) => self.block_tasks(statements, bindings, (kind, end, last), &mut skips, &mut inside),
                 Task::Attempt => out.attempt(),
+                Task::Opaque(fails, span) => {
+                    if fails {
+                        out.places.push((out.steps.len(), span.clone()));
+                    }
+
+                    out.steps.push(Op::Load(1, OPAQUE));
+                }
+                Task::ClaimOpen => {
+                    let fresh = Steps { binary: self.binary.clone(), ..Steps::default() };
+                    below.push((std::mem::replace(&mut out, fresh), std::mem::take(&mut skips)));
+                }
+                Task::ClaimClose(shape, span) => {
+                    let Some((outer, outer_skips)) = below.pop() else {
+                        continue;
+                    };
+
+                    let code = self.finish(std::mem::replace(&mut out, outer), span);
+                    skips = outer_skips;
+                    let condition = self.nested.place(code);
+                    let claim = match shape {
+                        Shape::Invariably => Claim::Invariably(condition),
+                        Shape::Possibly => Claim::Possibly(condition),
+                        Shape::Inevitably => Claim::Inevitably(condition),
+                        Shape::FiresThen(fired) => Claim::FiresThen(fired, condition),
+                    };
+                    // Reading it can fail where its condition failed, and that is reported where the claim is written.
+                    let place = self.variables.len() + self.claims.place(claim);
+                    out.places.push((out.steps.len(), span.clone()));
+                    out.steps.push(Op::Claim(place as u32));
+                }
                 Task::Leave(symbol, is_bool, arguments) => {
                     if let Some(value) = out.settle(is_bool)
                         && let Some(arguments) = arguments
@@ -1579,6 +1766,11 @@ impl<'a> Grounder<'a> {
             }
         }
 
+        self.finish(out, whole)
+    }
+
+    // The code of finished steps, with where it is written if working it out can fail.
+    fn finish(&self, out: Steps, whole: &Span) -> Code {
         let Steps { mut steps, places, .. } = out;
         steps.shrink_to_fit();
         let fails = self.largest(&steps).is_none();
@@ -1602,19 +1794,16 @@ impl<'a> Grounder<'a> {
         let (mut number, mut saved): (u128, Vec<u128>) = (0, Vec::new());
         // What a skip can bring to the step it goes to.
         let mut landing: HashMap<usize, u128> = HashMap::new();
-        let mut kept: Vec<u128> = Vec::new();
+        // By place: the places of a part of the steps can be far apart, so no row up to the highest one is made.
+        let mut kept: HashMap<u32, u128> = HashMap::new();
         for (at, op) in steps.iter().enumerate() {
             number = number.max(landing.remove(&at).unwrap_or(0));
             match op {
                 Op::Store(place) => {
-                    let place = *place as usize;
-                    if kept.len() <= place {
-                        kept.resize(place + 1, 0);
-                    }
-
-                    kept[place] = kept[place].max(std::mem::take(&mut number));
+                    let largest = kept.entry(*place).or_default();
+                    *largest = (*largest).max(std::mem::take(&mut number));
                 }
-                Op::Load(times, place) => number = number.saturating_add(size(*times).saturating_mul(kept.get(*place as usize).copied().unwrap_or(0))),
+                Op::Load(times, place) => number = number.saturating_add(size(*times).saturating_mul(kept.get(place).copied().unwrap_or(0))),
                 Op::Add(times, variable) => number = number.saturating_add(size(*times).saturating_mul(bound(*variable))),
                 Op::AddConstant(n) => number = number.saturating_add(size(*n)),
                 Op::Test(..) => number = 0,
@@ -1649,6 +1838,8 @@ impl<'a> Grounder<'a> {
                         number = 0;
                     }
                 }
+                // Reading a claim fails where its condition failed.
+                Op::Claim(_) => return None,
                 Op::TestVariable(..) | Op::Stage(..) | Op::Constant(_) | Op::Flip => {}
             }
 
@@ -1675,37 +1866,23 @@ impl<'a> Grounder<'a> {
             // A bool kept as 0 or 1 is read into the answer, and the running number is left as it was.
             Found::Kept(place, ValueKind::Bool) => tasks.extend([Op::Save, Op::Load(1, place), Op::Test(Operator::Equal, 1), Op::Count(0)].map(Task::Emit)),
             Found::Kept(place, _) => tasks.push(Task::Emit(Op::Load(times, place))),
+            // The arguments that can fail are worked out with the ones a choice looks at, once.
+            Found::Checked(bindings, failing, found) if matches!(*found, Found::Choice(..)) => {
+                let Found::Choice(_, alternatives) = *found else {
+                    unreachable!("just matched");
+                };
+                self.choice_tasks(bindings, alternatives, &failing, times, skips, tasks);
+            }
             Found::Checked(bindings, failing, found) => {
                 // Each is worked out and counted 0 times: only its failure matters.
-                tasks.extend(failing.into_iter().flat_map(|e| [Task::Begin, Task::Value(e, bindings.clone(), 1), Task::Join(0)]));
+                for expression in failing {
+                    let value = self.argument_value(expression, &bindings);
+                    tasks.extend([Task::Begin, value, Task::Join(0)]);
+                }
+
                 self.found_tasks(*found, times, skips, tasks);
             }
-            Found::Choice(bindings, alternatives) => {
-                // A number is worked out on its own, because deciding between them uses the running number.
-                let is_bool = alternatives.first().is_some_and(|(_, found)| found.kind() == ValueKind::Bool);
-                if !is_bool {
-                    tasks.push(Task::Begin);
-                }
-
-                let (end, last) = (landing(skips), alternatives.len().saturating_sub(1));
-                for (i, (guards, found)) in alternatives.into_iter().enumerate() {
-                    // The last one is all that is left.
-                    if i == last {
-                        self.found_tasks(found, 1, skips, tasks);
-                        break;
-                    }
-
-                    let next = landing(skips);
-                    tasks.extend(guard_tasks(&guards, &bindings, next));
-                    self.found_tasks(found, 1, skips, tasks);
-                    tasks.extend([Task::Skip(end), Task::Land(next)]);
-                }
-
-                tasks.push(Task::Land(end));
-                if !is_bool {
-                    tasks.push(Task::Join(times));
-                }
-            }
+            Found::Choice(bindings, alternatives) => self.choice_tasks(bindings, alternatives, &[], times, skips, tasks),
             // A const is worked out before the search, so what its functions read matters.
             Found::Definition(_, definition, bindings, kind) if self.checking && (self.fixed.is_none() || matches!(definition, Definition::Const(_))) => {
                 for binding in bindings.iter() {
@@ -1722,6 +1899,27 @@ impl<'a> Grounder<'a> {
                 let arguments: Option<Vec<usize>> = bindings.iter().map(constant).collect();
                 let known = arguments.as_ref().and_then(|arguments| self.constant_values.get(&(symbol, arguments.clone()))).copied();
                 let leave = Task::Leave(symbol, kind == ValueKind::Bool, arguments);
+                // Every argument is worked out once, at the call, as in C#: one the function never reads still fails there.
+                // A number or a name cannot fail, so it stays written in, where it can be worked out before the search.
+                let mut bounds = Vec::new();
+                for parameter in definition.parameters() {
+                    let bound = match bindings.get(&parameter.name.text).cloned() {
+                        Some(Bound::Written(argument, kind, around)) if !self.plain(argument) => {
+                            let place = self.kept;
+                            self.kept += 1;
+                            let span = &self.tree.expressions[argument].span;
+                            tasks.push(Task::Begin);
+                            tasks.extend(kept_tasks(argument, kind, &around));
+                            tasks.extend([Task::Store(place, span), Task::Join(0)]);
+                            Bound::Kept(place, kind, false)
+                        }
+                        Some(bound) => bound,
+                        None => continue,
+                    };
+                    bounds.push(bound);
+                }
+
+                let bindings = Bindings::new(definition.parameters(), bounds);
                 match (kind == ValueKind::Bool, known) {
                     (true, Some(value)) => tasks.push(Task::Emit(Op::Constant(value == 1))),
                     (true, None) => tasks.extend([Task::Open, Task::Body(definition, bindings, kind), leave]),
@@ -1729,6 +1927,63 @@ impl<'a> Grounder<'a> {
                     (false, None) => tasks.extend([Task::Begin, Task::Body(definition, bindings, kind), leave, Task::Join(times)]),
                 }
             }
+        }
+    }
+
+    // One of the alternatives by the guards that hold, the last one where none of the others does.
+    // Every expression the guards look at, and every argument that can fail, is worked out once before and kept.
+    fn choice_tasks(&mut self, bindings: Bindings<'a>, alternatives: Vec<(Guards, Found<'a>)>, failing: &[usize], times: i64, skips: &mut Vec<Vec<usize>>, tasks: &mut Vec<Task<'a>>) {
+        let tree = self.tree;
+        let mut kept: Vec<(usize, u32)> = Vec::new();
+        let looked_at = alternatives.iter().flat_map(|(guards, _)| guards.iter().map(|&(expression, _)| expression));
+        for expression in failing.iter().copied().chain(looked_at.collect::<Vec<_>>()) {
+            if kept.iter().any(|&(known, _)| known == expression) {
+                continue;
+            }
+
+            let place = self.kept;
+            self.kept += 1;
+            let value = self.argument_value(expression, &bindings);
+            tasks.extend([Task::Begin, value, Task::Store(place, &tree.expressions[expression].span), Task::Join(0)]);
+            kept.push((expression, place));
+        }
+
+        // A number is worked out on its own, because deciding between them uses the running number.
+        let is_bool = alternatives.first().is_some_and(|(_, found)| found.kind() == ValueKind::Bool);
+        if !is_bool {
+            tasks.push(Task::Begin);
+        }
+
+        let (end, last) = (landing(skips), alternatives.len().saturating_sub(1));
+        for (i, (guards, found)) in alternatives.into_iter().enumerate() {
+            // The last one is all that is left.
+            if i == last {
+                self.found_tasks(found, 1, skips, tasks);
+                break;
+            }
+
+            let next = landing(skips);
+            for (expression, position) in guards {
+                let place = kept.iter().find(|&&(known, _)| known == expression).map_or(0, |&(_, place)| place);
+                tasks.extend([Task::Open, Task::Emit(Op::Load(1, place)), Task::Emit(Op::AddConstant(-position)), Task::Close(Operator::Equal), Task::SkipIf(false, next)]);
+            }
+
+            self.found_tasks(found, 1, skips, tasks);
+            tasks.extend([Task::Skip(end), Task::Land(next)]);
+        }
+
+        tasks.push(Task::Land(end));
+        if !is_bool {
+            tasks.push(Task::Join(times));
+        }
+    }
+
+    // The steps of an enum argument; while another argument is only judged, one judged already stands for itself, so it is not unfolded again.
+    fn argument_value(&mut self, expression: usize, bindings: &Bindings<'a>) -> Task<'a> {
+        let shape = self.shape(bindings);
+        match self.follows.get(&(expression, shape)) {
+            Some(&fails) if self.judging => Task::Opaque(fails, &self.tree.expressions[expression].span),
+            _ => Task::Value(expression, bindings.clone(), 1),
         }
     }
 
@@ -1757,12 +2012,18 @@ impl<'a> Grounder<'a> {
                 // A const of an unknown enum was reported, and so is every use of it.
                 if let Some(kind) = self.result_kind(&declaration.type_name) {
                     self.expect(declaration.body, kind, &bindings);
-                    if declaration.changes {
+                    // Once a value can change, a const is kept as it is at its line, not worked out again where it is read.
+                    // So is one that is more than a number or a name: written in where it is read, a chain of them that read each other would grow at every link.
+                    let tree = self.tree;
+                    let single = matches!(&tree.expressions[declaration.body].kind, ExpressionKind::Integer(_) | ExpressionKind::Name(Reference { brackets: Brackets::None, .. }));
+                    if declaration.changes || self.kept > 0 || !single {
                         let place = self.kept;
                         self.kept += 1;
+                        let span = &self.tree.expressions[declaration.body].span;
+                        tasks.push(Task::Begin);
                         tasks.extend(kept_tasks(declaration.body, kind, &bindings));
-                        tasks.push(Task::Emit(Op::Store(place)));
-                        inner = inner.with(&name.text, Bound::Kept(place, kind));
+                        tasks.extend([Task::Store(place, span), Task::Join(0)]);
+                        inner = inner.with(&name.text, Bound::Kept(place, kind, declaration.changes));
                     } else {
                         tasks.extend([Task::Begin, written(declaration.body, kind, bindings.clone()), Task::Attempt]);
                         inner = inner.with(&name.text, Bound::Written(declaration.body, kind, bindings));
@@ -1783,8 +2044,9 @@ impl<'a> Grounder<'a> {
             }
             // A value of its own can change; the story cannot.
             Statement::Assign(reference, arithmetic, value, span)
-                if let Some(&Bound::Kept(place, kind)) = reference.path.alone().and_then(|name| bindings.get(name)).filter(|_| reference.brackets == Brackets::None) =>
+                if let Some(&Bound::Kept(place, kind, true)) = reference.path.alone().and_then(|name| bindings.get(name)).filter(|_| reference.brackets == Brackets::None) =>
             {
+                tasks.push(Task::Begin);
                 match arithmetic {
                     None => {
                         self.expect(*value, kind, &bindings);
@@ -1799,7 +2061,13 @@ impl<'a> Grounder<'a> {
                     }
                 }
 
-                tasks.push(Task::Emit(Op::Store(place)));
+                tasks.extend([Task::Store(place, span), Task::Join(0)]);
+            }
+            // A const and a parameter of the function stay as they are.
+            Statement::Assign(reference, ..) if let Some(bound) = reference.path.alone().and_then(|name| bindings.get(name)) => {
+                let (n, what) = (&reference.path.name.text, self.bound_kind(bound));
+                let message = if reference.brackets == Brackets::None { format!("`{n}` is a {what} and cannot be changed") } else { format!("`{n}` is a {what} and takes no arguments") };
+                self.errors.push(Diagnostic::error(message, reference.span.clone(), what));
             }
             Statement::Move(Path { name: Name { span, .. }, .. }) | Statement::Assign(.., span) => {
                 self.errors.push(Diagnostic::error("a function cannot change the story", span.clone(), "a change").note("it works out a value: use `return`, `if`, `foreach` and values of its own"));
@@ -1849,16 +2117,22 @@ impl<'a> Grounder<'a> {
                 let parts = self.each(parameter, &bindings).into_iter().map(|inner| Task::Condition(*body, inner, false)).collect();
                 join(*fold == Fold::All, parts);
             }
-            claim @ (ExpressionKind::Reaches(_) | ExpressionKind::Fires(_)) => {
-                let goal = self.goal(claim, &bindings);
-                let place = self.variables.len() + place_of(&mut self.ahead, goal);
+            // A claim with a condition of its own: the condition goes into steps of its own, on top of these, and then the claim is read here.
+            ExpressionKind::Invariably(condition) | ExpressionKind::Possibly(condition) | ExpressionKind::Inevitably(condition) | ExpressionKind::Fires(_, Some(condition)) => {
+                let shape = match &tree.expressions[expression].kind {
+                    ExpressionKind::Invariably(_) => Shape::Invariably,
+                    ExpressionKind::Possibly(_) => Shape::Possibly,
+                    ExpressionKind::Inevitably(_) => Shape::Inevitably,
+                    ExpressionKind::Fires(reference, _) => Shape::FiresThen(self.fired(reference, &bindings)),
+                    _ => unreachable!("only these claims have a condition"),
+                };
+                let span = &tree.expressions[expression].span;
+                tasks.extend([Task::ClaimOpen, Task::Condition(*condition, bindings, false), Task::ClaimClose(shape, span)]);
+            }
+            claim @ (ExpressionKind::Ends(_) | ExpressionKind::Fires(..)) => {
+                let place = self.variables.len() + self.claim(claim, &bindings);
                 tasks.push(Task::Emit(Op::TestVariable(place as u32, Operator::Equal, 1)));
             }
-            ExpressionKind::Inevitably(condition) => {
-                let place = self.variables.len() + self.inevitably(*condition, &bindings);
-                tasks.push(Task::Emit(Op::TestVariable(place as u32, Operator::Equal, 1)));
-            }
-            ExpressionKind::Invariably(_) | ExpressionKind::Possibly(_) => self.errors.push(not_a_claim(&tree.expressions[expression].span)),
             _ => {
                 let error = self.wrong_type(ValueKind::Int, ValueKind::Bool, expression);
                 self.errors.push(if operand { binds_first(error) } else { error });
@@ -2032,13 +2306,14 @@ impl<'a> Grounder<'a> {
                     out.possibly.push(self.condition(*condition, &Bindings::default()));
                     (Check::Possibly(out.possibly.len() - 1), &[])
                 }
-                ExpressionKind::Inevitably(condition) => (Check::Inevitably(self.inevitably(*condition, &Bindings::default())), &[]),
-                ExpressionKind::Reaches(_) | ExpressionKind::Fires(_) => match self.goal(&claim.kind, &Bindings::default()) {
-                    Goal::Ending(ending) => (Check::Reaches(ending), &[]),
-                    Goal::Fires(schema) => (Check::Fires(schema), &[]),
-                    Goal::Instance(rule) => (Check::Instance(place_of(&mut out.watched, rule)), &[]),
-                    Goal::Inevitably(_) => unreachable!("`goal` only names endings and rules"),
-                },
+                ExpressionKind::Inevitably(_) => (Check::Inevitably(self.claim(&claim.kind, &Bindings::default())), &[]),
+                // On its own it would ask only about the start.
+                ExpressionKind::Ends(_) | ExpressionKind::Fires(..) => {
+                    self.claim(&claim.kind, &Bindings::default());
+                    let error = Diagnostic::error("this asks about the state it is asked in, so it needs a claim around it", claim.span.clone(), "the start only");
+                    self.errors.push(error.note("write it inside `invariably`, `possibly` or `inevitably`, as in `possibly(ends(escape))`"));
+                    (Check::And(0), &[])
+                }
                 ExpressionKind::Not(inner) => (Check::Not, std::slice::from_ref(inner)),
                 ExpressionKind::And(parts) => (Check::And(parts.len()), parts),
                 ExpressionKind::Or(parts) => (Check::Or(parts.len()), parts),
@@ -2055,46 +2330,77 @@ impl<'a> Grounder<'a> {
         checks
     }
 
-    // The place in `ahead` of `inevitably(condition)`.
-    fn inevitably(&mut self, condition: usize, bindings: &Bindings<'a>) -> usize {
-        let code = self.condition(condition, bindings);
-        let goal = Goal::Inevitably(place_of(&mut self.inevitable, code));
-        place_of(&mut self.ahead, goal)
+    // The place in `claims` of a claim inside a condition, after the places of the claims inside it.
+    fn claim(&mut self, claim: &'a ExpressionKind, bindings: &Bindings<'a>) -> usize {
+        let nested = |g: &mut Self, condition: usize| {
+            let code = g.condition(condition, bindings);
+            g.nested.place(code)
+        };
+        let found = match claim {
+            ExpressionKind::Ends(None) => Claim::Ends(None),
+            ExpressionKind::Ends(Some(reference)) => {
+                let symbol = self.known(self.names.find(&reference.path, &[Space::Ending], "ending"));
+                Claim::Ends(Some(symbol.and_then(|symbol| self.ending_index.get(&symbol)).copied().unwrap_or(0)))
+            }
+            ExpressionKind::Fires(reference, None) => Claim::Fires(self.fired(reference, bindings)),
+            ExpressionKind::Fires(reference, Some(condition)) => {
+                let fired = self.fired(reference, bindings);
+                Claim::FiresThen(fired, nested(self, *condition))
+            }
+            ExpressionKind::Invariably(condition) => Claim::Invariably(nested(self, *condition)),
+            ExpressionKind::Possibly(condition) => Claim::Possibly(nested(self, *condition)),
+            ExpressionKind::Inevitably(condition) => Claim::Inevitably(nested(self, *condition)),
+            _ => unreachable!("only claims are claims"),
+        };
+        self.claims.place(found)
     }
 
-    // What `reaches(ending)` or `fires(rule)` names.
-    fn goal(&mut self, claim: &'a ExpressionKind, bindings: &Bindings<'a>) -> Goal {
-        if let ExpressionKind::Reaches(reference) = claim {
-            let symbol = self.known(self.names.find(&reference.path, &[Space::Ending], "ending"));
-            let place = symbol.and_then(|symbol| self.ending_index.get(&symbol)).copied();
-            if let (Some(symbol), None) = (symbol, place) {
-                let error = Diagnostic::error(format!("ending `{}` is not in the story", self.names.label(symbol)), reference.span.clone(), "not placed");
-                self.errors.push(error.note("the checked file places an ending of another file with `ending <module>.<name>;`"));
-            }
-
-            return Goal::Ending(place.unwrap_or(0));
-        }
-
-        let ExpressionKind::Fires(reference) = claim else {
-            unreachable!("only these two name a goal");
+    // The rule that a claim names: every instance of it; with constants, that instance; with indexes that follow the state, the one they name in each state.
+    fn fired(&mut self, reference: &'a Reference, bindings: &Bindings<'a>) -> Fired {
+        let Some(schema) = self.schema(reference) else {
+            return Fired::Schema(0);
         };
 
-        let schema = self.schema(reference);
-        // With arguments it is about that one instance.
-        let instance = schema.filter(|_| reference.brackets == Brackets::Square).and_then(|schema| self.instance(reference, schema, bindings));
-        instance.map_or(Goal::Fires(schema.unwrap_or(0)), Goal::Instance)
-    }
-
-    // The rule instance that a claim names. A claim is about the whole search, so every argument has to be a constant.
-    fn instance(&mut self, reference: &Reference, schema: usize, bindings: &Bindings<'a>) -> Option<usize> {
-        let types = self.schemas[schema].types.clone();
-        let chosen = self.arguments(reference, &types, bindings)?;
-        let constants: Option<Vec<usize>> = chosen.iter().map(|chosen| if let Chosen::Constant(constant) = chosen { Some(*constant) } else { None }).collect();
-        if constants.is_none() {
-            self.errors.push(Diagnostic::error("a claim names one instance of a rule, whatever the state is", reference.span.clone(), "follows the state").note("write the constants of the instance, as in `fires(rule[constant])`"));
+        if reference.brackets != Brackets::Square {
+            return Fired::Schema(schema);
         }
 
-        self.schemas[schema].instances.get(&constants?).copied()
+        let types = self.schemas[schema].types.clone();
+        let Some(chosen) = self.arguments(reference, &types, bindings) else {
+            return Fired::Schema(schema);
+        };
+
+        let constants: Option<Vec<usize>> = chosen.iter().map(|chosen| if let Chosen::Constant(constant) = chosen { Some(*constant) } else { None }).collect();
+        if let Some(constants) = constants {
+            return self.schemas[schema].instances.get(&constants).copied().map_or(Fired::Schema(schema), Fired::Instance);
+        }
+
+        // The place of the instance in `rules`: the positions of the indexes, the first the most significant.
+        let sizes: Vec<usize> = types.iter().map(|&enumeration| self.enumerations[enumeration].constants.len()).collect();
+        let (mut tasks, mut stride) = (Vec::new(), 1usize);
+        for (&argument, &size) in reference.arguments.iter().zip(&sizes).rev() {
+            tasks.push(Task::Value(argument, bindings.clone(), stride as i64));
+            stride = stride.saturating_mul(size);
+        }
+
+        if !self.grow(stride.saturating_mul(std::mem::size_of::<usize>())) {
+            return Fired::Schema(schema);
+        }
+
+        let code = self.code(&reference.span, tasks);
+        let mut rules = Vec::with_capacity(stride);
+        for place in 0..stride {
+            let (mut rest, mut constants) = (place, vec![0; types.len()]);
+            for (at, &enumeration) in types.iter().enumerate().rev() {
+                constants[at] = self.enumerations[enumeration].constants[rest % sizes[at]];
+                rest /= sizes[at];
+            }
+
+            rules.push(self.schemas[schema].instances.get(&constants).copied().unwrap_or(0));
+        }
+
+        self.picks.push(Pick { code, rules });
+        Fired::Picked(self.picks.len() - 1)
     }
 
     // A counter the grounder adds for a rule; its declaration is the rule's name.
@@ -2221,7 +2527,7 @@ impl<'a> Grounder<'a> {
                     changes.push(decide.clone());
 
                     // Declining has the same condition and only marks the rule as decided.
-                    let declined = Rule { name: format!("{name}, declined"), schema, stage, condition: condition.clone(), limit: None, changes: vec![decide], declines: true, watched: None };
+                    let declined = Rule { name: format!("{name}, declined"), schema, stage, condition: condition.clone(), limit: None, changes: vec![decide], declines: true };
                     let list = if written.fallback { &mut self.stages[stage].fallback } else { &mut self.stages[stage].rules };
                     list.push(rules.len());
                     rules.push(declined);
@@ -2235,7 +2541,7 @@ impl<'a> Grounder<'a> {
                 }
 
                 self.schemas[schema].instances.insert(arguments, index);
-                rules.push(Rule { name, schema, stage, condition, limit, changes, declines: false, watched: None });
+                rules.push(Rule { name, schema, stage, condition, limit, changes, declines: false });
             }
         }
 
@@ -2389,9 +2695,10 @@ impl<'a> Grounder<'a> {
         };
 
         let fixed = match (reference.path.alone().and_then(|name| bindings.get(name)), first) {
-            (Some(Bound::Local(.., false)), _) | (None, Found::Definition(_, Definition::Const(_), ..)) => Some("const"),
+            // A const table gives what is written for the constants.
+            (Some(Bound::Local(.., false) | Bound::Kept(.., false)), _) | (None, Found::Definition(_, Definition::Const(_), ..) | Found::Written(..)) => Some("const"),
             (None, Found::Definition(..)) => Some("function"),
-            (Some(_), _) => Some("parameter"),
+            (Some(bound), _) => Some(self.bound_kind(bound)),
             (None, Found::Constant(..)) => Some("constant"),
             (None, Found::Bool(_)) => Some("bool value"),
             _ => None,
@@ -2445,71 +2752,20 @@ impl<'a> Grounder<'a> {
         }
     }
 
-    // The endings in the order of the checked file: its own, and those of other files where it places them; and the place of each by its symbol.
-    // The endings of other files that it does not place are grounded for their mistakes, but end no play.
+    // The endings of every loaded file, and the place of each by its symbol.
     fn endings(&mut self, loaded: &'a Loaded) -> Vec<Ending> {
-        let mut written = HashMap::new();
-        // The endings other files export, by name, with their module, for a mistaken new one of the same name.
-        let mut exported = HashMap::new();
-        for (index, module) in loaded.modules.iter().enumerate() {
-            for item in &module.items {
-                match &item.kind {
-                    ItemKind::Ending(name, ..) => {
-                        if let Some(symbol) = self.names.declared(name) {
-                            written.insert(symbol, item);
-                        }
-
-                        if index > 0 && item.exported {
-                            exported.insert(name.text.as_str(), module.name.as_str());
-                        }
-                    }
-                    ItemKind::Placed(path) if index > 0 => {
-                        self.errors.push(Diagnostic::error("only the checked file places endings of other files", path.span(), "not the checked file"));
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let mut order: Vec<usize> = Vec::new();
-        for item in loaded.modules.first().map_or(&[][..], |module| &module.items[..]) {
-            match &item.kind {
-                ItemKind::Ending(name, condition, block) => {
-                    if let (None, true, Some(module)) = (condition, block.is_empty(), exported.get(name.text.as_str())) {
-                        let error = Diagnostic::error(format!("this is a new ending, not the `{}` of `{module}`", name.text), name.span.clone(), "new");
-                        self.errors.push(error.note(format!("to place that one here, write `ending {module}.{};`", name.text)));
-                    }
-
-                    order.extend(self.names.declared(name));
-                }
-                ItemKind::Placed(path) => {
-                    let Some(symbol) = self.known(self.names.find(path, &[Space::Ending], "ending")) else {
-                        continue;
-                    };
-
-                    if order.contains(&symbol) {
-                        self.errors.push(Diagnostic::error(format!("ending `{}` is placed twice", self.names.label(symbol)), path.span(), "again"));
-                    } else {
-                        order.push(symbol);
-                    }
-                }
-                _ => {}
-            }
+        let items: Vec<(usize, &'a Item)> = loaded.items().filter_map(|item| if let ItemKind::Ending(name, ..) = &item.kind { self.names.declared(name).map(|symbol| (symbol, item)) } else { None }).collect();
+        let fallbacks: Vec<&Name> = items.iter().filter_map(|(_, item)| if let ItemKind::Ending(name, .., true) = &item.kind { Some(name) } else { None }).collect();
+        for name in fallbacks.iter().skip(1) {
+            let error = Diagnostic::error("a story has one fallback ending", name.span.clone(), "another one");
+            self.errors.push(error.note(format!("`{}` is the fallback ending already", fallbacks[0].text)));
         }
 
         let mut out = Vec::new();
-        for &symbol in &order {
-            if let Some(ending) = self.ending(symbol, written[&symbol]) {
+        for (symbol, item) in items {
+            if let Some(ending) = self.ending(symbol, item) {
                 self.ending_index.insert(symbol, out.len());
                 out.push(ending);
-            }
-        }
-
-        for item in loaded.items() {
-            if let ItemKind::Ending(name, ..) = &item.kind
-                && let Some(symbol) = self.names.declared(name).filter(|symbol| !order.contains(symbol))
-            {
-                self.ending(symbol, item);
             }
         }
 
@@ -2517,7 +2773,7 @@ impl<'a> Grounder<'a> {
     }
 
     fn ending(&mut self, symbol: usize, item: &'a Item) -> Option<Ending> {
-        let ItemKind::Ending(name, expression, block) = &item.kind else {
+        let ItemKind::Ending(name, expression, block, fallback) = &item.kind else {
             return None;
         };
 
@@ -2529,16 +2785,44 @@ impl<'a> Grounder<'a> {
             _ => Vec::new(),
         };
         let report = self.statements(block, &nothing, true);
-        Some(Ending { name: self.names.label(symbol), span: name.span.clone(), condition, parts, report })
+        Some(Ending { name: self.names.label(symbol), span: name.span.clone(), condition, parts, fallback: *fallback, report })
     }
 }
 
 // Where an item is in a list of different ones, after putting it there if it is new.
-fn place_of<T: PartialEq>(list: &mut Vec<T>, item: T) -> usize {
-    list.iter().position(|known| *known == item).unwrap_or_else(|| {
-        list.push(item);
-        list.len() - 1
-    })
+// A list in the order things are added, each once, with the place of each found by hashing.
+struct Interned<T> {
+    items: Vec<T>,
+    places: HashMap<T, usize>,
+}
+
+impl<T> Default for Interned<T> {
+    fn default() -> Self {
+        Interned { items: Vec::new(), places: HashMap::new() }
+    }
+}
+
+impl<T: Clone + Eq + std::hash::Hash> Interned<T> {
+    fn place(&mut self, item: T) -> usize {
+        if let Some(&place) = self.places.get(&item) {
+            return place;
+        }
+
+        self.places.insert(item.clone(), self.items.len());
+        self.items.push(item);
+        self.items.len() - 1
+    }
+
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    // Takes back what was added after the first `len`.
+    fn truncate(&mut self, len: usize) {
+        for item in self.items.drain(len.min(self.items.len())..) {
+            self.places.remove(&item);
+        }
+    }
 }
 
 // The one thing a name stands for, or a choice between several by what its arguments are in a state.
@@ -2592,9 +2876,24 @@ fn binds_first(error: Diagnostic) -> Diagnostic {
     error.note("`!` applies before a comparison: write `!(a == b)`, and join comparisons with `&&`")
 }
 
+// What a claim with a condition is, while its condition is being compiled.
+#[derive(Clone, Copy)]
+enum Shape {
+    Invariably,
+    Possibly,
+    Inevitably,
+    FiresThen(Fired),
+}
+
+// The place of a value that stands only for something that follows the state; nothing keeps anything there.
+const OPAQUE: u32 = u32::MAX;
+
+// The most steps of a kept value whose size is worked out before the search.
+const STORED_STEPS: usize = 256;
+
 fn not_a_claim(span: &Span) -> Diagnostic {
     Diagnostic::error("an `assert` is made of claims about the story", span.clone(), "not a claim")
-        .note("claims are `invariably(...)`, `possibly(...)`, `inevitably(...)`, `reaches(...)` and `fires(...)`, joined by `!`, `&&` and `||`; a condition stands inside `invariably` or `possibly`")
+        .note("claims are `invariably(...)`, `possibly(...)` and `inevitably(...)`, joined by `!`, `&&` and `||`; conditions, `ends` and `fires` stand inside them")
 }
 
 // The steps of one expression while they are put together.
@@ -2648,6 +2947,17 @@ impl Steps {
 
     // Makes one number of the last two; the mistake if they are constants that cannot be combined.
     // `fits` says whether steps surely give a number within 64 bits.
+    // Keeps the number worked out since the last start; where it may not fit in 64 bits, the step has its place.
+    // A long value is taken to be one that may not, so that values kept inside values are not looked through again and again.
+    fn store(&mut self, place: u32, span: &Span, fits: &dyn Fn(&[Op]) -> bool) {
+        let first = self.starts.last().map_or(0, |start| start + 1);
+        if self.steps.len() - first > STORED_STEPS || !fits(&self.steps[first..]) {
+            self.places.push((self.steps.len(), span.clone()));
+        }
+
+        self.steps.push(Op::Store(place));
+    }
+
     fn combine(&mut self, arithmetic: Arithmetic, span: &Span, fits: &dyn Fn(&[Op]) -> bool) -> Option<Reason> {
         let second = self.starts.pop().unwrap_or(0);
         let first = self.starts.last().map_or(0, |start| start + 1);
@@ -2716,7 +3026,7 @@ impl Steps {
     fn settle(&mut self, is_bool: bool) -> Option<i64> {
         let start = if is_bool { self.starts.pop()? } else { self.starts.last()? + 1 };
         let body = &self.steps[start..];
-        if body.is_empty() || body.iter().any(|op| matches!(op, Op::Add(..) | Op::TestVariable(..) | Op::Stage(..))) {
+        if body.is_empty() || body.iter().any(|op| matches!(op, Op::Add(..) | Op::TestVariable(..) | Op::Claim(_) | Op::Stage(..) | Op::Load(..))) {
             return None;
         }
 
@@ -2772,7 +3082,14 @@ fn constant(steps: &[Op]) -> Option<i64> {
 }
 
 // A sum of variables and constants, this many times; None if it is anything else, or too large.
+// A sum longer than this is not spread out, so that a sum that grows step by step is not copied again at every step.
+const SCALED_STEPS: usize = 256;
+
 fn scaled(steps: &[Op], times: i64) -> Option<Vec<Op>> {
+    if steps.len() > SCALED_STEPS {
+        return None;
+    }
+
     let scale = |op: &Op| match op {
         Op::Add(n, variable) => Some(Op::Add(n.checked_mul(times)?, *variable)),
         Op::AddConstant(n) => Some(Op::AddConstant(n.checked_mul(times)?)),

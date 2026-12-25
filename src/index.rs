@@ -136,14 +136,13 @@ impl Index {
             }
             ItemKind::Function(declaration) => self.visit(tree, type_of(&declaration.type_name).chain(parameters(&declaration.parameters)).chain(statements(&declaration.statements))),
             ItemKind::Start(path) => self.mention(path, &[Space::Stage]),
-            ItemKind::Placed(path) => self.mention(path, &[Space::Ending]),
             ItemKind::Stage(_, rules) => {
                 for rule in rules {
                     self.visit(tree, expressions(rule.limit.iter()));
                     self.visit(tree, parameters(&rule.parameters).chain(expressions(&rule.condition)).chain(statements(&rule.statements)));
                 }
             }
-            ItemKind::Ending(_, condition, block) => self.visit(tree, expressions(condition).chain(statements(block))),
+            ItemKind::Ending(_, condition, block, _) => self.visit(tree, expressions(condition).chain(statements(block))),
             ItemKind::Assert(_, claim) => self.visit(tree, [Visit::Expression(*claim)]),
             ItemKind::Checkpoint(_, block) => self.visit(tree, statements(block)),
             ItemKind::Enum(..) => {}
@@ -193,8 +192,15 @@ impl Index {
                     ExpressionKind::Fold(_, parameter, body) => {
                         inside.extend(parameters(std::slice::from_ref(parameter)).chain([Visit::Expression(*body), Visit::Leave(depth)]));
                     }
-                    ExpressionKind::Reaches(reference) => self.mention(&reference.path, &[Space::Ending]),
-                    ExpressionKind::Fires(reference) => self.rule(reference, &mut inside),
+                    ExpressionKind::Ends(reference) => {
+                        if let Some(reference) = reference {
+                            self.mention(&reference.path, &[Space::Ending]);
+                        }
+                    }
+                    ExpressionKind::Fires(reference, then) => {
+                        self.rule(reference, &mut inside);
+                        inside.extend(then.map(Visit::Expression));
+                    }
                 },
                 Visit::Statement(statement) => match &tree.statements[statement] {
                     Statement::Move(path) => self.mention(path, &[Space::Stage]),

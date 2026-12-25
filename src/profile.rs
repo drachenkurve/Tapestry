@@ -111,9 +111,9 @@ pub fn describe(model: &Model, search: &Search, graph: &Graph, kept: (usize, usi
         }
     }
 
-    // What a condition asks to be ahead stands behind the variables.
+    // What a condition asks to be claims stands behind the variables.
     let mut states = states;
-    states.iter_mut().for_each(|state| state.resize(state.len() + model.ahead.len(), 0));
+    states.iter_mut().for_each(|state| state.resize(state.len() + model.claims.len(), 0));
     for Judged { name, invariably, condition, states: seen } in judged {
         let code = if *invariably { &model.invariably[*condition] } else { &model.possibly[*condition] };
         let started = Instant::now();
