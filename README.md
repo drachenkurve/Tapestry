@@ -178,7 +178,7 @@ ending other;                               // no condition: always matches
 | Expressions | values | integers, `true`, `false`, names |
 | | operators | logic, comparison, arithmetic, the folds `all`, `any`, `count`, `sum`, `min`, `max` |
 | | functions | `math.min`, `math.max`, `math.clamp`, your own functions |
-| | claims | `always`, `sometimes`, `reaches`, `fires` |
+| | claims | `always`, `possibly`, `reaches`, `fires` |
 
 What each block holds:
 
@@ -193,7 +193,7 @@ What each block holds:
 
 ### Keywords
 
-These words are reserved and cannot be names: `import`, `export`, `enum`, `const`, `clamp`, `start`, `ending`, `assert`, `checkpoint`, `rule`, `fallback`, `optional`, `limit`, `total`, `when`, `if`, `else`, `foreach`, `return`, `always`, `sometimes`, `inevitably`, `reaches`, `fires`.
+These words are reserved and cannot be names: `import`, `export`, `enum`, `const`, `clamp`, `start`, `ending`, `assert`, `checkpoint`, `rule`, `fallback`, `optional`, `limit`, `total`, `when`, `if`, `else`, `foreach`, `return`, `always`, `possibly`, `inevitably`, `reaches`, `fires`.
 `stage` is reserved too: it is a built-in value, the stage the play is in.
 The folds `all`, `any`, `count`, `sum`, `min`, `max` and `print` are keywords only where their grammar fits, so they can also be names.
 An enum cannot be called `bool` or `int`, which stand where a type is written.
@@ -228,9 +228,9 @@ An enum cannot be called `bool` or `int`, which stand where a type is written.
 | `math.clamp` | integer, before `(` | `math.clamp(value, low, high)`: the value, kept between two bounds |
 | `stage` | condition, on either side of `==` or `!=` | compares the current stage with a stage name |
 | `always` | assert, before `(` | the condition holds in every state reached from `start` |
-| `sometimes` | assert, before `(` | some state reached from `start` satisfies the condition |
-| `reaches` | assert, before `(` | some play from `start` ends in the ending; inside `always` and `sometimes`, one that goes on from that state |
-| `fires` | assert, before `(` | some play from `start` fires the rule, or with arguments that one instance; inside `always` and `sometimes`, one that goes on from that state |
+| `possibly` | assert, before `(` | some state reached from `start` satisfies the condition |
+| `reaches` | assert, before `(` | some play from `start` ends in the ending; inside `always` and `possibly`, one that goes on from that state |
+| `fires` | assert, before `(` | some play from `start` fires the rule, or with arguments that one instance; inside `always` and `possibly`, one that goes on from that state |
 | `stage` | statement, before `=` | goes on in another stage; the statements after it still run |
 | `if`, `else` | statement | runs one block or the other |
 | `foreach` | statement, before `(T x)` | runs a block once per constant |
@@ -297,7 +297,7 @@ claim       = claim_and { "||" claim_and } ;
 claim_and   = claim_not { "&&" claim_not } ;
 claim_not   = "!" claim_not
             | "(" claim ")"
-            | ( "always" | "sometimes" ) "(" expression ")"
+            | ( "always" | "possibly" ) "(" expression ")"
             | ( "reaches" | "fires" ) "(" reference ")" ;
 ```
 
@@ -390,7 +390,7 @@ A rule is not a function that something calls: it is a choice the player may tak
 
 ```
 assert only_shooting_ends_it always(tenpenny_dead || stage == finale || reaches(peace));    // nothing else closes the ending
-assert can_be_missed sometimes(!reaches(peace));                                           // it can close at all
+assert can_be_missed possibly(!reaches(peace));                                            // it can close at all
 ```
 
 On its own a claim is about the start; inside `always` it is about every state on the way:

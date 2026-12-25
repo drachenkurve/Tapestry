@@ -22,12 +22,12 @@ const UNKNOWN: u32 = u32::MAX;
 // How many instances without a value an error names.
 const MISSING_SHOWN: usize = 5;
 
-// Grounded asserts plus the state conditions their `always` and `sometimes` refer to.
+// Grounded asserts plus the state conditions their `always` and `possibly` refer to.
 #[derive(Default)]
 struct Assertions {
     asserts: Vec<Assert>,
     always: Vec<Code>,
-    sometimes: Vec<Code>,
+    possibly: Vec<Code>,
     // The rule instances that `fires` names.
     watched: Vec<usize>,
 }
@@ -487,7 +487,7 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
         endings,
         asserts: assertions.asserts,
         always: assertions.always,
-        sometimes: assertions.sometimes,
+        possibly: assertions.possibly,
         ahead: g.ahead,
         watched: assertions.watched,
         checkpoints: vec![Checkpoint { name: "start".to_string(), state: state.clone(), printed: Vec::new() }],
@@ -1089,10 +1089,8 @@ impl<'a> Grounder<'a> {
             let beside: Vec<&str> = bindings.iter().map(|binding| binding.name).collect();
             let error = self.names.unknown_beside(path, &spaces, "name", &beside);
             self.errors.push(match n {
-                "reaches" | "fires" => error.note(format!("`{n}(...)` is a claim about the story; it stands only in an `assert`, alone or as a condition inside `always` and `sometimes`")),
-                "always" | "sometimes" => error.note(format!("`{n}(...)` is a claim about the whole story; it stands only in an `assert`, not inside another claim")),
                 "min" | "max" | "clamp" => error.note(format!("the function is `math.{n}(...)`")),
-                "all" | "any" | "count" | "sum" => error.note(format!("write `{n}(T x)` with an enum and a name, then what it applies to")),
+                "all" | "any" | "count" | "sum" => error.note(format!("write `{n}(T x, ...)` with an enum, a name and what it applies to")),
                 _ => error,
             });
             return None;
@@ -1343,7 +1341,7 @@ impl<'a> Grounder<'a> {
 
                     gives
                 }
-                ExpressionKind::Always(_) | ExpressionKind::Sometimes(_) | ExpressionKind::Reaches(_) | ExpressionKind::Fires(_) => ValueKind::Bool,
+                ExpressionKind::Always(_) | ExpressionKind::Possibly(_) | ExpressionKind::Reaches(_) | ExpressionKind::Fires(_) => ValueKind::Bool,
             };
 
             if let Some(wanted) = wanted
@@ -1798,7 +1796,7 @@ impl<'a> Grounder<'a> {
                 let place = self.variables.len() + place_of(&mut self.ahead, goal);
                 tasks.push(Task::Emit(Op::TestVariable(place as u32, Operator::Equal, 1)));
             }
-            ExpressionKind::Always(_) | ExpressionKind::Sometimes(_) => self.errors.push(not_a_claim(&tree.expressions[expression].span)),
+            ExpressionKind::Always(_) | ExpressionKind::Possibly(_) => self.errors.push(not_a_claim(&tree.expressions[expression].span)),
             _ => {
                 let error = self.wrong_type(ValueKind::Int, ValueKind::Bool, expression);
                 self.errors.push(if operand { binds_first(error) } else { error });
@@ -1968,9 +1966,9 @@ impl<'a> Grounder<'a> {
                     out.always.push(self.condition(*condition, &Bindings::default()));
                     (Check::Always(out.always.len() - 1), &[])
                 }
-                ExpressionKind::Sometimes(condition) => {
-                    out.sometimes.push(self.condition(*condition, &Bindings::default()));
-                    (Check::Sometimes(out.sometimes.len() - 1), &[])
+                ExpressionKind::Possibly(condition) => {
+                    out.possibly.push(self.condition(*condition, &Bindings::default()));
+                    (Check::Possibly(out.possibly.len() - 1), &[])
                 }
                 ExpressionKind::Reaches(_) | ExpressionKind::Fires(_) => match self.goal(&claim.kind, &Bindings::default()) {
                     Goal::Ending(ending) => (Check::Reaches(ending), &[]),
@@ -2434,7 +2432,7 @@ fn binds_first(error: Diagnostic) -> Diagnostic {
 
 fn not_a_claim(span: &Span) -> Diagnostic {
     Diagnostic::error("an `assert` is made of claims about the story", span.clone(), "not a claim")
-        .note("claims are `always(...)`, `sometimes(...)`, `reaches(...)` and `fires(...)`, joined by `!`, `&&` and `||`; a condition stands inside `always` or `sometimes`")
+        .note("claims are `always(...)`, `possibly(...)`, `reaches(...)` and `fires(...)`, joined by `!`, `&&` and `||`; a condition stands inside `always` or `possibly`")
 }
 
 // The steps of one expression while they are put together.

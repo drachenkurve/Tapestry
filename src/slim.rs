@@ -50,7 +50,7 @@ pub fn slim(model: &Model) -> Model {
         fixed[variable] = Some(model.variables[variable].initial);
     }
 
-    model.always.iter_mut().chain(&mut model.sometimes).for_each(|condition| settle_condition(condition, &fixed));
+    model.always.iter_mut().chain(&mut model.possibly).for_each(|condition| settle_condition(condition, &fixed));
     let rules = &model.rules;
     for stage in &mut model.stages {
         for list in [&mut stage.rules, &mut stage.fallback] {
@@ -112,7 +112,7 @@ fn drop_unused(model: &mut Model, writes: &[usize]) {
 
 // Every code of the model that looks at variables.
 fn codes(model: &mut Model) -> Vec<&mut Code> {
-    let mut out: Vec<&mut Code> = model.always.iter_mut().chain(&mut model.sometimes).collect();
+    let mut out: Vec<&mut Code> = model.always.iter_mut().chain(&mut model.possibly).collect();
     for rule in &mut model.rules {
         out.push(&mut rule.condition);
         rule.changes.iter_mut().for_each(|change| change_codes(change, &mut out));

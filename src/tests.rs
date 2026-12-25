@@ -347,11 +347,11 @@ fn the_lowest_int_is_written_with_its_sign() {
 #[test]
 fn a_claim_inside_a_claim_is_named_after_a_call_too() {
     let story = |claim: &str| messages(&format!("import math; int[0, 3] 캡 = math.min(0, 1); start 메가톤; stage 메가톤 {{ rule 줍기 limit(2) {{ 캡 += 1; }} }} ending 끝; assert 확인 {claim};"));
-    for claim in ["always(캡 >= 0 && sometimes(캡 > 1))", "always(math.max(캡, 0) >= 0 && sometimes(캡 > 1))"] {
-        assert_eq!(story(claim), ["`sometimes` cannot stand inside another claim"], "{claim}");
+    for claim in ["always(캡 >= 0 && possibly(캡 > 1))", "always(math.max(캡, 0) >= 0 && possibly(캡 > 1))"] {
+        assert_eq!(story(claim), ["`possibly` cannot stand inside another claim"], "{claim}");
     }
 
-    assert!(story("always(math.max(캡, 0) >= 0) && sometimes(캡 > 1)").is_empty());
+    assert!(story("always(math.max(캡, 0) >= 0) && possibly(캡 > 1)").is_empty());
 }
 
 // The words that stand where a type is written cannot name an enum either.
@@ -434,13 +434,13 @@ fn a_condition_asks_what_is_still_ahead() {
         )
     };
     for claim in [
-        "reaches(평화) && sometimes(!reaches(평화))",
+        "reaches(평화) && possibly(!reaches(평화))",
         "always(텐페니_사망 || stage == 결말 || reaches(평화))",
         "always(stage != 텐페니_타워 || reaches(유혈))",
         "always(!텐페니_사망 || !reaches(평화) && !fires(처형))",
         "always(stage != 텐페니_타워 || 캡 == 2 || fires(약탈)) && always(캡 < 2 || !fires(약탈))",
         "always(all(동료 x, stage == 결말 || 떠남[x] || fires(이별(x))))",
-        "sometimes(떠남[도그미트] && !fires(이별(도그미트)) && fires(이별(포크스)))",
+        "possibly(떠남[도그미트] && !fires(이별(도그미트)) && fires(이별(포크스)))",
         "always(count(동료 x, fires(이별(x))) <= 2) && fires(이별(도그미트)) && !always(fires(이별(도그미트)))",
         "always((reaches(평화) == true) == (!텐페니_사망 && (stage == 결말 || reaches(평화))))",
     ] {
@@ -456,7 +456,7 @@ fn a_condition_asks_what_is_still_ahead() {
     assert_eq!(diagnostics[0].notes, ["`always` is broken", "trace: start `텐페니_타워` -> 텐페니_타워.처형", "state: stage `텐페니_타워`, 텐페니_사망 = true (the rest as at the start)"]);
     assert_eq!(messages(&story("always(fires(이별(동행)))")), ["unknown name `동행`"]);
     assert_eq!(messages(&story("always(reaches(없음))")), ["unknown ending `없음`"]);
-    assert_eq!(messages(&story("always(sometimes(캡 > 0))")), ["`sometimes` cannot stand inside another claim"]);
+    assert_eq!(messages(&story("always(possibly(캡 > 0))")), ["`possibly` cannot stand inside another claim"]);
     // Two claims about one instance both see it fire.
     assert_eq!(messages(&(story("fires(이별(도그미트))") + " assert 또 fires(이별(도그미트));")), Vec::<String>::new());
 }
@@ -511,7 +511,7 @@ fn a_panic_on_a_search_thread_ends_the_search() {
 #[test]
 fn bools_are_compared_for_equality() {
     let story = |claim: &str| format!("bool 떠남 = false; bool 무장 = true; int[0, 3] 캡 = 0; start 메가톤; stage 메가톤 {{ rule 이별 limit(1) {{ 떠남 = true; 무장 = false; 캡 += 1; }} }} ending 끝 when(캡 >= 0 && 무장 == 무장 && 떠남 == 떠남); assert 확인 {claim};");
-    for holds in ["always(떠남 != 무장)", "always(떠남 == (캡 > 0))", "always((캡 == 0) == 무장 && 무장 == !떠남)", "always(떠남 == true || 떠남 == false)", "sometimes(떠남 == true)"] {
+    for holds in ["always(떠남 != 무장)", "always(떠남 == (캡 > 0))", "always((캡 == 0) == 무장 && 무장 == !떠남)", "always(떠남 == true || 떠남 == false)", "possibly(떠남 == true)"] {
         assert!(messages(&story(holds)).is_empty(), "{holds}: {:?}", messages(&story(holds)));
     }
 
@@ -648,7 +648,7 @@ fn single_instances_start_with_a_value_of_their_own() {
     let plain = "int[0, 3] 호감[동료] = { [포크스] = 3, [도그미트] = 1, [카론] = 0, };
         bool 들름[동료, 장소] = { [도그미트, 메가톤] = false, [도그미트, 리벳_시티] = true, [포크스, 메가톤] = false, [포크스, 리벳_시티] = false, [카론, 메가톤] = false, [카론, 리벳_시티] = false };
         동료 짝[동료] = { [도그미트] = 포크스, [포크스] = 도그미트, [카론] = 도그미트 };
-        assert 시작 sometimes(호감[도그미트] == 1 && 호감[포크스] == 3 && 호감[카론] == 0 && 들름[도그미트, 리벳_시티] && !들름[포크스, 리벳_시티] && 짝[도그미트] == 포크스 && 짝[카론] == 도그미트);";
+        assert 시작 possibly(호감[도그미트] == 1 && 호감[포크스] == 3 && 호감[카론] == 0 && 들름[도그미트, 리벳_시티] && !들름[포크스, 리벳_시티] && 짝[도그미트] == 포크스 && 짝[카론] == 도그미트);";
     let (diagnostics, summary) = run(&story(plain));
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     // 도그미트 goes from 1 to 3 and 카론 from 0 to 3.
@@ -929,7 +929,7 @@ fn asserts_combine_search_results() {
 
         ending 처형 when(텐페니_사망);
         ending 숨겨진_엔딩 when(캡 > 100);
-        assert 처형할_수_있다 reaches(처형) && sometimes(텐페니_사망);
+        assert 처형할_수_있다 reaches(처형) && possibly(텐페니_사망);
         assert 체납은_미정 !fires(체납);
         assert 숨겨진_엔딩은_막힘 !reaches(숨겨진_엔딩);
         assert 둘_중_하나 reaches(숨겨진_엔딩) || fires(텐페니_처형);
@@ -1150,7 +1150,7 @@ fn a_name_exported_by_two_modules_needs_its_module() {
 #[test]
 fn modules_may_use_each_other_and_are_read_once() {
     let main = format!("import 가;\nimport 나;\nimport 상태;\n{LOOT}");
-    let files = [("main.tap", main.as_str()), ("가.tap", "import 나;\nexport const int 하나 = 1;"), ("나.tap", "import 가;\nimport 상태;\nexport const int 둘 = 하나 + 1;\nassert 셋 sometimes(캡 == 둘 + 하나);"), ("상태.tap", "export int[0, 3] 캡 = 0;")];
+    let files = [("main.tap", main.as_str()), ("가.tap", "import 나;\nexport const int 하나 = 1;"), ("나.tap", "import 가;\nimport 상태;\nexport const int 둘 = 하나 + 1;\nassert 셋 possibly(캡 == 둘 + 하나);"), ("상태.tap", "export int[0, 3] 캡 = 0;")];
     assert_eq!(file_messages(&files), Vec::<String>::new());
     assert_eq!(load_files(&files).0.files.len(), 4);
 }
@@ -1490,11 +1490,11 @@ fn state_nobody_reads_is_a_warning() {
     assert_eq!(found, vec!["`그림자_손` is never read", "`호감` is never read"]);
 
     // Reading a marker bool in an assert also checks that it can be set.
-    let quiet = source.replace("ending 끝 when(결정함);", "ending 끝 when(결정함);\nassert 그림자를_본다 sometimes(그림자_손) && sometimes(호감[도그미트] == 1);");
+    let quiet = source.replace("ending 끝 when(결정함);", "ending 끝 when(결정함);\nassert 그림자를_본다 possibly(그림자_손) && possibly(호감[도그미트] == 1);");
     assert!(messages(&quiet).is_empty(), "{:?}", messages(&quiet));
 
     let (diagnostics, _) = run(source);
-    assert!(diagnostics[1].notes[0].contains("sometimes(호감[도그미트] != 0)"), "{:?}", diagnostics[1].notes);
+    assert!(diagnostics[1].notes[0].contains("possibly(호감[도그미트] != 0)"), "{:?}", diagnostics[1].notes);
 }
 
 #[test]
@@ -1896,7 +1896,7 @@ fn claims_about_the_story_ignore_checkpoints() {
         checkpoint 부자 { 캡 = 5; }
         ending 끝남;
         assert 늘_가난함 always(캡 < 5);
-        assert 부자가_아님 !sometimes(캡 >= 5);
+        assert 부자가_아님 !possibly(캡 >= 5);
     ";
     assert_eq!(messages(source), ["rule `메가톤.매수` never fires"]);
 
@@ -2182,7 +2182,7 @@ fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
     }
 
     out += &format!("assert x1 always({});\n", condition(&mut pick));
-    out += &format!("assert x2 sometimes({});\n", condition(&mut pick));
+    out += &format!("assert x2 possibly({});\n", condition(&mut pick));
     out += &format!("assert x3 fires({}) || !reaches(e1);\n", names[pick(names.len() as u64)]);
     out
 }
@@ -2380,7 +2380,7 @@ fn the_costliest_of_many_counters_are_found() {
 fn verdict(condition: &str) -> Result<bool, Vec<String>> {
     let source = format!("import math; int[0, 9] 캡 = 7; int[-9, 9] 빚 = -7; enum 상점 {{ 고물상, 술집, 병원 }} int[0, 9] 값[상점] = 3;
         int 이자(int 원금) {{ return 원금 / 2; }} int 합(int x, int y) {{ return x + 이자(y) * 2; }} start 메가톤; stage 메가톤 {{ rule 사기 limit(1) {{ 값[술집] = 8; }} }}
-        ending 끝; assert 읽음 always(캡 + 빚 + 값[고물상] >= 0); assert 맞음 sometimes(값[술집] == 8 && ({condition}));");
+        ending 끝; assert 읽음 always(캡 + 빚 + 값[고물상] >= 0); assert 맞음 possibly(값[술집] == 8 && ({condition}));");
     let messages = messages(&source);
     match messages.as_slice() {
         [] => Ok(true),
@@ -2536,7 +2536,7 @@ fn every_path_starts_at_the_folder_of_the_root() {
 #[test]
 fn assert_faults_do_not_depend_on_threads() {
     let source = "int[0, 1] 물 = 1; start 메가톤; stage 메가톤 { rule 마시기 { 물 = 0; stage = 텐페니_타워; } } stage 텐페니_타워 {} ending 끝;
-        assert 마실_수_있음 sometimes(reaches(끝) && 1 / 물 > 0);";
+        assert 마실_수_있음 possibly(reaches(끝) && 1 / 물 > 0);";
     let model = model(source).1.unwrap();
     let found = |threads: usize| check::check(&model, threads, search::STATE_LIMIT, false).0.iter().map(|d| d.message.clone()).collect::<Vec<_>>();
     assert_eq!(found(1), Vec::<String>::new());
@@ -2558,7 +2558,7 @@ fn sums_and_comparisons_are_exact() {
     assert!(has(&messages(printed), "number does not fit in 64 bits"), "{:?}", messages(printed));
 }
 
-// An ending that an assert names inside `always` or `sometimes` is left to the assert, like one it names on its own.
+// An ending that an assert names inside `always` or `possibly` is left to the assert, like one it names on its own.
 #[test]
 fn an_ending_named_inside_a_condition_is_left_to_the_assert() {
     let source = "start 메가톤; stage 메가톤 {} ending 불가능 when(false); ending 보통; assert 금지 always(!reaches(불가능));";
@@ -2652,10 +2652,10 @@ fn total_counts_every_instance_together() {
             stage 메가톤 {{ rule 고용하기(동료 x) {clauses} {{ 고용[x] += 1; }} }} ending 끝; assert 고용_수 {claim};")
     };
     let holds = |clauses: &str, claim: &str| messages(&story(clauses, claim)).is_empty();
-    assert!(holds("total(1)", "always(sum(동료 x, 고용[x]) <= 1) && sometimes(sum(동료 x, 고용[x]) == 1)"));
-    assert!(holds("limit(1)", "sometimes(sum(동료 x, 고용[x]) == 3)"));
-    assert!(holds("limit(2) total(3)", "always(sum(동료 x, 고용[x]) <= 3) && sometimes(고용[도그미트] == 2) && !sometimes(고용[포크스] == 3)"));
-    assert!(!holds("total(1)", "sometimes(sum(동료 x, 고용[x]) == 2)"));
+    assert!(holds("total(1)", "always(sum(동료 x, 고용[x]) <= 1) && possibly(sum(동료 x, 고용[x]) == 1)"));
+    assert!(holds("limit(1)", "possibly(sum(동료 x, 고용[x]) == 3)"));
+    assert!(holds("limit(2) total(3)", "always(sum(동료 x, 고용[x]) <= 3) && possibly(고용[도그미트] == 2) && !possibly(고용[포크스] == 3)"));
+    assert!(!holds("total(1)", "possibly(sum(동료 x, 고용[x]) == 2)"));
     assert!(messages(&story("when(true) total(1)", "always(true)")).iter().any(|m| m == "`total` stands before `when`"));
     let optional = story("total(1)", "always(true)").replace("rule 고용하기", "optional rule 고용하기");
     assert!(messages(&optional).iter().any(|m| m == "an `optional rule` is decided once and takes no `total`"));

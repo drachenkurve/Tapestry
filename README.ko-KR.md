@@ -178,7 +178,7 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 | 표현식 | 값 | 정수, `true`, `false`, 이름 |
 | | 연산자 | 논리, 비교, 산술, 묶음 연산자 `all`, `any`, `count`, `sum`, `min`, `max` |
 | | 함수 | `math.min`, `math.max`, `math.clamp`, 직접 선언한 함수 |
-| | 주장 | `always`, `sometimes`, `reaches`, `fires` |
+| | 주장 | `always`, `possibly`, `reaches`, `fires` |
 
 블록마다 넣을 수 있는 것이 다릅니다.
 
@@ -193,7 +193,7 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 
 ### 키워드
 
-다음 단어는 예약어라서 이름으로 쓸 수 없습니다: `import`, `export`, `enum`, `const`, `clamp`, `start`, `ending`, `assert`, `checkpoint`, `rule`, `fallback`, `optional`, `limit`, `total`, `when`, `if`, `else`, `foreach`, `return`, `always`, `sometimes`, `inevitably`, `reaches`, `fires`.
+다음 단어는 예약어라서 이름으로 쓸 수 없습니다: `import`, `export`, `enum`, `const`, `clamp`, `start`, `ending`, `assert`, `checkpoint`, `rule`, `fallback`, `optional`, `limit`, `total`, `when`, `if`, `else`, `foreach`, `return`, `always`, `possibly`, `inevitably`, `reaches`, `fires`.
 `stage`도 예약어입니다. 현재 스테이지를 뜻하는 내장 값입니다.
 fold인 `all`, `any`, `count`, `sum`, `min`, `max`와 `print`는 문법이 맞는 자리에서만 키워드라서 이름으로도 쓸 수 있습니다.
 enum 이름으로는 타입 자리에 오는 `bool`, `int`를 쓸 수 없습니다.
@@ -228,9 +228,9 @@ enum 이름으로는 타입 자리에 오는 `bool`, `int`를 쓸 수 없습니�
 | `math.clamp` | 정수, `(` 앞 | `math.clamp(값, 하한, 상한)`: 두 경계 사이로 맞춘 값 |
 | `stage` | 조건, `==`나 `!=`의 어느 쪽이든 | 현재 스테이지를 스테이지 이름과 비교합니다 |
 | `always` | assert, `(` 앞 | `start`에서 도달할 수 있는 모든 상태에서 조건이 참입니다 |
-| `sometimes` | assert, `(` 앞 | `start`에서 도달할 수 있는 어떤 상태에서 조건이 참입니다 |
-| `reaches` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이가 그 엔딩으로 끝납니다. `always`와 `sometimes` 안에서는 그 상태에서 이어지는 플레이를 뜻합니다 |
-| `fires` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이에서 그 규칙이 발동합니다. 인자가 있으면 그 인스턴스 하나를 뜻합니다. `always`와 `sometimes` 안에서는 그 상태에서 이어지는 플레이를 뜻합니다 |
+| `possibly` | assert, `(` 앞 | `start`에서 도달할 수 있는 어떤 상태에서 조건이 참입니다 |
+| `reaches` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이가 그 엔딩으로 끝납니다. `always`와 `possibly` 안에서는 그 상태에서 이어지는 플레이를 뜻합니다 |
+| `fires` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이에서 그 규칙이 발동합니다. 인자가 있으면 그 인스턴스 하나를 뜻합니다. `always`와 `possibly` 안에서는 그 상태에서 이어지는 플레이를 뜻합니다 |
 | `stage` | 문장, `=` 앞 | 다른 스테이지로 옮깁니다. 뒤의 문장도 그대로 실행됩니다 |
 | `if`, `else` | 문장 | 조건에 따라 한쪽 블록만 실행합니다 |
 | `foreach` | 문장, `(T x)` 앞 | 상수마다 블록을 한 번씩 실행합니다 |
@@ -297,7 +297,7 @@ claim       = claim_and { "||" claim_and } ;
 claim_and   = claim_not { "&&" claim_not } ;
 claim_not   = "!" claim_not
             | "(" claim ")"
-            | ( "always" | "sometimes" ) "(" expression ")"
+            | ( "always" | "possibly" ) "(" expression ")"
             | ( "reaches" | "fires" ) "(" reference ")" ;
 ```
 
@@ -390,7 +390,7 @@ ending `둘_다_완료` prints:
 
 ```
 assert 처형만_막는다 always(텐페니_사망 || stage == 결말 || reaches(평화));    // 다른 이유로는 엔딩이 막히지 않음
-assert 놓칠_수_있다 sometimes(!reaches(평화));                              // 엔딩이 막히는 일이 있음
+assert 놓칠_수_있다 possibly(!reaches(평화));                               // 엔딩이 막히는 일이 있음
 ```
 
 주장 하나만 쓰면 시작 상태에 대한 말이고, `always` 안에 쓰면 가는 길의 모든 상태에 대한 말입니다.

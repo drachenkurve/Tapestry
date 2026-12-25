@@ -151,7 +151,7 @@ pub enum ExpressionKind {
     Clamp([usize; 3]),
     // Claims about the whole search, only in an `assert`: the condition holds in every reachable state, or in some.
     Always(usize),
-    Sometimes(usize),
+    Possibly(usize),
     // Some play ends in this ending, or fires this rule.
     Reaches(Reference),
     Fires(Reference),

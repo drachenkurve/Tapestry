@@ -384,9 +384,9 @@ pub struct Model {
     pub rules: Vec<Rule>,
     pub endings: Vec<Ending>,
     pub asserts: Vec<Assert>,
-    // Conditions under `always(...)` and `sometimes(...)`, indexed by Check.
+    // Conditions under `always(...)` and `possibly(...)`, indexed by Check.
     pub always: Vec<Code>,
-    pub sometimes: Vec<Code>,
+    pub possibly: Vec<Code>,
     // What `reaches` and `fires` inside those ask about.
     // Whether a play can still get there from a state is known once the search is done, and then stands behind the variables of the state.
     pub ahead: Vec<Goal>,
@@ -407,7 +407,7 @@ pub enum Goal {
 #[derive(Debug, Clone)]
 pub enum Check {
     Always(usize),
-    Sometimes(usize),
+    Possibly(usize),
     Reaches(usize),
     // Some instance of a rule fires, or the one watched instance does.
     Fires(usize),

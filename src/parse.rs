@@ -33,7 +33,7 @@ const TYPE_WORDS: [&str; 4] = ["bool", "int", "clamp", "const"];
 // `stage` is reserved too, as the current stage, and the folds and `print` are keywords only where their grammar fits.
 const RESERVED: [&str; 24] = [
     "import", "export", "enum", "const", "clamp", "start", "ending", "assert", "checkpoint", "rule", "fallback", "optional", "limit", "total", "when", "if", "else", "foreach", "return",
-    "always", "sometimes", "inevitably", "reaches", "fires",
+    "always", "possibly", "inevitably", "reaches", "fires",
 ];
 
 const DECLARATION_WORDS: [&str; 11] = ["import", "enum", "bool", "int", "clamp", "const", "start", "stage", "ending", "assert", "checkpoint"];
@@ -44,7 +44,7 @@ const BRACKETS: [(&str, Brackets, &str); 2] = [("[", Brackets::Square, "]"), ("(
 
 const FOLDS: [(&str, Fold); 6] = [("all", Fold::All), ("any", Fold::Any), ("count", Fold::Count), ("sum", Fold::Sum), ("min", Fold::Min), ("max", Fold::Max)];
 
-const CLAIMS: [(&str, Function); 4] = [("always", Function::Always), ("sometimes", Function::Sometimes), ("reaches", Function::Reaches), ("fires", Function::Fires)];
+const CLAIMS: [(&str, Function); 4] = [("always", Function::Always), ("possibly", Function::Possibly), ("reaches", Function::Reaches), ("fires", Function::Fires)];
 
 const ASSIGNMENTS: [(&str, Option<Arithmetic>); 6] = [
     ("=", None),
@@ -59,7 +59,7 @@ const ASSIGNMENTS: [(&str, Option<Arithmetic>); 6] = [
 #[derive(Clone, Copy, PartialEq)]
 enum Claims {
     None,
-    // Inside `always` and `sometimes`, about the state: `reaches` and `fires`.
+    // Inside `always` and `possibly`, about the state: `reaches` and `fires`.
     Ahead,
     All,
 }
@@ -113,7 +113,7 @@ enum Function {
     Max,
     Clamp,
     Always,
-    Sometimes,
+    Possibly,
     Reaches,
     Fires,
 }
@@ -1033,7 +1033,7 @@ impl Parser<'_> {
             } else if let Some(function) = self.built_in()? {
                 self.expect_symbol("(")?;
                 let claims = self.claims;
-                if matches!(function, Function::Always | Function::Sometimes) {
+                if matches!(function, Function::Always | Function::Possibly) {
                     self.claims = Claims::Ahead;
                 }
 
@@ -1130,7 +1130,7 @@ impl Parser<'_> {
 
         Ok(match (function, &inside.kind) {
             (Function::Always, _) => ExpressionKind::Always(argument),
-            (Function::Sometimes, _) => ExpressionKind::Sometimes(argument),
+            (Function::Possibly, _) => ExpressionKind::Possibly(argument),
             (Function::Reaches, ExpressionKind::Name(reference)) => ExpressionKind::Reaches(reference.clone()),
             (Function::Fires, ExpressionKind::Name(reference)) => ExpressionKind::Fires(reference.clone()),
             _ => {
