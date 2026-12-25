@@ -31,9 +31,9 @@ const TYPE_WORDS: [&str; 4] = ["bool", "int", "clamp", "const"];
 
 // The words that give a story its shape; none of them can be a name.
 // `stage` is reserved too, as the current stage, and the folds and `print` are keywords only where their grammar fits.
-const RESERVED: [&str; 24] = [
+const RESERVED: [&str; 26] = [
     "import", "export", "enum", "const", "clamp", "start", "ending", "assert", "checkpoint", "rule", "fallback", "optional", "limit", "total", "when", "if", "else", "foreach", "return",
-    "invariably", "possibly", "inevitably", "reaches", "fires",
+    "invariably", "possibly", "inevitably", "reaches", "fires", "true", "false",
 ];
 
 const DECLARATION_WORDS: [&str; 11] = ["import", "enum", "bool", "int", "clamp", "const", "start", "stage", "ending", "assert", "checkpoint"];
@@ -226,8 +226,7 @@ impl Parser<'_> {
         }
 
         match word {
-            // A fold written the old way, `all(T x) body`, is still read as one, to say where its body goes.
-            "all" | "any" | "count" | "sum" | "min" | "max" => self.is_binder_at(1, &[",", ")"]),
+            "all" | "any" | "count" | "sum" | "min" | "max" => self.is_binder_at(1, &[","]),
             "print" => self.is_symbol_at(1, "("),
             _ => true,
         }
@@ -402,24 +401,19 @@ impl Parser<'_> {
         Ok(Parameter { type_name: TypeName::Enum(self.path()?), name: self.value_name()? })
     }
 
-    // `word(T x)` after `is_keyword(word)` was checked.
-    // `all(T x,`: the body follows, up to the `)`.
-    fn fold_binder(&mut self, word: &str) -> Result<Parameter, Diagnostic> {
+    // `all(T x,` after `is_keyword(word)` was checked: the body follows, up to the `)`.
+    fn fold_binder(&mut self) -> Result<Parameter, Diagnostic> {
         self.keyword();
         self.advance();
         let parameter = self.enum_parameter()?;
-        if self.is_symbol(")") {
-            let note = format!("write `{word}(T {}, body)`", parameter.name.text);
-            return Err(Diagnostic::error("the body of a fold goes inside its brackets", self.span(), "expected `,`").note(note));
-        }
-
         self.expect_symbol(",")?;
         Ok(parameter)
     }
 
+    // `foreach (T x)`.
     fn binder(&mut self) -> Result<Parameter, Diagnostic> {
         self.keyword();
-        self.advance();
+        self.expect_symbol("(")?;
         let parameter = self.enum_parameter()?;
         self.expect_symbol(")")?;
         Ok(parameter)
@@ -1067,8 +1061,8 @@ impl Parser<'_> {
                 Some(Open::Prefix(Prefix::Not, span.start))
             } else if self.eat_symbol("(") {
                 Some(Open::Group(span.start))
-            } else if let Some((word, fold)) = FOLDS.into_iter().find(|(word, _)| self.is_keyword(word)) {
-                Some(Open::Fold(fold, self.fold_binder(word)?, span.start))
+            } else if let Some((_, fold)) = FOLDS.into_iter().find(|(word, _)| self.is_keyword(word)) {
+                Some(Open::Fold(fold, self.fold_binder()?, span.start))
             } else if let Some(function) = self.built_in()? {
                 self.expect_symbol("(")?;
                 let claims = self.claims;
@@ -1106,7 +1100,16 @@ impl Parser<'_> {
                 self.keywords.push(span.clone());
             }
 
-            let path = if self.is_word_at(0, STAGE) { Path { around: Vec::new(), name: self.word()? } } else { self.path()? };
+            // A built-in value is no name, so its word is taken as it is.
+            let path = if [STAGE, "true", "false"].iter().any(|word| self.is_word_at(0, word)) {
+                let Token { kind: TokenKind::Word(text), span } = self.advance() else {
+                    unreachable!("a word was just seen")
+                };
+
+                Path { around: Vec::new(), name: Name { text, span } }
+            } else {
+                self.path()?
+            };
             let written = BRACKETS.into_iter().find(|(open, ..)| self.eat_symbol(open)).map_or(Brackets::None, |(_, brackets, _)| brackets);
             if written != Brackets::None && !(written == Brackets::Round && self.eat_symbol(")")) {
                 open.push(Open::Arguments { path, brackets: written, first: operands.len() });
@@ -1157,7 +1160,7 @@ impl Parser<'_> {
             (Function::Min, &[a, b]) => return Ok(ExpressionKind::Arithmetic(Arithmetic::Min, a, b)),
             (Function::Max, &[a, b]) => return Ok(ExpressionKind::Arithmetic(Arithmetic::Max, a, b)),
             (Function::Clamp, &[value, low, high]) => return Ok(ExpressionKind::Clamp([value, low, high])),
-            (Function::Min | Function::Max, _) => return wrong("write `math.min(a, b)`; for one value per constant, write `min(T x) a[x]`"),
+            (Function::Min | Function::Max, _) => return wrong("write `math.min(a, b)`; for one value per constant, write `min(T x, a[x])`"),
             (Function::Clamp, _) => return wrong("write `math.clamp(value, low, high)`"),
             (_, &[argument]) => argument,
             _ => return wrong("it takes one condition or one name"),

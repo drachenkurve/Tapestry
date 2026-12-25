@@ -2040,7 +2040,7 @@ impl<'a> Grounder<'a> {
         let chosen = self.arguments(reference, &types, bindings)?;
         let constants: Option<Vec<usize>> = chosen.iter().map(|chosen| if let Chosen::Constant(constant) = chosen { Some(*constant) } else { None }).collect();
         if constants.is_none() {
-            self.errors.push(Diagnostic::error("a claim names one instance of a rule, whatever the state is", reference.span.clone(), "follows the state").note("write the constants of the instance, as in `fires(rule(constant))`"));
+            self.errors.push(Diagnostic::error("a claim names one instance of a rule, whatever the state is", reference.span.clone(), "follows the state").note("write the constants of the instance, as in `fires(rule[constant])`"));
         }
 
         self.schemas[schema].instances.get(&constants?).copied()

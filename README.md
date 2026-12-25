@@ -193,7 +193,7 @@ What each block holds:
 
 ### Keywords
 
-These words are reserved and cannot be names: `import`, `export`, `enum`, `const`, `clamp`, `start`, `ending`, `assert`, `checkpoint`, `rule`, `fallback`, `optional`, `limit`, `total`, `when`, `if`, `else`, `foreach`, `return`, `invariably`, `possibly`, `inevitably`, `reaches`, `fires`.
+These words are reserved and cannot be names: `true`, `false`, `import`, `export`, `enum`, `const`, `clamp`, `start`, `ending`, `assert`, `checkpoint`, `rule`, `fallback`, `optional`, `limit`, `total`, `when`, `if`, `else`, `foreach`, `return`, `invariably`, `possibly`, `inevitably`, `reaches`, `fires`.
 `stage` is reserved too: it is a built-in value, the stage the play is in.
 The folds `all`, `any`, `count`, `sum`, `min`, `max` and `print` are keywords only where their grammar fits, so they can also be names.
 An enum cannot be called `bool` or `int`, which stand where a type is written.
@@ -207,7 +207,7 @@ An enum cannot be called `bool` or `int`, which stand where a type is written.
 | `int` | declaration, before `[min, max]` | an integer variable with a range, optionally one per constant |
 | `int` | declaration, before `name(` | a function that gives an integer |
 | the name of an enum | declaration, before `name(` | a function that gives a constant of the enum |
-| `const` | declaration and statement, before a type | a named `bool`, `int` or enum value that never changes, set before the play, or at its line in a block; with `[ ]` a table, one value per constant |
+| `const` | declaration and statement, before a type | a named `bool`, `int` or enum value that never changes, set before the play, or at its line in a block; with `[ ]`, outside a block only, a table, one value per constant |
 | `start` | directive | the first stage of the main play |
 | `stage` | declaration | a group of rules; only the current stage's rules can fire |
 | `ending` | declaration | an end of play, matched in order when nothing applies |
@@ -221,9 +221,9 @@ An enum cannot be called `bool` or `int`, which stand where a type is written.
 | `when` | rule head, ending | the condition under which the rule fires or the ending matches |
 | `clamp` | declaration, before `int` | out-of-range results stop at the bound instead of failing |
 | `true`, `false` | `bool` value | the two bool values |
-| `all`, `any` | condition, before `(T x)` | holds for every or some constant |
-| `count` | integer, before `(T x)` | how many constants satisfy a condition |
-| `sum`, `min`, `max` | integer, before `(T x)` | the sum, least or most of an integer over the constants |
+| `all`, `any` | condition, before `(T x, ...)` | holds for every or some constant |
+| `count` | integer, before `(T x, ...)` | how many constants satisfy a condition |
+| `sum`, `min`, `max` | integer, before `(T x, ...)` | the sum, least or most of an integer over the constants |
 | `math.min`, `math.max` | integer, before `(` | the lesser or greater of two integers |
 | `math.clamp` | integer, before `(` | `math.clamp(value, low, high)`: the value, kept between two bounds |
 | `stage` | condition, on either side of `==` or `!=` | compares the current stage with a stage name |
@@ -231,7 +231,7 @@ An enum cannot be called `bool` or `int`, which stand where a type is written.
 | `possibly` | assert, before `(` | some state reached from `start` satisfies the condition |
 | `inevitably` | assert, before `(` | every play from `start` comes to a state where the condition holds; inside `invariably` and `possibly`, every play that goes on from that state |
 | `reaches` | assert, before `(` | some play from `start` ends in the ending; inside `invariably` and `possibly`, one that goes on from that state |
-| `fires` | assert, before `(` | some play from `start` fires the rule, or with `[ ]` that one instance; inside `invariably` and `possibly`, one that goes on from that state |
+| `fires` | assert, before `(` | some play from `start` fires some instance of the rule, or with `[ ]` that one instance; inside `invariably` and `possibly`, one that goes on from that state |
 | `stage` | statement, before `=` | goes on in another stage; the statements after it still run |
 | `if`, `else` | statement | runs one block or the other |
 | `foreach` | statement, before `(T x)` | runs a block once per constant |
@@ -252,7 +252,7 @@ declaration = "import" path ";"
             | [ "export" ] type name "(" [ parameter { "," parameter } ] ")" block
             | [ "export" ] "stage" name "{" { rule } "}"
             | [ "export" ] "ending" name [ "when" "(" expression ")" ] ( block | ";" )
-            | "ending" path ";"    (* an ending of another file, placed here; only in the checked file *)
+            | "ending" name "." path ";"    (* an ending of another file, placed here; only in the checked file *)
             | "checkpoint" name block
             | "assert" name claim ";" ;
 type        = "bool" | "int" | path ;
@@ -278,8 +278,7 @@ text        = quoted | "$" quoted ;    (* "{" expression "}" in the second shows
 
 expression  = conjunction { "||" conjunction } ;
 conjunction = equality { "&&" equality } ;
-equality    = comparison [ ( "==" | "!=" ) comparison ] ;
-comparison  = sum [ ( "<" | "<=" | ">" | ">=" ) sum ] ;
+equality    = sum [ ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) sum ] ;    (* one comparison; two in a row need ( ) *)
 sum         = product { ( "+" | "-" ) product } ;
 product     = prefix { ( "*" | "/" | "%" ) prefix } ;
 prefix      = { "!" | "-" } operand ;
@@ -320,7 +319,7 @@ target      = "reaches" "(" path ")"
 - There is no `float`, `++`, `--`, `?:` or `switch`. Write a ratio as `int[0, 100] chance = 50;`.
 - Names can be any Unicode identifier.
 
-Range bounds, `limit`, start values and a `const` outside a block are set before the play, so they cannot read a variable.
+Range bounds, `limit`, `total`, start values and a `const` outside a block are set before the play, so they cannot read a variable.
 
 ### Operators
 
@@ -360,6 +359,7 @@ One file is one module. `import common.state;` names `common/state.tap`.
 - Other files see only names with `export`. The constants of an `enum` and the rules of a `stage` go with it.
 - Imported names are not passed on. Files can import each other.
 - An own name comes first. If two files export the same name, write `state.caps`.
+- `town.help` is the rule of the stage `town`; where that stage has none, the one of the module `town`. If both have it, write `town.<stage>.help`.
 
 `start` stands only in the file that is checked. A file without `start` has only its names and types checked.
 

@@ -193,7 +193,7 @@ ending 그_외;                                 // 조건 없음: 항상 맞습�
 
 ### 키워드
 
-다음 단어는 예약어라서 이름으로 쓸 수 없습니다: `import`, `export`, `enum`, `const`, `clamp`, `start`, `ending`, `assert`, `checkpoint`, `rule`, `fallback`, `optional`, `limit`, `total`, `when`, `if`, `else`, `foreach`, `return`, `invariably`, `possibly`, `inevitably`, `reaches`, `fires`.
+다음 단어는 예약어라서 이름으로 쓸 수 없습니다: `true`, `false`, `import`, `export`, `enum`, `const`, `clamp`, `start`, `ending`, `assert`, `checkpoint`, `rule`, `fallback`, `optional`, `limit`, `total`, `when`, `if`, `else`, `foreach`, `return`, `invariably`, `possibly`, `inevitably`, `reaches`, `fires`.
 `stage`도 예약어입니다. 현재 스테이지를 뜻하는 내장 값입니다.
 fold인 `all`, `any`, `count`, `sum`, `min`, `max`와 `print`는 문법이 맞는 자리에서만 키워드라서 이름으로도 쓸 수 있습니다.
 enum 이름으로는 타입 자리에 오는 `bool`, `int`를 쓸 수 없습니다.
@@ -207,7 +207,7 @@ enum 이름으로는 타입 자리에 오는 `bool`, `int`를 쓸 수 없습니�
 | `int` | 선언, `[min, max]` 앞 | 범위가 있는 정수 변수. 상수마다 하나씩 둘 수도 있습니다 |
 | `int` | 선언, `이름(` 앞 | 정수를 돌려주는 함수 |
 | enum 이름 | 선언, `이름(` 앞 | 그 enum의 상수를 돌려주는 함수 |
-| `const` | 선언과 문장, 타입 앞 | 이름 붙인 `bool`, `int`, enum 값. 블록 밖에서는 플레이 전에, 블록 안에서는 그 줄에서 정해지고 바뀌지 않습니다. `[ ]`가 있으면 상수마다 값이 하나씩 있는 표입니다 |
+| `const` | 선언과 문장, 타입 앞 | 이름 붙인 `bool`, `int`, enum 값. 블록 밖에서는 플레이 전에, 블록 안에서는 그 줄에서 정해지고 바뀌지 않습니다. 블록 밖에서 `[ ]`가 있으면 상수마다 값이 하나씩 있는 표입니다 |
 | `start` | 지시 | 메인 플레이의 첫 스테이지 |
 | `stage` | 선언 | 규칙의 묶음. 현재 스테이지의 규칙만 발동합니다 |
 | `ending` | 선언 | 플레이의 끝. 적용할 규칙이 없을 때 적힌 순서대로 맞춰 봅니다 |
@@ -221,9 +221,9 @@ enum 이름으로는 타입 자리에 오는 `bool`, `int`를 쓸 수 없습니�
 | `when` | 규칙 머리, 엔딩 | 규칙이 발동하거나 엔딩이 맞는 조건 |
 | `clamp` | 선언, `int` 앞 | 범위를 넘으면 오류 대신 경계에서 멈춥니다 |
 | `true`, `false` | `bool` 값 | bool의 두 값 |
-| `all`, `any` | 조건, `(T x)` 앞 | 모든 상수 또는 어떤 상수에 대해 성립합니다 |
-| `count` | 정수, `(T x)` 앞 | 조건을 만족하는 상수의 개수 |
-| `sum`, `min`, `max` | 정수, `(T x)` 앞 | 모든 상수에 걸친 정수의 합, 최솟값, 최댓값 |
+| `all`, `any` | 조건, `(T x, ...)` 앞 | 모든 상수 또는 어떤 상수에 대해 성립합니다 |
+| `count` | 정수, `(T x, ...)` 앞 | 조건을 만족하는 상수의 개수 |
+| `sum`, `min`, `max` | 정수, `(T x, ...)` 앞 | 모든 상수에 걸친 정수의 합, 최솟값, 최댓값 |
 | `math.min`, `math.max` | 정수, `(` 앞 | 두 정수 중 작은 값, 큰 값 |
 | `math.clamp` | 정수, `(` 앞 | `math.clamp(값, 하한, 상한)`: 두 경계 사이로 맞춘 값 |
 | `stage` | 조건, `==`나 `!=`의 어느 쪽이든 | 현재 스테이지를 스테이지 이름과 비교합니다 |
@@ -231,7 +231,7 @@ enum 이름으로는 타입 자리에 오는 `bool`, `int`를 쓸 수 없습니�
 | `possibly` | assert, `(` 앞 | `start`에서 도달할 수 있는 어떤 상태에서 조건이 참입니다 |
 | `inevitably` | assert, `(` 앞 | `start`에서 시작한 모든 플레이가 조건이 참인 상태에 닿습니다. `invariably`와 `possibly` 안에서는 그 상태에서 이어지는 모든 플레이가 닿습니다 |
 | `reaches` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이가 그 엔딩으로 끝납니다. `invariably`와 `possibly` 안에서는 그 상태에서 이어지는 플레이를 뜻합니다 |
-| `fires` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이에서 그 규칙이 발동합니다. `[ ]`가 있으면 그 인스턴스 하나를 뜻합니다. `invariably`와 `possibly` 안에서는 그 상태에서 이어지는 플레이를 뜻합니다 |
+| `fires` | assert, `(` 앞 | `start`에서 시작한 어떤 플레이에서 그 규칙의 어떤 인스턴스가 발동합니다. `[ ]`가 있으면 그 인스턴스 하나를 뜻합니다. `invariably`와 `possibly` 안에서는 그 상태에서 이어지는 플레이를 뜻합니다 |
 | `stage` | 문장, `=` 앞 | 다른 스테이지로 옮깁니다. 뒤의 문장도 그대로 실행됩니다 |
 | `if`, `else` | 문장 | 조건에 따라 한쪽 블록만 실행합니다 |
 | `foreach` | 문장, `(T x)` 앞 | 상수마다 블록을 한 번씩 실행합니다 |
@@ -252,7 +252,7 @@ declaration = "import" path ";"
             | [ "export" ] type name "(" [ parameter { "," parameter } ] ")" block
             | [ "export" ] "stage" name "{" { rule } "}"
             | [ "export" ] "ending" name [ "when" "(" expression ")" ] ( block | ";" )
-            | "ending" path ";"    (* 다른 파일의 엔딩을 이 자리에 둠, 검사하는 파일에서만 *)
+            | "ending" name "." path ";"    (* 다른 파일의 엔딩을 이 자리에 둠, 검사하는 파일에서만 *)
             | "checkpoint" name block
             | "assert" name claim ";" ;
 type        = "bool" | "int" | path ;
@@ -278,8 +278,7 @@ text        = quoted | "$" quoted ;    (* "{" expression "}" in the second shows
 
 expression  = conjunction { "||" conjunction } ;
 conjunction = equality { "&&" equality } ;
-equality    = comparison [ ( "==" | "!=" ) comparison ] ;
-comparison  = sum [ ( "<" | "<=" | ">" | ">=" ) sum ] ;
+equality    = sum [ ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) sum ] ;    (* 비교는 하나만, 둘을 이으려면 ( ) *)
 sum         = product { ( "+" | "-" ) product } ;
 product     = prefix { ( "*" | "/" | "%" ) prefix } ;
 prefix      = { "!" | "-" } operand ;
@@ -320,7 +319,7 @@ target      = "reaches" "(" path ")"
 - `float`, `++`, `--`, `?:`, `switch`는 없습니다. 비율은 `int[0, 100] 확률 = 50;`처럼 씁니다.
 - 이름에는 한글을 포함한 유니코드 식별자를 쓸 수 있습니다.
 
-범위의 경계, `limit`, 시작값, 블록 밖의 `const`는 플레이 전에 정해지므로 변수를 읽을 수 없습니다.
+범위의 경계, `limit`, `total`, 시작값, 블록 밖의 `const`는 플레이 전에 정해지므로 변수를 읽을 수 없습니다.
 
 ### 연산자
 
@@ -360,6 +359,7 @@ target      = "reaches" "(" path ")"
 - 다른 파일에서는 `export`한 이름만 보입니다. `enum`의 상수와 `stage`의 규칙은 함께 내보냅니다.
 - `import`한 이름은 다시 전달되지 않습니다. 파일끼리 서로 `import`해도 됩니다.
 - 자기 파일의 이름이 먼저입니다. 두 파일이 같은 이름을 내보내면 `상태.캡`처럼 씁니다.
+- `마을.돕기`는 스테이지 `마을`의 규칙입니다. 그 스테이지에 없으면 모듈 `마을`의 규칙입니다. 둘 다 있으면 `마을.<스테이지>.돕기`로 씁니다.
 
 `start`는 검사하는 파일에만 씁니다. `start`가 없는 파일은 이름과 타입만 검사합니다.
 

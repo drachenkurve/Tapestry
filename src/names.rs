@@ -380,7 +380,17 @@ impl Names {
         let mut modules = vec![from];
         if let Some((stage, around)) = path.around.split_last() {
             let stage = Path { around: around.to_vec(), name: stage.clone() };
+            let in_module = |module: usize| self.modules[module].rules.get(n).is_some_and(|rules| !rules.is_empty());
             match (self.find(&stage, &[Space::Stage], "stage"), self.module(&path.around, from)) {
+                // Where the stage has no such rule, the module of that name is meant.
+                (Ok(symbol), Ok(module)) if in_module(module) => {
+                    if !self.rules.contains_key(&(symbol, n.clone())) {
+                        modules = vec![module];
+                    } else {
+                        let error = Diagnostic::error(format!("`{}` is both a stage and a module with the rule `{n}`", stage.name.text), path.span(), "ambiguous");
+                        return Err(error.note(format!("name the stage of the module, as in `{}.<stage>.{n}`", stage.name.text)));
+                    }
+                }
                 (Ok(stage), _) => return self.rules.get(&(stage, n.clone())).copied().ok_or_else(unknown),
                 (Err(_), Ok(module)) => modules = vec![module],
                 (Err(error), Err(_)) => return Err(error),
