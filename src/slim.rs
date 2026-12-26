@@ -1,5 +1,4 @@
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::model::{Change, Code, Model, Op, Part, ReadSets, Rule};
@@ -12,46 +11,95 @@ const ALWAYS: [Op; 1] = [Op::Constant(true)];
 pub fn slim(model: &Model) -> Model {
     let mut model = model.clone();
     let count = model.variables.len();
-    let mut writes = vec![0usize; count];
-    let mut readers = vec![Vec::new(); count];
-    let mut sets = ReadSets::default();
-    for (index, rule) in model.rules.iter().enumerate() {
-        written(rule).for_each(|variable| writes[variable] += 1);
-        let mut read: Vec<usize> = rule_codes(rule).flat_map(|code| sets.of(code)).filter(|&variable| variable < count).collect();
-        read.sort_unstable();
-        read.dedup();
-        read.into_iter().for_each(|variable| readers[variable].push(index));
-    }
-
     let starts_fixed: Vec<bool> =
         model.variables.iter().enumerate().map(|(v, variable)| model.checkpoints.iter().all(|checkpoint| checkpoint.state[v + 1] == variable.initial)).collect();
+    let mut writes = vec![0usize; count];
+    model.rules.iter().flat_map(written).for_each(|variable| writes[variable] += 1);
     let mut fixed: Vec<Option<i64>> = (0..count).map(|v| (writes[v] == 0 && starts_fixed[v]).then_some(model.variables[v].initial)).collect();
-    // A rule that never applies writes nothing, which can fix more variables, which can settle more rules.
-    // Rules wait by their size, smallest first: a large rule that reads many variables settled one after another is settled once after them, not again for each.
-    let size = |rule: &Rule| rule_codes(rule).map(|code| code.steps.len()).sum::<usize>();
-    let mut waiting: BinaryHeap<Reverse<(usize, usize)>> = model.rules.iter().enumerate().map(|(index, rule)| Reverse((size(rule), index))).collect();
-    let mut queued = vec![true; model.rules.len()];
-    while let Some(Reverse((_, index))) = waiting.pop() {
-        queued[index] = false;
-        let rule = &mut model.rules[index];
-        let before: Vec<usize> = written(rule).collect();
-        settle_rule(rule, &fixed);
-        written(rule).for_each(|variable| writes[variable] += 1);
-        for variable in before {
-            writes[variable] -= 1;
-            if writes[variable] > 0 || !starts_fixed[variable] || fixed[variable].is_some() {
+
+    // A rule that never applies writes nothing, and neither does a block never taken, which can fix more variables, which can settle more conditions.
+    // Only the conditions decide what is written, so only they are settled again, each when a variable it reads is fixed; the rest is settled once at the end.
+    let mut flows: Vec<Flow> = Vec::with_capacity(model.rules.len());
+    let mut readers: Vec<Vec<(usize, usize)>> = vec![Vec::new(); count];
+    let mut sets = ReadSets::default();
+    let mut left: Vec<usize> = Vec::new();
+    let initial: Vec<i64> = model.variables.iter().map(|variable| variable.initial).collect();
+    let fix = |variable: usize, writes: &mut [usize], fixed: &mut [Option<i64>], left: &mut Vec<usize>| {
+        writes[variable] -= 1;
+        if writes[variable] == 0 && starts_fixed[variable] && fixed[variable].is_none() {
+            fixed[variable] = Some(initial[variable]);
+            left.push(variable);
+        }
+    };
+    for (index, rule) in model.rules.iter_mut().enumerate() {
+        settle_condition(&mut rule.condition, &fixed);
+        for change in &mut rule.changes {
+            if let Change::Unless(condition, _) = change {
+                settle_condition(condition, &fixed);
+            }
+        }
+
+        let parts = std::iter::once((CONDITION, &rule.condition)).chain(rule.changes.iter().enumerate().filter_map(|(at, change)| if let Change::Unless(condition, _) = change { Some((at, condition)) } else { None }));
+        for (part, code) in parts {
+            let mut read: Vec<usize> = sets.of(code).into_iter().filter(|&variable| variable < count).collect();
+            read.sort_unstable();
+            read.dedup();
+            read.into_iter().for_each(|variable| readers[variable].push((index, part)));
+        }
+
+        let flow = Flow::new(&rule.changes);
+        for (at, change) in rule.changes.iter().enumerate() {
+            if let Change::Update { variable, .. } | Change::Set { variable, .. } = change
+                && !flow.reached[at]
+            {
+                fix(*variable, &mut writes, &mut fixed, &mut left);
+            }
+        }
+
+        flows.push(flow);
+        if rule.condition.steps == NEVER {
+            flows[index].cut(&rule.changes, ENTRY, &mut |variable| fix(variable, &mut writes, &mut fixed, &mut left));
+        }
+    }
+
+    while let Some(variable) = left.pop() {
+        for (index, part) in std::mem::take(&mut readers[variable]) {
+            let rule = &mut model.rules[index];
+            if part == CONDITION {
+                let before = rule.condition.steps == NEVER;
+                settle_condition(&mut rule.condition, &fixed);
+                if !before && rule.condition.steps == NEVER {
+                    flows[index].cut(&rule.changes, ENTRY, &mut |variable| fix(variable, &mut writes, &mut fixed, &mut left));
+                }
+
                 continue;
             }
 
-            fixed[variable] = Some(model.variables[variable].initial);
-            for reader in std::mem::take(&mut readers[variable]) {
-                if !queued[reader] {
-                    queued[reader] = true;
-                    waiting.push(Reverse((size(&model.rules[reader]), reader)));
-                }
+            if !flows[index].reached[part] {
+                continue;
+            }
+
+            let Change::Unless(condition, to) = &mut rule.changes[part] else {
+                continue;
+            };
+
+            let before = decided(condition);
+            settle_condition(condition, &fixed);
+            // A condition that never holds leaves out the block after it, and one that always holds the jump past it.
+            let cut = match (before, decided(condition)) {
+                (None, Some(false)) => Some(part + 1),
+                (None, Some(true)) => Some(*to),
+                _ => None,
+            };
+            if let Some(cut) = cut {
+                flows[index].cut(&rule.changes, cut, &mut |variable| fix(variable, &mut writes, &mut fixed, &mut left));
             }
         }
     }
+
+    model.rules.iter_mut().for_each(|rule| settle_rule(rule, &fixed));
+    let mut writes = vec![0usize; count];
+    model.rules.iter().flat_map(written).for_each(|variable| writes[variable] += 1);
 
     model.invariably.iter_mut().chain(&mut model.possibly).chain(&mut model.nested).for_each(|condition| settle_condition(condition, &fixed));
     let rules = &model.rules;
@@ -63,6 +111,78 @@ pub fn slim(model: &Model) -> Model {
 
     drop_unused(&mut model, &writes);
     model
+}
+
+// The part of a rule that is its condition, and the place before its first change.
+const CONDITION: usize = usize::MAX;
+const ENTRY: usize = usize::MAX;
+
+// Which changes of a rule can be taken, with how many ways lead to each place: one past the changes is where they end.
+// The ways only lead forward, so a place no way leads to any more is never taken, and neither is what only it leads to.
+struct Flow {
+    ways: Vec<u32>,
+    reached: Vec<bool>,
+}
+
+impl Flow {
+    fn new(changes: &[Change]) -> Self {
+        let mut flow = Flow { ways: vec![0; changes.len() + 1], reached: vec![false; changes.len() + 1] };
+        flow.ways[0] = 1;
+        for at in 0..changes.len() {
+            flow.reached[at] = flow.ways[at] > 0;
+            if flow.reached[at] {
+                leads(changes, at).into_iter().flatten().for_each(|to| flow.ways[to] += 1);
+            }
+        }
+
+        flow.reached[changes.len()] = flow.ways[changes.len()] > 0;
+        flow
+    }
+
+    // Takes away one way to a place, from the start of the rule with ENTRY, and with it what is no longer taken; each write left out is told.
+    fn cut(&mut self, changes: &[Change], to: usize, left_out: &mut impl FnMut(usize)) {
+        // The way asked for, then those of each place no longer taken.
+        let mut lost = vec![if to == ENTRY { 0 } else { to }];
+        while let Some(at) = lost.pop() {
+            self.ways[at] -= 1;
+            if self.ways[at] > 0 || !self.reached[at] {
+                continue;
+            }
+
+            self.reached[at] = false;
+            let Some(change) = changes.get(at) else {
+                continue;
+            };
+
+            if let Change::Update { variable, .. } | Change::Set { variable, .. } = change {
+                left_out(*variable);
+            }
+
+            lost.extend(leads(changes, at).into_iter().flatten());
+        }
+    }
+}
+
+// Where a change leads, as its condition is settled now.
+fn leads(changes: &[Change], at: usize) -> [Option<usize>; 2] {
+    match &changes[at] {
+        Change::Unless(condition, to) => match decided(condition) {
+            Some(false) => [Some(*to), None],
+            Some(true) => [Some(at + 1), None],
+            None => [Some(at + 1), Some(*to)],
+        },
+        Change::Skip(to) => [Some(*to), None],
+        _ => [Some(at + 1), None],
+    }
+}
+
+// Whether a settled condition always or never holds, if it is one of those.
+fn decided(condition: &Code) -> Option<bool> {
+    match condition.steps.as_slice() {
+        steps if steps == NEVER => Some(false),
+        steps if steps == ALWAYS => Some(true),
+        _ => None,
+    }
 }
 
 // Leaves out the variables that nothing writes or reads any more, and numbers the others again.
@@ -176,17 +296,6 @@ fn change_codes<'a>(change: &'a mut Change, out: &mut Vec<&'a mut Code>) {
 }
 
 // The codes of a rule that are settled; what it prints is left as it is.
-fn rule_codes(rule: &Rule) -> impl Iterator<Item = &Code> {
-    std::iter::once(&rule.condition).chain(rule.changes.iter().filter_map(settled_code))
-}
-
-fn settled_code(change: &Change) -> Option<&Code> {
-    match change {
-        Change::Unless(code, _) | Change::Update { amount: code, .. } | Change::Set { value: code, .. } | Change::Keep(_, code) => Some(code),
-        Change::Print(_) | Change::Move(_) | Change::Skip(_) => None,
-    }
-}
-
 fn written(rule: &Rule) -> impl Iterator<Item = usize> {
     rule.changes.iter().filter_map(|change| if let Change::Update { variable, .. } | Change::Set { variable, .. } = change { Some(*variable) } else { None })
 }

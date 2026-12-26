@@ -17,6 +17,8 @@ pub struct Index {
     // By where they start.
     pub occurrences: Vec<Occurrence>,
     pub keywords: Vec<Span>,
+    // The places in `occurrences` of each symbol.
+    by_symbol: HashMap<usize, Vec<usize>>,
     // Parameters and local consts around the part being looked through, and the ones in scope by name, innermost last.
     scope: Vec<usize>,
     in_scope: HashMap<String, Vec<usize>>,
@@ -34,7 +36,7 @@ enum Visit<'a> {
 
 impl Index {
     pub fn new(loaded: &Loaded) -> Index {
-        let mut index = Index { names: Names::new(loaded), occurrences: Vec::new(), keywords: loaded.keywords.clone(), scope: Vec::new(), in_scope: HashMap::new() };
+        let mut index = Index { names: Names::new(loaded), occurrences: Vec::new(), keywords: loaded.keywords.clone(), by_symbol: HashMap::new(), scope: Vec::new(), in_scope: HashMap::new() };
         let declarations = index.names.symbols.iter().enumerate().filter(|(_, symbol)| symbol.kind != SymbolKind::Module);
         index.occurrences = declarations.map(|(i, symbol)| Occurrence { span: symbol.span.clone(), symbol: i, declaration: true }).collect();
         for item in loaded.items() {
@@ -42,16 +44,29 @@ impl Index {
         }
 
         index.occurrences.sort_by_key(|o| o.span.start);
+        index.keywords.sort_by_key(|span| span.start);
+        for (i, occurrence) in index.occurrences.iter().enumerate() {
+            index.by_symbol.entry(occurrence.symbol).or_default().push(i);
+        }
+
         index
     }
 
     // The occurrence under an offset; the end of a name still counts, so a cursor right after it works.
+    // Names do not overlap, so the ones that can hold it are just before where the later ones start.
     pub fn at(&self, offset: usize) -> Option<&Occurrence> {
-        self.occurrences.iter().find(|o| o.span.start <= offset && offset <= o.span.end)
+        let after = self.occurrences.partition_point(|o| o.span.start <= offset);
+        self.occurrences[..after].iter().rev().take_while(|o| o.span.end >= offset).filter(|o| o.span.start <= offset).last()
     }
 
     pub fn uses_of(&self, symbol: usize) -> impl Iterator<Item = &Occurrence> {
-        self.occurrences.iter().filter(move |o| o.symbol == symbol)
+        self.by_symbol.get(&symbol).into_iter().flatten().map(|&i| &self.occurrences[i])
+    }
+
+    // The symbols declared at a place.
+    pub fn declared_at(&self, start: usize) -> impl Iterator<Item = usize> + '_ {
+        let first = self.occurrences.partition_point(|o| o.span.start < start);
+        self.occurrences[first..].iter().take_while(move |o| o.span.start == start).filter(|o| o.declaration).map(|o| o.symbol)
     }
 
     pub fn within(&self, span: &Span) -> &[Occurrence] {
@@ -95,15 +110,16 @@ impl Index {
 
     fn rule(&mut self, reference: &Reference, inside: &mut Vec<Visit>) {
         let path = &reference.path;
+        let symbol = self.names.find_rule(path).ok();
         if let Some((name, around)) = path.around.split_last() {
             let stage = Path { around: around.to_vec(), name: name.clone() };
+            // The name in front is the stage only where the rule is that stage's; elsewhere it is the module.
             match self.names.look(&stage, &[Space::Stage]) {
-                Ok(Some(_)) => self.mention(&stage, &[Space::Stage]),
+                Ok(Some(found)) if symbol.is_none_or(|rule| self.names.in_stage(found, rule)) => self.mention(&stage, &[Space::Stage]),
                 _ => self.found_module(&path.around),
             }
         }
 
-        let symbol = self.names.find_rule(path).ok();
         self.found(&path.name, symbol);
         inside.extend(reference.arguments.iter().map(|&argument| Visit::Expression(argument)));
     }
@@ -141,7 +157,7 @@ impl Index {
             ItemKind::Start(path) => self.mention(path, &[Space::Stage]),
             ItemKind::Stage(_, rules) => {
                 for rule in rules {
-                    self.visit(tree, expressions(rule.limit.iter()));
+                    self.visit(tree, expressions(rule.limit.iter().chain(&rule.total)));
                     self.visit(tree, parameters(&rule.parameters).chain(expressions(&rule.condition)).chain(statements(&rule.statements)));
                 }
             }

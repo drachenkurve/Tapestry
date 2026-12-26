@@ -104,6 +104,8 @@ struct Analysis {
     index: Option<Arc<Index>>,
     // Whether every file could be read and parsed.
     whole: bool,
+    // Whether a file could not be read, so that it may be there by now.
+    unread: bool,
     diagnostics: Vec<Diagnostic>,
     // What is left to ground, until a thread takes it.
     loaded: Option<Loaded>,
@@ -120,16 +122,16 @@ type Sources = Vec<(PathBuf, String)>;
 impl Analysis {
     fn new(number: u64, root: PathBuf, files: &Files) -> Self {
         let mut map = SourceMap::default();
-        let (index, diagnostics, loaded) = match load::load(&root, &mut map, files) {
-            Err(diagnostic) => (None, vec![diagnostic], None),
+        let (index, diagnostics, loaded, unread) = match load::load(&root, &mut map, files) {
+            Err(diagnostic) => (None, vec![diagnostic], None, true),
             Ok(mut loaded) => {
                 let (index, errors) = (Some(Arc::new(Index::new(&loaded))), std::mem::take(&mut loaded.errors));
-                let whole = errors.is_empty();
-                (index, errors, whole.then_some(loaded))
+                let (whole, unread) = (errors.is_empty(), loaded.unread);
+                (index, errors, whole.then_some(loaded), unread)
             }
         };
 
-        Analysis { number, root, map, index, whole: loaded.is_some(), diagnostics, loaded, grounding: None, model: None, alone: false }
+        Analysis { number, root, map, index, whole: loaded.is_some(), unread, diagnostics, loaded, grounding: None, model: None, alone: false }
     }
 
     // Whether all its mistakes are known.
@@ -147,7 +149,7 @@ impl Analysis {
 
     // Whether another analysis would find the same; a file that was missing could be there by now.
     fn is_current(&self, files: &Files) -> bool {
-        self.whole && self.map.files.iter().all(|f| files.with(&f.path, |text| load::without_mark(text) == f.text).unwrap_or(false))
+        !self.unread && self.map.files.iter().all(|f| files.with(&f.path, |text| load::without_mark(text) == f.text).unwrap_or(false))
     }
 }
 
@@ -201,6 +203,25 @@ impl load::Files for Files {
         let name = normalize(path);
         lock(&self.names).insert(path.to_path_buf(), name.clone());
         name
+    }
+}
+
+// The files as they would read with some of them changed, by their canonical path.
+struct Changed<'f> {
+    files: &'f Files,
+    texts: HashMap<PathBuf, String>,
+}
+
+impl load::Files for Changed<'_> {
+    fn read(&self, path: &Path) -> std::io::Result<String> {
+        match self.texts.get(&self.files.canonical(path)) {
+            Some(text) => Ok(text.clone()),
+            None => self.files.read(path),
+        }
+    }
+
+    fn canonical(&self, path: &Path) -> PathBuf {
+        self.files.canonical(path)
     }
 }
 
@@ -534,28 +555,31 @@ impl Server {
         rest.sort_by_key(|file| file.components().count());
         let stories = roots.len();
         let mut reached = HashSet::new();
-        let mut closures: Vec<HashSet<PathBuf>> = Vec::new();
+        // For each folder, the first story from there that holds each file.
+        // The files a story before it holds hold all they use from that folder too, so each file is walked once for each folder.
+        let mut first_from: HashMap<PathBuf, HashMap<PathBuf, usize>> = HashMap::new();
         for (i, root) in std::mem::take(&mut roots).into_iter().chain(rest).enumerate() {
             if i >= stories && reached.contains(&root) {
                 continue;
             }
 
             let folder = load::folder_of(&root);
-            let (mut seen, mut left) = (HashSet::new(), vec![root.clone()]);
+            let first = first_from.entry(folder.to_path_buf()).or_default();
+            let mut left = vec![root.clone()];
             while let Some(file) = left.pop() {
-                if seen.insert(file.clone()) {
+                if let std::collections::hash_map::Entry::Vacant(entry) = first.entry(file.clone()) {
+                    entry.insert(roots.len());
                     left.extend(self.outlines.get(&file).iter().flat_map(|(_, outline)| &outline.uses).map(|path| self.files.canonical(&folder.join(path))));
+                    reached.insert(file);
                 }
             }
 
-            reached.extend(seen.iter().cloned());
-            closures.push(seen);
             roots.push(root);
         }
 
         // As `locate` picks: the story rooted at the file, otherwise the first one that holds it.
         let wanted = wanted.map(|file| self.files.canonical(file));
-        let answering = wanted.and_then(|file| roots.iter().position(|root| *root == file).or_else(|| closures.iter().position(|closure| closure.contains(&file))));
+        let answering = wanted.and_then(|file| roots.iter().position(|root| *root == file).or_else(|| first_from.values().filter_map(|first| first.get(&file)).min().copied()));
         let mut waiting = false;
 
         let mut before: HashMap<PathBuf, Analysis> = std::mem::take(&mut self.analyses).into_iter().map(|a| (a.root.clone(), a)).collect();
@@ -869,12 +893,12 @@ impl Server {
         let file = analysis.map.file_of(declared.span.start)?;
         let source = &analysis.map.files[file];
         let local = declared.span.start - source.base;
-        let (_, start) = source.line_at(local);
-        let end = source.text[local..].find('\n').map_or(source.text.len(), |i| local + i);
-        let line = source.text[start..end].trim();
+        let (line_index, start) = source.line_at(local);
+        let line = source.text[start..source.line_end(line_index)].trim();
         // The comment right above it says what it is for; above a parameter it is about the rule.
-        let above = if declared.kind == SymbolKind::Parameter { "" } else { &source.text[..start] };
-        let mut comment: Vec<&str> = above.lines().rev().map_while(|line| line.trim().strip_prefix("//")).map(str::trim).collect();
+        let above = if declared.kind == SymbolKind::Parameter { 0 } else { line_index };
+        let lines_above = (0..above).rev().map(|line| &source.text[source.line_start(line)..source.line_end(line)]);
+        let mut comment: Vec<&str> = lines_above.map_while(|line| line.trim().strip_prefix("//")).map(str::trim).collect();
         comment.reverse();
         let comment = if comment.is_empty() { String::new() } else { format!("\n\n{}", comment.join("\n")) };
         let value = format!("```tapestry\n{line}\n```\n{} `{}`{comment}", declared.kind.word(), declared.name);
@@ -913,7 +937,7 @@ impl Server {
             };
 
             let start = file.base + offset;
-            let same = index.names.symbols.iter().position(|s| s.span.start == start && s.kind == declared.kind);
+            let same = same_symbol(index, start, declared.kind);
             for occurrence in same.into_iter().flat_map(|symbol| index.uses_of(symbol)) {
                 let place = self.location(&other.map, &occurrence.span);
                 if seen.insert((place.uri.as_str().to_string(), place.range.start.line, place.range.start.character)) {
@@ -923,6 +947,87 @@ impl Server {
         }
 
         out
+    }
+
+    // Whether a new name for a symbol leaves every name meaning what it did in each story that holds it.
+    // A name another one in scope already has would take its uses, or lose its own to it.
+    fn renames_cleanly(&self, analysis: &Analysis, index: &Index, symbol: usize, new_name: &str) -> bool {
+        let declared = &index.names.symbols[symbol];
+        let Some(file) = analysis.map.file_of(declared.span.start) else {
+            return true;
+        };
+
+        let (path, offset) = (self.files.canonical(&analysis.map.files[file].path), declared.span.start - analysis.map.files[file].base);
+        let grown = new_name.len() as isize - declared.name.len() as isize;
+        for other in &self.analyses {
+            let Some(index) = other.index.as_deref() else {
+                continue;
+            };
+
+            let Some(file) = other.map.files.iter().find(|f| self.files.canonical(&f.path) == path) else {
+                continue;
+            };
+
+            let Some(same) = same_symbol(index, file.base + offset, declared.kind) else {
+                continue;
+            };
+
+            // Where the name is written, by file and from the start of it.
+            let place = |map: &SourceMap, at: usize| map.file_of(at).map(|file| (file, at - map.files[file].base));
+            let mut renamed: Vec<Vec<usize>> = vec![Vec::new(); other.map.files.len()];
+            for (file, at) in index.uses_of(same).filter_map(|occurrence| place(&other.map, occurrence.span.start)) {
+                renamed[file].push(at);
+            }
+
+            renamed.iter_mut().for_each(|starts| starts.sort_unstable());
+            let mut texts = HashMap::new();
+            for (file, starts) in renamed.iter().enumerate().filter(|(_, starts)| !starts.is_empty()) {
+                let text = &other.map.files[file].text;
+                let mut changed = String::with_capacity(text.len());
+                let mut from = 0;
+                for &start in starts {
+                    changed += &text[from..start];
+                    changed += new_name;
+                    from = start + declared.name.len();
+                }
+
+                changed += &text[from..];
+                texts.insert(self.files.canonical(&other.map.files[file].path), changed);
+            }
+
+            let mut map = SourceMap::default();
+            let Ok(loaded) = load::load(&other.root, &mut map, &Changed { files: &self.files, texts }) else {
+                return false;
+            };
+
+            let after = Index::new(&loaded);
+            if after.names.errors.len() > index.names.errors.len() || after.occurrences.len() != index.occurrences.len() {
+                return false;
+            }
+
+            // Each place before, where it is after: the names before it in its file moved it.
+            let moved = |(file, at): (usize, usize)| (file, (at as isize + grown * renamed[file].partition_point(|&start| start < at) as isize) as usize);
+            let files: HashMap<PathBuf, usize> = other.map.files.iter().enumerate().map(|(file, f)| (self.files.canonical(&f.path), file)).collect();
+            let before_file: Vec<Option<usize>> = map.files.iter().map(|f| files.get(&self.files.canonical(&f.path)).copied()).collect();
+            let place_after = |at: usize| place(&map, at).and_then(|(file, at)| Some((before_file[file]?, at)));
+            let mut meant: HashMap<(usize, usize), Option<(usize, usize)>> = HashMap::with_capacity(after.occurrences.len());
+            for occurrence in &after.occurrences {
+                if let Some(at) = place_after(occurrence.span.start) {
+                    meant.insert(at, place_after(after.names.symbols[occurrence.symbol].span.start));
+                }
+            }
+
+            let same_meaning = index.occurrences.iter().all(|occurrence| {
+                let at = place(&other.map, occurrence.span.start).map(moved);
+                let declaration = place(&other.map, index.names.symbols[occurrence.symbol].span.start).map(moved);
+                at.is_some_and(|at| meant.get(&at) == Some(&declaration))
+            });
+            if !same_meaning {
+                return false;
+            }
+        }
+
+        true
     }
 
     // `lsp_types::Uri` hashes only its text, so clippy's mutable-key warning is a false positive; WorkspaceEdit needs this map.
@@ -945,6 +1050,10 @@ impl Server {
         // A story that does not parse can use the name in places nobody knows.
         if declared.exported && let Some(broken) = self.analyses.iter().find(|other| !other.whole) {
             return Err(format!("`{}` has errors; fix them first, or its uses of the name would be missed", broken.root.display()));
+        }
+
+        if !self.renames_cleanly(analysis, index, symbol, &request.new_name) {
+            return Err(format!("another name `{}` is in scope there, so some names would mean something else", request.new_name));
         }
 
         let mut changes: HashMap<lsp::Uri, Vec<lsp::TextEdit>> = HashMap::new();
@@ -990,6 +1099,13 @@ impl Server {
             }
         }
 
+        // An enum or a stage reaches over its constants or rules, which come after its name.
+        for owner in &mut out {
+            if let Some(last) = owner.children.as_ref().and_then(|children| children.last()) {
+                owner.range.end = last.range.end;
+            }
+        }
+
         Some(lsp::DocumentSymbolResponse::Nested(out))
     }
 
@@ -1027,18 +1143,20 @@ impl Server {
     fn semantic_tokens(&self, uri: &lsp::Uri) -> Option<lsp::SemanticTokensResult> {
         let (analysis, file) = self.locate(uri)?;
         let index = analysis.index.as_deref()?;
-        let mut spans: Vec<(Span, u32, u32)> = index.keywords.iter().map(|span| (span.clone(), 0, 0)).collect();
-        spans.extend(index.occurrences.iter().map(|o| {
+        // Only the words of this file, which lie together in both lists.
+        let source = &analysis.map.files[file];
+        let whole = source.base..source.base + source.text.len() + 1;
+        let keywords = &index.keywords[index.keywords.partition_point(|span| span.start < whole.start)..index.keywords.partition_point(|span| span.start < whole.end)];
+        let mut spans: Vec<(Span, u32, u32)> = keywords.iter().map(|span| (span.clone(), 0, 0)).collect();
+        spans.extend(index.within(&whole).iter().map(|o| {
             let (token, modifiers) = token_type(index.names.symbols[o.symbol].kind);
             (o.span.clone(), token, modifiers | u32::from(o.declaration))
         }));
-        spans.retain(|(span, ..)| analysis.map.file_of(span.start) == Some(file));
         spans.sort_by_key(|(span, ..)| span.start);
         spans.dedup_by_key(|(span, ..)| span.start);
 
         let mut data = Vec::new();
-        let source = &analysis.map.files[file];
-        let width = |from: usize, to: usize| source.text[from..to].encode_utf16().count() as u32;
+        let width = |from: usize, to: usize| source.columns(from, to).1 as u32;
         // The line of the last token, and where the token starts.
         let (mut previous_line, mut previous_start) = (0, 0);
         for (span, token_type, modifiers) in spans {
@@ -1116,8 +1234,15 @@ impl<'t> Scope<'t> {
         }
 
         let is_word = |token: &Token, words: &[&str]| matches!(&token.kind, TokenKind::Word(word) if words.contains(&word.as_str()));
+        // Only `fold.sum(` opens a fold: a function may be named `sum` as well.
         let folds = declared.kind == SymbolKind::Parameter
-            && self.opener[at].is_some_and(|open| self.tokens[open].kind == TokenKind::Symbol("(") && open > 0 && is_word(&self.tokens[open - 1], &["all", "any", "count", "sum", "min", "max"]));
+            && self.opener[at].is_some_and(|open| {
+                self.tokens[open].kind == TokenKind::Symbol("(")
+                    && open >= 3
+                    && is_word(&self.tokens[open - 1], &["all", "any", "count", "sum", "min", "max"])
+                    && self.tokens[open - 2].kind == TokenKind::Symbol(".")
+                    && is_word(&self.tokens[open - 3], &["fold"])
+            });
         if declared.kind != SymbolKind::Parameter || folds {
             // Its block, or the brackets of its fold, stays open.
             return self.least_depth[at + 1] >= self.depth[at];
@@ -1127,6 +1252,12 @@ impl<'t> Scope<'t> {
         let outside = self.depth[at] - 1;
         self.least_end[at + 1] > 2 * outside
     }
+}
+
+// The symbol of a kind declared at a place in another analysis of the same file; a module is declared at the start of its file, where no name is written.
+fn same_symbol(index: &Index, start: usize, kind: SymbolKind) -> Option<usize> {
+    let found = index.declared_at(start).find(|&symbol| index.names.symbols[symbol].kind == kind);
+    found.or_else(|| (kind == SymbolKind::Module).then(|| index.names.symbols.iter().position(|s| s.span.start == start && s.kind == kind)).flatten())
 }
 
 // What the editor shows when a panic ended the work: the same story crashes again, so it stands until the story changes.
@@ -1431,6 +1562,9 @@ mod tests {
         assert!(refused.response_result.is_err(), "{refused:?}");
         let refused = client.request("textDocument/rename", json!({ "textDocument": { "uri": main_uri }, "position": { "line": 3, "character": 26 }, "newName": "두 단어" }));
         assert!(refused.response_result.is_err());
+        // Another name in scope would take its uses.
+        let refused = client.request("textDocument/rename", json!({ "textDocument": { "uri": main_uri }, "position": { "line": 3, "character": 26 }, "newName": "타워_완료" }));
+        assert!(refused.response_result.is_err(), "{refused:?}");
 
         // Typing an unknown name shows up before saving.
         let broken = main.replace("!타워_완료)", "!모름)");

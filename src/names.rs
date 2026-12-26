@@ -95,23 +95,29 @@ fn closest<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Option<(usiz
 }
 
 // How many characters have to be added, dropped or changed to make one name of the other, if that is at most `bound`.
+// Only the band of `bound` on each side of the diagonal is worked out: farther from it the distance is past the bound anyway.
 fn distance_within(written: &[char], other: &str, bound: usize) -> Option<usize> {
-    let length = other.chars().count();
+    let other: Vec<char> = other.chars().collect();
+    let length = other.len();
     if written.len().abs_diff(length) > bound {
         return None;
     }
 
-    let mut row: Vec<usize> = (0..=length).collect();
-    for (i, a) in written.iter().enumerate() {
-        let mut before = std::mem::replace(&mut row[0], i + 1);
-        for (j, b) in other.chars().enumerate() {
-            let changed = before + usize::from(*a != b);
-            before = row[j + 1];
-            row[j + 1] = changed.min(row[j] + 1).min(before + 1);
+    let past = bound + 1;
+    let mut row: Vec<usize> = (0..=length).map(|j| j.min(past)).collect();
+    for (i, a) in written.iter().enumerate().map(|(i, a)| (i + 1, a)) {
+        let (low, high) = (i.saturating_sub(bound).max(1), (i + bound).min(length));
+        let mut before = std::mem::replace(&mut row[low - 1], if low == 1 { i.min(past) } else { past });
+        let mut least = row[low - 1];
+        for j in low..=high {
+            let changed = before + usize::from(*a != other[j - 1]);
+            before = row[j];
+            row[j] = changed.min(row[j - 1] + 1).min(before + 1).min(past);
+            least = least.min(row[j]);
         }
 
         // A row never gets smaller further down, so one past the bound everywhere stays past it.
-        if row.iter().all(|&distance| distance > bound) {
+        if least > bound {
             return None;
         }
     }
@@ -162,6 +168,9 @@ struct Module {
     symbol: usize,
     // Each used module by the path it was named by.
     uses: Vec<(Vec<String>, usize)>,
+    // Where each used module is among `uses`, and the places in `uses` by the last name of their path.
+    used_at: HashMap<usize, usize>,
+    by_end: HashMap<String, Vec<usize>>,
     // Everything it declares by name, the first of a kind first.
     declared: HashMap<String, Vec<(Space, usize)>>,
     rules: HashMap<String, Vec<usize>>,
@@ -180,6 +189,9 @@ pub struct Names {
     rules: HashMap<(usize, String), usize>,
     // How many modules declare each name, in all and by the name of the module.
     shared: HashMap<(Space, String), (usize, HashMap<String, usize>)>,
+    // The modules that declare each name, and that have a rule of each name.
+    declared_in: HashMap<String, Vec<usize>>,
+    rules_in: HashMap<String, Vec<usize>>,
     // A name misspelled in many places is looked up among all the others once.
     suggested: Mutex<Suggested>,
 }
@@ -190,12 +202,18 @@ pub fn duplicate(what: &str, name: &Name) -> Diagnostic {
 
 impl Names {
     pub fn new(loaded: &Loaded) -> Names {
-        let mut names = Names { symbols: Vec::new(), errors: Vec::new(), modules: Vec::new(), at: HashMap::new(), rules: HashMap::new(), shared: HashMap::new(), suggested: Mutex::default() };
+        let mut names = Names { symbols: Vec::new(), errors: Vec::new(), modules: Vec::new(), at: HashMap::new(), rules: HashMap::new(), shared: HashMap::new(), declared_in: HashMap::new(), rules_in: HashMap::new(), suggested: Mutex::default() };
         for (i, module) in loaded.modules.iter().enumerate() {
             let text = |path: &Path| path.around.iter().chain([&path.name]).map(|name| name.text.clone()).collect();
-            let uses = module.uses.iter().map(|(path, used)| (text(path), *used)).collect();
+            let uses: Vec<(Vec<String>, usize)> = module.uses.iter().map(|(path, used)| (text(path), *used)).collect();
+            let (mut used_at, mut by_end) = (HashMap::new(), HashMap::<String, Vec<usize>>::new());
+            for (at, (path, used)) in uses.iter().enumerate() {
+                used_at.entry(*used).or_insert(at);
+                by_end.entry(path.last().cloned().unwrap_or_default()).or_default().push(at);
+            }
+
             let symbol = names.add(Symbol { name: module.name.clone(), kind: SymbolKind::Module, span: module.base..module.base, module: i, exported: true });
-            names.modules.push(Module { name: module.name.clone(), path: module.path.clone(), base: module.base, symbol, uses, declared: HashMap::new(), rules: HashMap::new() });
+            names.modules.push(Module { name: module.name.clone(), path: module.path.clone(), base: module.base, symbol, uses, used_at, by_end, declared: HashMap::new(), rules: HashMap::new() });
         }
 
         for item in loaded.items() {
@@ -249,6 +267,11 @@ impl Names {
         let module = self.module_at(name.span.start);
         let symbol = self.add(Symbol { name: name.text.clone(), kind, span: name.span.clone(), module, exported });
         self.at.insert(name.span.start, symbol);
+        let modules = self.declared_in.entry(name.text.clone()).or_default();
+        if !modules.contains(&module) {
+            modules.push(module);
+        }
+
         let module_name = self.modules[module].name.clone();
         let declared = self.modules[module].declared.entry(name.text.clone()).or_default();
         // Where a value stands, a name is looked up among the values and the constants alike.
@@ -281,6 +304,10 @@ impl Names {
 
         self.rules.insert((stage, name.text.clone()), symbol);
         self.modules[module].rules.entry(name.text.clone()).or_default().push(symbol);
+        let modules = self.rules_in.entry(name.text.clone()).or_default();
+        if !modules.contains(&module) {
+            modules.push(module);
+        }
     }
 
     // The symbol of a declaration, unless another one of its module took the name first.
@@ -313,7 +340,9 @@ impl Names {
     // The module that `around` names in a module: a used one by the end of its path, or the module itself.
     fn module(&self, around: &[Name], from: usize) -> Result<usize, Diagnostic> {
         let ends = |path: &[String]| path.len() >= around.len() && path.iter().rev().zip(around.iter().rev()).all(|(a, b)| *a == b.text);
-        let hits: Vec<usize> = self.modules[from].uses.iter().filter(|(path, _)| ends(path)).map(|(_, used)| *used).collect();
+        let uses = &self.modules[from].uses;
+        let ending = around.last().map(|name| name.text.as_str()).unwrap_or_default();
+        let hits: Vec<usize> = self.modules[from].by_end.get(ending).into_iter().flatten().map(|&at| &uses[at]).filter(|(path, _)| ends(path)).map(|(_, used)| *used).collect();
         let written = || around.iter().map(|name| name.text.as_str()).collect::<Vec<_>>().join(".");
         let span = || around[0].span.start..around[around.len() - 1].span.end;
         match hits.as_slice() {
@@ -342,18 +371,36 @@ impl Names {
         }
 
         // Two used modules that both have the name, in any of these kinds, make it ambiguous: a constant of one and a variable of the other too.
-        let mut hits = self.modules[from].uses.iter().filter_map(|(_, used)| self.own(*used, text, spaces)).filter(|&symbol| self.symbols[symbol].exported);
+        let mut hits = self.used_with(from, self.declared_in.get(text)).into_iter().filter_map(|used| self.own(used, text, spaces)).filter(|&symbol| self.symbols[symbol].exported);
         match (hits.next(), hits.next()) {
             (None, _) => Ok(None),
             (Some(first), None) => Ok(Some(first)),
             (Some(first), Some(second)) => {
-                // Two modules of one name in other folders are told apart by their paths.
-                let modules = [first, second].map(|symbol| &self.modules[self.symbols[symbol].module]);
-                let same = modules[0].name == modules[1].name;
-                let [first, second] = modules.map(|module| if same { module.path.as_str() } else { module.name.as_str() });
+                // Each module by as little of its path as names it alone among the used ones.
+                let [first, second] = [first, second].map(|symbol| self.shortest_path(from, self.symbols[symbol].module));
                 Err(Diagnostic::error(format!("`{text}` is exported by both `{first}` and `{second}`"), path.name.span.clone(), "ambiguous").note(format!("write `{first}.{text}` or `{second}.{text}`")))
             }
         }
+    }
+
+    // Those of some modules that a module uses, in the order it uses them.
+    fn used_with(&self, from: usize, modules: Option<&Vec<usize>>) -> Vec<usize> {
+        let used_at = &self.modules[from].used_at;
+        let mut used: Vec<(usize, usize)> = modules.into_iter().flatten().filter_map(|&module| used_at.get(&module).map(|&at| (at, module))).collect();
+        used.sort_unstable();
+        used.into_iter().map(|(_, module)| module).collect()
+    }
+
+    // The shortest end of the path a module is used by that no other used module's path ends with.
+    fn shortest_path(&self, from: usize, module: usize) -> String {
+        let uses = &self.modules[from].uses;
+        let Some((path, _)) = uses.iter().find(|(_, used)| *used == module) else {
+            return self.modules[module].path.clone();
+        };
+
+        let ends = |other: &[String], end: &[String]| other.len() >= end.len() && other[other.len() - end.len()..] == *end;
+        let length = (1..=path.len()).find(|&length| uses.iter().filter(|(other, _)| ends(other, &path[path.len() - length..])).count() == 1).unwrap_or(path.len());
+        path[path.len() - length..].join(".")
     }
 
     fn not_exported(&self, symbol: usize, name: &Name) -> Diagnostic {
@@ -413,7 +460,7 @@ impl Names {
 
         let module = self.symbols[symbol].module;
         if self.symbols[symbol].exported {
-            return error.note(format!("`{}` has an exported one; write `import {};` at the top of this file", self.modules[module].name, self.modules[module].name));
+            return error.note(format!("`{}` has an exported one; write `import {};` at the top of this file", self.modules[module].name, self.modules[module].path));
         }
 
         if self.modules[from].uses.iter().any(|(_, used)| *used == module) {
@@ -430,7 +477,10 @@ impl Names {
             let error = Diagnostic::error(format!("unknown rule `{n}`"), path.name.span.clone(), "not declared");
             let other = self.nearest(n, from, None, || {
                 let seen = std::iter::once(from).chain(self.modules[from].uses.iter().map(|(_, used)| *used));
-                closest(n, seen.flat_map(|module| self.modules[module].rules.keys()).map(String::as_str)).map(|(distance, other)| (distance, other.to_string()))
+                // In the order they are declared, so the same one is suggested every time.
+                let mut rules: Vec<(usize, &str)> = seen.flat_map(|module| self.modules[module].rules.iter()).map(|(name, rules)| (rules.iter().min().copied().unwrap_or(usize::MAX), name.as_str())).collect();
+                rules.sort_unstable();
+                closest(n, rules.into_iter().map(|(_, name)| name)).map(|(distance, other)| (distance, other.to_string()))
             });
             suggestion(error, other.as_ref().map(|(_, other)| other.as_str()))
         };
@@ -453,7 +503,7 @@ impl Names {
                 (Err(error), Err(_)) => return Err(error),
             }
         } else if !self.modules[from].rules.contains_key(n) {
-            modules = self.modules[from].uses.iter().map(|(_, used)| *used).collect();
+            modules = self.used_with(from, self.rules_in.get(n));
         }
 
         let hits: Vec<usize> = modules.iter().filter_map(|&module| self.modules[module].rules.get(n)).flatten().copied().filter(|&rule| self.symbols[rule].module == from || self.symbols[rule].exported).collect();
@@ -462,6 +512,11 @@ impl Names {
             [] => Err(unknown()),
             _ => Err(Diagnostic::error(format!("rule name `{n}` is used in several stages"), path.span(), "ambiguous").note(format!("write `fires(<stage>.{n})`"))),
         }
+    }
+
+    // Whether a rule is the one of that name in a stage.
+    pub fn in_stage(&self, stage: usize, rule: usize) -> bool {
+        self.rules.get(&(stage, self.symbols[rule].name.clone())) == Some(&rule)
     }
 
     // How a report calls a symbol: with its module in front if another module has the same name.
@@ -490,7 +545,39 @@ impl Names {
 
     // Everything a module can name without a path.
     pub fn visible(&self, from: usize) -> impl Iterator<Item = &Symbol> {
-        let uses = &self.modules[from].uses;
-        self.symbols.iter().filter(move |symbol| symbol.module == from || (symbol.exported && uses.iter().any(|(_, used)| *used == symbol.module)))
+        let used_at = &self.modules[from].used_at;
+        self.symbols.iter().filter(move |symbol| symbol.module == from || (symbol.exported && used_at.contains_key(&symbol.module)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // The band gives what the whole table gives, wherever that is within the bound.
+    #[test]
+    fn distance_within_matches_the_whole_table() {
+        let whole = |a: &[char], b: &[char]| {
+            let mut row: Vec<usize> = (0..=b.len()).collect();
+            for (i, x) in a.iter().enumerate() {
+                let mut before = std::mem::replace(&mut row[0], i + 1);
+                for (j, y) in b.iter().enumerate() {
+                    let changed = before + usize::from(x != y);
+                    before = row[j + 1];
+                    row[j + 1] = changed.min(row[j] + 1).min(before + 1);
+                }
+            }
+
+            row[b.len()]
+        };
+        let words = ["", "가", "가나", "나가", "가나다", "가다", "abc", "abd", "acb", "bca", "aaaaab", "aaaaac", "baaaaa", "aabbaa", "ab", "a"];
+        for a in words {
+            for b in words {
+                let written: Vec<char> = a.chars().collect();
+                let other: Vec<char> = b.chars().collect();
+                for bound in 0..4 {
+                    let expected = Some(whole(&written, &other)).filter(|&distance| distance <= bound);
+                    assert_eq!(super::distance_within(&written, b, bound), expected, "{a} {b} {bound}");
+                }
+            }
+        }
     }
 }

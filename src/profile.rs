@@ -8,6 +8,8 @@ use crate::store::hash;
 
 // States whose work is done again to see what it costs, taken evenly from the whole search.
 const SAMPLE: usize = 2048;
+// The most bytes the sample may take, so a story with very many variables samples fewer states.
+const SAMPLE_BYTES: usize = 64 << 20;
 // How many rules and asserts to list.
 const LISTED: usize = 10;
 
@@ -27,16 +29,18 @@ struct Cost {
 
 // Where the time of a finished search went.
 // The search only times its phases; what is inside them is measured afterwards on a sample, so it does not slow the search down.
-// `kept` is the bytes of the edges, and of what the checks keep for each state.
-pub fn describe(model: &Model, search: &Search, graph: &Graph, kept: (usize, usize), judged: &[Judged]) -> String {
+// `kept` is the bytes of the edges, and of what the checks keep for each state; `labels` is what each claim is in each state.
+pub fn describe(model: &Model, search: &Search, graph: &Graph, kept: (usize, usize), judged: &[Judged], labels: &[Vec<u8>]) -> String {
     let count = graph.states.len();
     if count == 0 {
         return String::new();
     }
 
-    let sample = count.min(SAMPLE);
+    let width = (graph.states.width() + model.claims.len()) * std::mem::size_of::<i64>();
+    let sample = count.min(SAMPLE).min((SAMPLE_BYTES / width).max(1));
+    let taken: Vec<usize> = (0..sample).map(|i| i * count / sample).collect();
     let started = Instant::now();
-    let states: Vec<State> = (0..sample).map(|i| graph.states.get(i * count / sample)).collect();
+    let states: Vec<State> = taken.iter().map(|&at| graph.states.get(at)).collect();
     let reading = started.elapsed();
     let masked: Vec<usize> = (0..search.mask.len()).filter(|&v| search.mask[v]).collect();
     let (mut conditions, mut changes, mut lookups, mut choices) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, 0);
@@ -112,9 +116,16 @@ pub fn describe(model: &Model, search: &Search, graph: &Graph, kept: (usize, usi
         }
     }
 
-    // What a condition asks to be claims stands behind the variables.
+    // What a condition asks to be claims stands behind the variables, as they were judged, so it takes the same way through its steps.
     let mut states = states;
-    states.iter_mut().for_each(|state| state.resize(state.len() + model.claims.len(), 0));
+    for (state, &at) in states.iter_mut().zip(&taken) {
+        let variables = state.len();
+        state.resize(variables + model.claims.len(), 0);
+        for (claim, labels) in labels.iter().enumerate() {
+            state[variables + claim] = labels.get(at).map_or(0, |&label| i64::from(label));
+        }
+    }
+
     for Judged { name, invariably, condition, states: seen } in judged {
         let code = if *invariably { &model.invariably[*condition] } else { &model.possibly[*condition] };
         let started = Instant::now();

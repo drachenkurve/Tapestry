@@ -50,7 +50,7 @@ fn text(source: &str, at: usize, interpolated: bool) -> Result<(String, usize), 
     while let Some((i, c)) = characters.next() {
         let next = characters.peek().map(|(_, next)| *next);
         match c {
-            '\n' => break,
+            '\n' | '\r' => break,
             '"' => return Ok((out, i)),
             '\\' => match next {
                 Some(escaped @ ('"' | '\\')) => {
@@ -89,7 +89,7 @@ pub fn tokenize(source: &str, base: usize) -> (Vec<Token>, Vec<Diagnostic>) {
         }
 
         if rest.starts_with("//") {
-            i += rest.find('\n').unwrap_or(rest.len());
+            i += line(rest);
             continue;
         }
 
@@ -175,7 +175,7 @@ pub fn tokenize(source: &str, base: usize) -> (Vec<Token>, Vec<Diagnostic>) {
     (out, errors)
 }
 
-// How long the rest of this line is.
+// How long the rest of this line is; a line ends at `\n`, `\r\n` or a `\r` alone.
 fn line(rest: &str) -> usize {
-    rest.find('\n').unwrap_or(rest.len())
+    rest.find(['\n', '\r']).unwrap_or(rest.len())
 }

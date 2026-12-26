@@ -30,13 +30,67 @@ pub struct Source {
     pub base: usize,
     // Where each line starts.
     lines: Vec<usize>,
+    // Places a mark apart, each at the start of a character, with the characters and UTF-16 units before it.
+    // A column is counted from the nearest one, so a long line costs no more than a short one.
+    marks: Vec<(usize, usize, usize)>,
 }
 
+// How far apart the marks of a text are, in bytes.
+const MARK: usize = 256;
+
 impl Source {
+    fn new(path: &Path, text: String, base: usize) -> Self {
+        // A line ends at `\n`, at `\r\n` or at a `\r` alone, as the Language Server Protocol has it.
+        let bytes = text.as_bytes();
+        let breaks = bytes.iter().enumerate().filter(|&(i, &byte)| byte == b'\n' || (byte == b'\r' && bytes.get(i + 1) != Some(&b'\n')));
+        let lines = std::iter::once(0).chain(breaks.map(|(i, _)| i + 1)).collect();
+        let mut marks = Vec::with_capacity(text.len() / MARK + 1);
+        let (mut characters, mut units) = (0, 0);
+        for (i, c) in text.char_indices() {
+            if i >= marks.len() * MARK {
+                marks.push((i, characters, units));
+            }
+
+            characters += 1;
+            units += c.len_utf16();
+        }
+
+        Source { path: path.to_path_buf(), text, base, lines, marks }
+    }
+
     // The zero-based line at a place in the text, and where that line starts.
     pub fn line_at(&self, local: usize) -> (usize, usize) {
         let line = self.lines.partition_point(|&start| start <= local) - 1;
         (line, self.lines[line])
+    }
+
+    pub fn line_start(&self, line: usize) -> usize {
+        self.lines.get(line).copied().unwrap_or(self.text.len())
+    }
+
+    // Where a line ends, before its line break.
+    pub fn line_end(&self, line: usize) -> usize {
+        let Some(&next) = self.lines.get(line + 1) else {
+            return self.text.len();
+        };
+
+        if next >= 2 && &self.text.as_bytes()[next - 2..next] == b"\r\n" { next - 2 } else { next - 1 }
+    }
+
+    // The characters and the UTF-16 units before a place.
+    fn counts(&self, local: usize) -> (usize, usize) {
+        let Some(&(at, characters, units)) = self.marks.partition_point(|&(at, ..)| at <= local).checked_sub(1).and_then(|mark| self.marks.get(mark)) else {
+            return (0, 0);
+        };
+
+        let between = &self.text[at..local];
+        if between.is_ascii() { (characters + between.len(), units + between.len()) } else { (characters + between.chars().count(), units + between.encode_utf16().count()) }
+    }
+
+    // The characters and the UTF-16 units between two places.
+    pub fn columns(&self, from: usize, to: usize) -> (usize, usize) {
+        let (before, after) = (self.counts(from), self.counts(to));
+        (after.0 - before.0, after.1 - before.1)
     }
 }
 
@@ -49,9 +103,7 @@ pub struct SourceMap {
 impl SourceMap {
     pub fn add(&mut self, path: &Path, text: impl Into<String>) -> usize {
         let base = self.files.last().map_or(0, |file| file.base + file.text.len() + 1);
-        let text = text.into();
-        let lines = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
-        self.files.push(Source { path: path.to_path_buf(), text, base, lines });
+        self.files.push(Source::new(path, text.into(), base));
         base
     }
 
@@ -69,20 +121,22 @@ impl SourceMap {
         let file = &self.files[index];
         let local = offset.saturating_sub(file.base).min(file.text.len());
         let (line, line_start) = file.line_at(local);
-        let before = &file.text[line_start..local];
-        let column = if before.is_ascii() { before.len() } else { before.encode_utf16().count() };
-        Some((index, line as u32, column as u32))
+        Some((index, line as u32, file.columns(line_start, local).1 as u32))
     }
 
     // Inverse of `position`; past the end of a line it clamps to the line end.
     pub fn offset(&self, file: usize, line: u32, character: u32) -> usize {
         let source = &self.files[file];
-        let text = source.text.as_str();
-        let line_start = source.lines.get(line as usize).copied().unwrap_or(text.len());
-        let mut units = 0;
-        let mut local = line_start;
-        for c in text[line_start..].chars() {
-            if c == '\n' || units >= character as usize {
+        let (line_start, line_end) = (source.line_start(line as usize), source.line_end(line as usize));
+        // From the last mark inside the line before the place, or from the start of the line.
+        let wanted = source.counts(line_start).1 + character as usize;
+        let mark = source.marks.partition_point(|&(_, _, units)| units <= wanted).checked_sub(1).map(|mark| source.marks[mark]);
+        let (mut local, mut units) = match mark {
+            Some((at, _, units)) if at > line_start && at <= line_end => (at, units),
+            _ => (line_start, source.counts(line_start).1),
+        };
+        for c in source.text[local..line_end].chars() {
+            if units >= wanted {
                 break;
             }
 
@@ -140,14 +194,13 @@ impl Diagnostic {
         let text = file.text.as_str();
         let start = (self.span.start - file.base).min(text.len());
         let (line_index, line_start) = file.line_at(start);
-        let line_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
-        let line = text[line_start..line_end].trim_end_matches('\r');
-        let end = self.span.end.saturating_sub(file.base).min(line_start + line.len()).max(start);
+        let line_end = file.line_end(line_index);
+        // A place on the line break of a line is shown at its end.
+        let start = start.min(line_end);
+        let end = self.span.end.saturating_sub(file.base).min(line_end).max(start);
         let line_number = line_index + 1;
-        let before = &text[line_start..start];
-        let column = if before.is_ascii() { before.len() } else { before.chars().count() } + 1;
+        let column = file.columns(line_start, start).0 + 1;
         // A long line is shown around the span, so a story written on one line does not print all of it for every message.
-        let line_end = line_start + line.len();
         let shown_start = chars_before(text, line_start, start, AROUND);
         let end = chars_after(text, start, end, 2 * AROUND);
         let shown_end = chars_after(text, end, line_end, AROUND);

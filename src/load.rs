@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -28,6 +28,8 @@ pub struct Loaded {
     pub keywords: Vec<Span>,
     // What cannot be read; everything else is there.
     pub errors: Vec<Diagnostic>,
+    // Whether a used file could not be read, which can be there later with nothing else changed.
+    pub unread: bool,
 }
 
 impl Loaded {
@@ -65,8 +67,10 @@ pub fn without_mark(text: &str) -> &str {
 // Reads a root file and every file it uses, directly or through another; files may use each other.
 // Only a root file that is not there is an error at once.
 pub fn load(root: &Path, map: &mut SourceMap, files: &dyn Files) -> Result<Loaded, Diagnostic> {
-    let mut loaded = Loaded { modules: Vec::new(), order: Vec::new(), tree: Tree::default(), keywords: Vec::new(), errors: Vec::new() };
+    let mut loaded = Loaded { modules: Vec::new(), order: Vec::new(), tree: Tree::default(), keywords: Vec::new(), errors: Vec::new(), unread: false };
     let mut known: HashMap<PathBuf, usize> = HashMap::new();
+    // Each module with each one it uses, once however many times it is imported.
+    let mut used_by: HashSet<(usize, usize)> = HashSet::new();
     // The files on the way from the root, each with the `import` declarations that are left.
     let mut open: Vec<(usize, std::vec::IntoIter<(syntax::Path, PathBuf)>)> = Vec::new();
     let mut next: Option<(PathBuf, Option<(usize, syntax::Path)>)> = Some((root.to_path_buf(), None));
@@ -99,6 +103,7 @@ pub fn load(root: &Path, map: &mut SourceMap, files: &dyn Files) -> Result<Loade
                         }
 
                         let start = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+                        loaded.unread = true;
                         loaded.errors.push(unread.note(format!("an `import` starts at the folder of the file that is checked, `{}`", start.display())));
                         continue;
                     }
@@ -108,11 +113,10 @@ pub fn load(root: &Path, map: &mut SourceMap, files: &dyn Files) -> Result<Loade
             };
 
             let dotted = uses.as_ref().map(|(_, import)| import.around.iter().chain([&import.name]).map(|name| name.text.as_str()).collect::<Vec<_>>().join("."));
-            if let Some((user, import)) = uses {
-                let uses = &mut loaded.modules[user].uses;
-                if !uses.iter().any(|(_, known)| *known == module) {
-                    uses.push((import, module));
-                }
+            if let Some((user, import)) = uses
+                && used_by.insert((user, module))
+            {
+                loaded.modules[user].uses.push((import, module));
             }
 
             if let Some(raw) = raw {

@@ -1219,6 +1219,31 @@ fn enum_of_only_duplicate_constants_reports_without_panicking() {
     assert!(has(&found, "constant `도그미트` is declared twice"), "{found:?}");
 }
 
+// A line ends at `\n`, `\r\n` or a `\r` alone, and a column is counted on any line, however long.
+#[test]
+fn lines_end_at_any_line_break() {
+    let (map, model) = model("int[0, 3] 캡 = 0; // 메모\rstage 메가톤 { 규칙 }");
+    let out = model.unwrap_err()[0].render(&map);
+    assert!(out.contains("main.tap:2:"), "{out}");
+
+    let long = "가".repeat(1000) + "\r\n" + &"나".repeat(1000) + "\r끝";
+    let mut map = SourceMap::default();
+    map.add(Path::new("x.tap"), long.clone());
+    let middle = long.find('나').unwrap() + 3 * 700;
+    assert_eq!(map.position(long.find('끝').unwrap()), Some((0, 2, 0)));
+    assert_eq!(map.position(middle), Some((0, 1, 700)));
+    assert_eq!(map.offset(0, 1, 700), middle);
+    assert_eq!(map.offset(0, 1, 5000), long.find("\r끝").unwrap());
+}
+
+#[test]
+fn an_error_after_a_carriage_return_at_the_end_is_shown_on_its_line() {
+    let (map, model) = model("start 메가톤\r");
+    let diagnostics = model.unwrap_err();
+    // A `\r` alone ends the line, so the end of the file is on the next one, as after a `\n`.
+    assert!(diagnostics[0].render(&map).contains("main.tap:2:1\n"), "{}", diagnostics[0].render(&map));
+}
+
 #[test]
 fn missing_root_file_reports_without_panicking() {
     let mut map = SourceMap::default();
@@ -1965,6 +1990,25 @@ fn a_claim_that_fails_is_traced_to_where_its_condition_fails() {
     assert!(diagnostics[0].notes.iter().any(|note| note.contains("모으기 x2")), "{:?}", diagnostics[0].notes);
 }
 
+// The last 1024 states are searched by several threads, and the failed pick is in a later share.
+#[test]
+fn a_pick_that_fails_in_any_thread_is_reported() {
+    let source = "enum 동료 { 도그미트, 포크스 } int[1, 2047] 캡 = 1; 동료 고름(int n) { if (n == 0) { return 도그미트; } return 포크스; } start 메가톤; stage 메가톤 { rule 왼쪽[동료 i] when(캡 < 1024) { 캡 = 캡 * 2; } rule 오른쪽 when(캡 < 1024) { 캡 = 캡 * 2 + 1; } } ending 끝; assert 안전 invariably(캡 != 2047 || !fires(왼쪽[고름(1 / (캡 - 2047))]));";
+    assert_eq!(messages(source), ["division by zero"]);
+}
+
+// A play stops where `inevitably` holds, so a failure behind that does not explain the claim.
+#[test]
+fn an_inevitable_claim_is_traced_to_a_play_before_it_holds() {
+    let source = "int[0, 3] 캡 = 0; start 메가톤; stage 메가톤 { rule 좋음 when(캡 == 0) { 캡 = 1; } rule 나쁨 when(캡 == 0) { 캡 = 2; } rule 나중 when(캡 == 1) { 캡 = 3; } } ending 끝; assert 확인 invariably(캡 != 0 || inevitably(캡 == 1 || (캡 == 2 && 1 / (캡 - 2) > 0) || (캡 == 3 && 1 / (캡 - 3) > 0)));";
+    let (diagnostics, _) = run(source);
+    assert_eq!(diagnostics.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["division by zero"]);
+    assert!(diagnostics[0].notes.iter().any(|note| note.contains("나쁨")) && !diagnostics[0].notes.iter().any(|note| note.contains("나중")), "{:?}", diagnostics[0].notes);
+    let (map, _) = model(source);
+    let column = source[..source.find("1 / (캡 - 2)").unwrap()].chars().count() + 1;
+    assert!(diagnostics[0].render(&map).contains(&format!(":1:{column}")), "{}", diagnostics[0].render(&map));
+}
+
 #[test]
 fn a_parameter_hides_outer_names() {
     let story = |rule: &str| format!("enum 동료 {{ 도그미트, 포크스 }} int[0, 3] x = 0; bool 떠남 = false; bool 개인가(동료 x) {{ return x == 도그미트; }} start 메가톤; stage 메가톤 {{ {rule} }} ending 끝 when(떠남); ending 남음 when(x == 0 && !떠남);");
@@ -2482,7 +2526,8 @@ fn what_can_fail_in_play_is_found_with_a_trace() {
     assert_eq!(messages(&source("rule 나누기 limit(1) when(100 / 사람 > 60) { 몫 = 1; }")), ["division by zero"]);
     assert_eq!(messages(&source("rule 나누기 limit(1) when(사람 != 0 && 100 / 사람 > 60) { 몫 = 1; }")), Vec::<String>::new());
     assert_eq!(messages(&source("rule 나누기 limit(1) { 몫 = 1; 몫 /= 사람; }")), ["division by zero"]);
-    assert_eq!(messages(&source("").replace("몫 >= 0", "몫 / 사람 >= 0")), ["division by zero", "ending `끝` is unreachable", "its condition never holds when a play from `start` ends"]);
+    // A condition that fails at the end is not said to never hold there.
+    assert_eq!(messages(&source("").replace("몫 >= 0", "몫 / 사람 >= 0")), ["division by zero"]);
     assert_eq!(messages(&(source("") + " assert 나눔 invariably(6 / 사람 > 1);")), ["division by zero"]);
 }
 
@@ -2880,7 +2925,7 @@ fn inevitably_asks_every_play() {
     assert_eq!(notes("rule 기다리기 limit(3) {}", "inevitably(밖)"), None);
     assert_eq!(notes("", "invariably(!밖 || inevitably(stage == 바깥)) && inevitably(밖)"), None);
     let around = notes("rule 기다리기 {}", "inevitably(밖)").unwrap();
-    assert_eq!(around[..2], ["`inevitably` is broken: this play comes back to a state it was in, so it can go around forever without it", "trace: start `방` -> 방.기다리기"]);
+    assert_eq!(around[..2], ["`inevitably` is broken: this play comes back to a state it was in, in everything the story still reads, so it can go around forever without it", "trace: start `방` -> 방.기다리기"]);
     let ends = notes("rule 멈추기 { stage = 바깥; }", "inevitably(밖)").unwrap();
     assert_eq!(ends[..2], ["`inevitably` is broken: this play ends without it", "trace: start `방` -> 방.멈추기"]);
     assert_eq!(messages("bool 밖 = false; start 방; stage 방 {} ending 끝; assert 확인 invariably(inevitably(possibly(밖)));"), ["assert `확인` failed"]);
@@ -3145,7 +3190,7 @@ fn a_function_compiled_once_still_finds_overflow() {
 // Completion offers a parameter inside its function, a local const up to the end of its block, and the name a fold binds only inside its brackets.
 #[test]
 fn completion_offers_what_is_in_scope() {
-    let source = "import fold; enum 동료 { 가 } int 함수(int 인자) { int 지역 = 인자; return 지역; } start 메가톤; stage 메가톤 {} ending 끝 when(fold.all(동료 묶음, true) && true);";
+    let source = "import fold; enum 동료 { 가 } int 함수(int 인자) { int 지역 = 인자; return 지역; } int sum(int 값) { return 값; } start 메가톤; stage 메가톤 {} ending 끝 when(fold.all(동료 묶음, true) && true);";
     let directory = Folder::new();
     std::fs::write(directory.join("main.tap"), source).unwrap();
     let mut map = SourceMap::default();
@@ -3161,6 +3206,8 @@ fn completion_offers_what_is_in_scope() {
         names
     };
     assert_eq!(seen("return 지역"), ["인자", "지역"]);
+    // A function named like a fold is not one.
+    assert_eq!(seen("return 값"), ["값"]);
     assert_eq!(seen("start 메가톤"), Vec::<&str>::new());
     assert_eq!(seen("true) &&"), ["묶음"]);
     assert_eq!(seen("&& true);"), Vec::<&str>::new());

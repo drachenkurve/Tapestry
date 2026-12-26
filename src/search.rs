@@ -349,7 +349,7 @@ fn explore_with<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> 
     let forget = |state: &mut State| forget(model, search, state);
     let most_rules = model.stages.iter().map(|s| s.rules.len() + s.fallback.len()).max().unwrap_or(0).max(1);
     let size = graph.states.size();
-    let batch = (BATCH_RULES.min(BATCH_WORDS / size) / most_rules).clamp(1, BATCH * (search.threads / 4).max(1));
+    let batch = (BATCH_RULES.min(BATCH_WORDS / size) / most_rules).clamp(1, BATCH.saturating_mul((search.threads / 4).max(1)));
     let mut all_shares: Vec<Share> = Vec::new();
     let mut head = 0;
     for (checkpoint_index, checkpoint) in model.checkpoints.iter().enumerate() {

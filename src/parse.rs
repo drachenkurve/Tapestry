@@ -18,9 +18,12 @@ pub fn parse(source: &str, base: usize, tree: &mut Tree) -> Parsed {
     let (tokens, mut errors) = tokenize(source, base);
     let mut parser = Parser { tokens, position: 0, keywords: Vec::new(), claims: Claims::None, math: None, fold: None, errors: Vec::new(), stopped: None, tree };
     let items = parser.file();
-    // What follows an unreadable character in its line may only be wrong because of it.
-    let starts: Vec<usize> = errors.iter().map(|error| error.span.start).collect();
-    let caused = |at: usize| starts.iter().any(|&start| start <= at && !source[start - base..at - base].contains('\n'));
+    // What follows an unreadable character in its line may only be wrong because of it: the last one before it is on its line.
+    let mut starts: Vec<usize> = errors.iter().map(|error| error.span.start).collect();
+    starts.sort_unstable();
+    let breaks: Vec<usize> = source.bytes().enumerate().filter(|&(_, byte)| byte == b'\n' || byte == b'\r').map(|(i, _)| base + i).collect();
+    let line = |at: usize| breaks.partition_point(|&end| end < at);
+    let caused = |at: usize| starts.partition_point(|&start| start <= at).checked_sub(1).is_some_and(|last| line(starts[last]) == line(at));
     errors.extend(parser.errors.into_iter().filter(|error| !caused(error.span.start)));
     errors.sort_by_key(|error| error.span.start);
     Parsed { items, keywords: parser.keywords, errors }
