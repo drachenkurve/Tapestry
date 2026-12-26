@@ -73,6 +73,7 @@ tapestry --help | --version
 | `lsp` | the language server that the editor extension runs |
 
 `check` uses every processor, and in a terminal it shows every second how many states a long search has found. The result is the same for any number of threads.
+`--threads N` sets how many threads it uses; more than the processor count uses the processor count.
 `--profile` also shows on stderr where the time and memory went: each phase of the search, the most costly rules and asserts, and the most memory the process held, with what the search keeps at its end and the most one batch of work took.
 The phases are measured; what is inside them is estimated from a sample of the states after the search.
 
