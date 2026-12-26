@@ -25,11 +25,12 @@ mod declare;
 mod find;
 mod rules;
 mod steps;
+mod tasks;
 mod types;
 
-use compile::*;
 use find::*;
 use steps::*;
+use tasks::*;
 
 // About how many bytes a step of an expression, and a rule instance or variable with its names and lists, take.
 const STEP: usize = 32;

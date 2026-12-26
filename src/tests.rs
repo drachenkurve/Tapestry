@@ -4,12 +4,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::*;
 use crate::diagnostic::Level;
 
+mod broken;
 mod claims;
 mod counters;
 mod grammar;
 mod modules;
+mod numbers;
 mod optimize;
 mod play;
+mod rules;
 mod searches;
 mod values;
 
