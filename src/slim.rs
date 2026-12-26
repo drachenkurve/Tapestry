@@ -26,6 +26,13 @@ pub fn slim(model: &Model) -> Model {
     let mut sets = ReadSets::default();
     let mut left: Vec<usize> = Vec::new();
     let initial: Vec<i64> = model.variables.iter().map(|variable| variable.initial).collect();
+    // A rule of a stage that no play gets to never applies, so what it writes fixes nothing.
+    let reached = reached_stages(&model);
+    let mut in_reached = vec![false; model.rules.len()];
+    for stage in model.stages.iter().zip(&reached).filter(|(_, reached)| **reached).map(|(stage, _)| stage) {
+        stage.rules.iter().chain(&stage.fallback).for_each(|&rule| in_reached[rule] = true);
+    }
+
     let fix = |variable: usize, writes: &mut [usize], fixed: &mut [Option<i64>], left: &mut Vec<usize>| {
         writes[variable] -= 1;
         if writes[variable] == 0 && starts_fixed[variable] && fixed[variable].is_none() {
@@ -34,6 +41,10 @@ pub fn slim(model: &Model) -> Model {
         }
     };
     for (index, rule) in model.rules.iter_mut().enumerate() {
+        if !in_reached[index] {
+            rule.condition = Code::new(NEVER.to_vec());
+        }
+
         settle_condition(&mut rule.condition, &fixed);
         for change in &mut rule.changes {
             if let Change::Unless(condition, _) = change {
@@ -143,6 +154,23 @@ pub fn slim(model: &Model) -> Model {
 
     drop_unused(&mut model, &writes);
     model
+}
+
+// The stages a play can be in: those of the checkpoints, and those a rule of one of them moves to.
+fn reached_stages(model: &Model) -> Vec<bool> {
+    let mut reached = vec![false; model.stages.len()];
+    let mut left: Vec<usize> = model.checkpoints.iter().map(|checkpoint| checkpoint.state[0] as usize).collect();
+    while let Some(stage) = left.pop() {
+        if std::mem::replace(&mut reached[stage], true) {
+            continue;
+        }
+
+        for &rule in model.stages[stage].rules.iter().chain(&model.stages[stage].fallback) {
+            left.extend(model.rules[rule].changes.iter().filter_map(|change| if let Change::Move(to) = change { Some(*to) } else { None }));
+        }
+    }
+
+    reached
 }
 
 // The part of a rule that is its condition, and the place before its first change.

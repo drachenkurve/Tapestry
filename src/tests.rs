@@ -168,6 +168,78 @@ fn a_profile_names_rules_and_asserts_and_changes_nothing() {
     assert!(parsed.profile && parsed.threads == 2);
 }
 
+#[test]
+fn a_profile_of_a_search_cut_at_the_limit_reads_only_numbered_states() {
+    let model = model("int[0, 1] 캡 = 0;\nstart 메가톤;\nstage 메가톤 {\n    rule 벌기 when(캡 == 0) { 캡 = 1; }\n}\nending 끝;").1.unwrap();
+    let (_, summary) = check::check(&model, 1, 1, true);
+    assert_eq!(summary.states, 1);
+    assert!(summary.profile.is_some());
+}
+
+#[test]
+fn a_missed_inevitably_is_traced_through_a_play_that_surely_misses_it() {
+    let (diagnostics, _) = run("int[0, 2] 캡 = 0;\nstart 메가톤;\nstage 메가톤 {\n    rule 나눔 when(캡 == 0) { 캡 = 1; }\n    rule 놓침 when(캡 == 0) { 캡 = 2; }\n}\nending 끝;\nassert 확인 inevitably(캡 != 0 && 1 / (캡 - 1) > 1);");
+    let broken = diagnostics.iter().find(|d| d.message == "assert `확인` failed").expect("the assert holds");
+    assert!(broken.notes.iter().any(|note| note == "trace: start `메가톤` -> 메가톤.놓침"), "{:?}", broken.notes);
+}
+
+#[test]
+fn only_an_inevitably_that_breaks_invariably_gets_its_play() {
+    let source = "bool 준비 = false;\nbool 끝남 = false;\nstart 메가톤;\nstage 메가톤 {\n    rule 준비하기 when(!끝남) { 준비 = true; }\n    rule 마치기 when(준비) { 끝남 = true; 준비 = false; }\n}\nending 멈춤;\nassert 가 invariably(준비 || inevitably(끝남));\nassert 나 invariably(!준비 || inevitably(끝남) && 끝남);";
+    let (diagnostics, _) = run(source);
+    let notes = |name: &str| diagnostics.iter().find(|d| d.message == format!("assert `{name}` failed")).expect("the assert holds").notes.clone();
+    let played = |notes: &[String]| notes.iter().any(|note| note.starts_with("and then, without the condition of `inevitably`"));
+    assert!(played(&notes("가")), "{:?}", notes("가"));
+    assert!(!played(&notes("나")), "{:?}", notes("나"));
+}
+
+// A variable a rule always sets before it reads it needs no value kept between states.
+#[test]
+fn a_variable_set_before_it_is_read_is_not_kept() {
+    let (_, summary) = run("int[0, 9] 캡 = 0;\nint[0, 9] 잔돈 = 0;\nstart 메가톤;\nstage 메가톤 {\n    rule 벌기 when(캡 < 9) { 잔돈 = 캡; 캡 = 잔돈 + 1; }\n    rule 세기 when(캡 < 9) { 잔돈 = 9 - 캡; }\n}\nending 끝 when(캡 == 9);");
+    assert_eq!(summary.unwrap().states, 10);
+}
+
+// Where only a masked way leads out, only the counter of that way comes back, not the one of a rule that never loops.
+#[test]
+fn an_undecided_end_brings_back_only_the_counters_in_its_way() {
+    let (_, summary) = run("int[0, 2000] 걸음 = 0;\nstart 길;\nstage 길 {\n    rule 걷기 when(걸음 < 2000) { 걸음 += 1; }\n    rule 뛰기 limit(3) when(걸음 < 1000) { 걸음 += 1; }\n    rule 나가기 limit(1) when(걸음 == 2000) { stage = 밖; }\n    rule 서성이기 when(걸음 == 2000) { }\n}\nstage 밖 { }\nending 끝 when(stage == 밖);");
+    assert_eq!(summary.unwrap().states, 2002);
+}
+
+// How many states each story needs, where something used to keep values that mean nothing more.
+#[test]
+fn states_keep_only_what_can_still_matter() {
+    let states = |source: &str| run(source).1.unwrap().states;
+    // An assert reads the caps only in the town.
+    assert_eq!(states("int[0, 9] 캡 = 0;\nbool 쉼 = false;\nstart 메가톤;\nstage 메가톤 {\n    rule 벌기 when(캡 < 9) { 캡 += 1; }\n    rule 떠나기 { stage = 길; }\n}\nstage 길 {\n    rule 쉬기 when(!쉼) { 쉼 = true; }\n}\nending 끝 when(쉼);\nassert 가득 invariably(stage != 메가톤 || 캡 <= 9);"), 12);
+    // The way to the vault sets the flag again before anything reads it.
+    assert_eq!(states("bool 소문 = false;\nstart 가;\nstage 가 {\n    rule 듣기 { 소문 = true; stage = 나; }\n    rule 지나기 { 소문 = false; stage = 나; }\n}\nstage 나 {\n    rule 잊기 { 소문 = false; stage = 다; }\n}\nstage 다 {\n    rule 끝내기 when(!소문) { stage = 라; }\n}\nstage 라 { }\nending 끝;"), 4);
+    // A rule that only passes through a stage on its way does not stop there.
+    assert_eq!(states("bool 소문 = false;\nstart 가;\nstage 가 {\n    rule 듣기 { 소문 = true; }\n    rule 떠나기 {\n        stage = 나;\n        stage = 다;\n    }\n}\nstage 나 {\n    rule 확인 when(소문) { stage = 다; }\n}\nstage 다 { }\nending 끝;"), 2);
+    // Nothing leads to the vault, so its rule never opens the door.
+    assert_eq!(states("bool 문 = false;\nbool 소문 = false;\nstart 방;\nstage 방 {\n    rule 듣기 { 소문 = true; }\n    rule 못감 when(문 && 소문) { stage = 밖; }\n    rule 나가기 { stage = 밖; }\n}\nstage 볼트 {\n    rule 열기 { 문 = true; }\n}\nstage 밖 { }\nending 끝;"), 2);
+    // Only the rule a real state could not take gets its counter back, not every limited rule there.
+    assert_eq!(states("enum 물건 { 가, 나, 다 }\nint[0, 2] 걸음 = 0;\nstart 방;\nstage 방 {\n    rule 걷기 limit(1) when(걸음 < 2) { 걸음 += 1; }\n    rule 뒤지기[물건 x] limit(1) { }\n    rule 나가기 { stage = 밖; }\n}\nstage 밖 { }\nending 끝;"), 3);
+}
+
+#[test]
+fn every_place_a_rule_fails_at_is_reported() {
+    let found = messages("int[0, 2] 캡 = 0;\nint[0, 1] 빚 = 0;\nstart 메가톤;\nstage 메가톤 {\n    rule 벌기 when(캡 < 2) { 캡 += 1; }\n    rule 빌리기 {\n        if (캡 == 0) {\n            빚 = 2;\n        }\n\n        if (캡 == 1) {\n            빚 = 1 / (캡 - 1);\n        }\n    }\n}\nending 끝;");
+    assert!(has(&found, "`빚` goes out of range [0, 1]") && has(&found, "division by zero"), "{found:?}");
+}
+
+#[test]
+fn faults_of_eventual_claims_come_out_the_same_every_time() {
+    let source = "int[0, 2] 캡 = 2;\n\nint 나눔(int 값)\n{\n    return 1 / 값;\n}\n\nstart 메가톤;\nstage 메가톤 {\n    rule 비움 when(캡 == 2) { 캡 = 0; }\n    rule 하나 when(캡 == 2) { 캡 = 1; }\n}\nending 끝;\nassert 가 inevitably(캡 != 2 && (캡 == 1 || 나눔(캡) > 0));\nassert 나 inevitably(캡 != 2 && (캡 == 0 || 나눔(캡 - 1) > 0));";
+    let shown = || run(source).0.iter().map(|d| (d.message.clone(), d.notes.clone())).collect::<Vec<_>>();
+    let first = shown();
+    assert!(first.iter().any(|(message, _)| message == "division by zero"), "{first:?}");
+    for _ in 0..8 {
+        assert_eq!(shown(), first);
+    }
+}
+
 fn messages(source: &str) -> Vec<String> {
     run(source).0.iter().map(|d| d.message.clone()).collect()
 }
@@ -500,7 +572,7 @@ fn a_panic_on_a_search_thread_ends_the_search() {
 
         fn join(&mut self, _: Self) {}
 
-        fn edges(&self) -> usize {
+        fn kept_bytes(&self) -> usize {
             0
         }
     }
@@ -1798,6 +1870,30 @@ fn counters_that_only_split_together_get_a_hint_too() {
     assert!(hints[0][0].message.contains("(41 declared states, "), "{}", hints[0][0].message);
     assert!(hints[0][0].notes[0].ends_with("alone: x1.0"), "{:?}", hints[0][0].notes);
     assert_eq!(hints[0][0].notes, hints[1][0].notes);
+}
+
+// A state with many choices keeps its next states in the order first met, so the trace is the same as with few.
+#[test]
+fn a_trace_does_not_change_with_how_many_choices_lead_the_same_way() {
+    let trace = |stays: usize| {
+        let rules: String = (0..stays).map(|i| format!(" rule 머물기{i} {{ }}")).collect();
+        let source = format!("start 거리; stage 거리 {{ rule 가게로 {{ stage = 가게; }} rule 집으로 {{ stage = 집; }} }} stage 가게 {{ rule 집에 {{ stage = 집; }}{rules} }} stage 집 {{ rule 쉬기 {{ }} }} stage 마지막 {{ }} ending 끝 when(stage == 마지막); assert 끝남 inevitably(ends);");
+        let (diagnostics, _) = run(&source);
+        let broken = diagnostics.iter().find(|d| d.message == "assert `끝남` failed").expect("the assert holds");
+        broken.notes.iter().find(|note| note.starts_with("trace:")).cloned().expect("no trace")
+    };
+    assert_eq!(trace(40), trace(1));
+}
+
+// Counters that come from `optional` and not from a `limit` are named for what they are.
+#[test]
+fn a_hint_names_what_adds_the_counters() {
+    let rules: String = (0..11).map(|i| format!(" optional rule 제안{i} {{ }}")).collect();
+    let (diagnostics, _) = run(&format!("start 메가톤; stage 메가톤 {{{rules} }} ending 끝;"));
+    let hint = diagnostics.iter().find(|d| d.message.starts_with("rule counters multiply")).expect("no hint");
+    assert_eq!(hint.label, "its `optional` splits the states the most");
+    assert!(hint.notes.iter().any(|note| note == "6 more rules with counters are left out: by an estimate, each splits the states less"), "{:?}", hint.notes);
+    assert!(hint.notes.last().unwrap().ends_with("drop its `optional`"), "{:?}", hint.notes);
 }
 
 #[test]

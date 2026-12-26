@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::Hasher;
 use std::time::{Duration, Instant};
 
@@ -10,7 +10,7 @@ use crate::model::{Assert, Change, Check, Code, Fault, Fired, Claim, Memo, Reaso
 use crate::profile::{self, Judged};
 use crate::report::Report;
 use crate::search::{Choices, Graph, Search, Stop, Visit, explore, forget, on_threads, real_state};
-use crate::slim::slim;
+use crate::slim::{simplified, slim};
 use crate::store::{Bits, FxHasher, SHARDS, States, held};
 use crate::syntax::{Arithmetic, Operator, Span};
 
@@ -37,6 +37,8 @@ struct Edges {
     // The state an edge leads to, with `SURE` set when it exists for every real state behind the abstract one.
     // An array holds at most 2^63 - 1 bytes, which is 2^61 - 1 edges.
     to: Vec<u32>,
+    // The edges of a state with many choices while they are sorted: the next state, `SURE` or 0, and the place first met; kept so its memory is reused.
+    sorting: Vec<(u32, u32, u32)>,
 }
 
 const SURE: u32 = 1 << 31;
@@ -55,12 +57,20 @@ impl Edges {
         let first = self.to.len();
         let edges = choices.iter().filter_map(|(_, sure, next)| next.as_ref().ok().map(|&next| (next as u32, if *sure { SURE } else { 0 })));
         // Many rules can lead to the same next state; the loop check needs each pair once, sure if any of them is.
+        // Each goes where it was first met, however many choices there are, so a trace does not change with their number.
         if choices.len() > MANY_CHOICES {
-            let mut different: Vec<u32> = edges.map(|(next, sure)| next | sure).collect();
-            different.dedup();
-            different.sort_unstable_by_key(|to| (to & !SURE, to & SURE == 0));
-            different.dedup_by_key(|to| *to & !SURE);
-            self.to.extend(different);
+            let mut sorting = std::mem::take(&mut self.sorting);
+            sorting.clear();
+            sorting.extend(edges.enumerate().map(|(place, (next, sure))| (next, sure, place as u32)));
+            sorting.sort_unstable_by_key(|&(next, _, place)| (next, place));
+            sorting.dedup_by(|later, kept| {
+                let same = later.0 == kept.0;
+                kept.1 |= if same { later.1 } else { 0 };
+                same
+            });
+            sorting.sort_unstable_by_key(|&(_, _, place)| place);
+            self.to.extend(sorting.iter().map(|&(next, sure, _)| next | sure));
+            self.sorting = sorting;
             self.finish(first);
             return;
         }
@@ -264,6 +274,13 @@ fn missed_way(edges: &Edges, inevitable: &[bool], from: usize) -> (Vec<usize>, b
     (way, false)
 }
 
+// The states a way that misses an `inevitably` from a state stays out of: those where it holds.
+// Where it surely does not hold there, also those where working it out failed, so the way shows it surely missed and not a failure.
+fn kept_out(labels: &[u8], from: usize) -> Vec<bool> {
+    let sure = labels[from] == NO;
+    labels.iter().map(|&label| if sure { label != NO } else { label == YES }).collect()
+}
+
 // The rules that go from state to state along a way of the search, found by playing each one from the real state of its first.
 fn rules_of(model: &Model, search: &Search, graph: &Graph, mut real: State, way: &[usize]) -> Vec<usize> {
     let mut rules = Vec::new();
@@ -310,7 +327,8 @@ struct Findings<'a> {
     possibly_at: Vec<Option<usize>>,
     // First state from `start` where a rule schema fires, and the rule instance.
     fired: Vec<Option<(usize, usize)>>,
-    faults: Vec<Option<(usize, Box<Fault>)>>,
+    // For each rule instance, each place it fails at, with the first state where it does.
+    faults: Vec<Faults>,
     // The same for endings and their prints, by where it is written.
     judging_faults: BTreeMap<(usize, usize), (usize, Box<Fault>)>,
     // The faults of each `invariably` and `possibly` condition, the first of each place.
@@ -346,10 +364,17 @@ struct Findings<'a> {
     firings_failed: Vec<Vec<usize>>,
     // What the calls of the codes run on a state gave, kept between states so its memory is reused.
     memo: Memo,
-    // The choices of a state that fire, by rule schema and by rule instance; kept for the same reason.
-    by_schema: HashMap<usize, Vec<usize>>,
-    by_instance: HashMap<usize, Vec<usize>>,
+    // The choices of a state that fire, by rule schema and by rule instance, kept for the same reason: the first of each, then the next of each choice.
+    // Only the schemas and instances a claim asks about are kept, NO_CHOICE between states; the others are UNASKED, and empty lists when no claim asks about firing.
+    first_of_schema: Vec<u32>,
+    first_of_rule: Vec<u32>,
+    next_choice: Vec<[u32; 2]>,
+    // The choices put in those lists in this state, so only their places are cleared.
+    listed: Vec<usize>,
 }
+
+const NO_CHOICE: u32 = u32::MAX;
+const UNASKED: u32 = u32::MAX - 1;
 
 impl<'a> Findings<'a> {
     // The bytes of what grows with the states: the edges and what is known of each state.
@@ -363,6 +388,19 @@ impl<'a> Findings<'a> {
 
     fn new(model: &'a Model, told_apart: &'a [usize]) -> Self {
         let mut findings = Self::empty(model, told_apart);
+        let asked: Vec<Fired> = model.claims.iter().filter_map(|claim| if let Claim::Fires(fired) | Claim::FiresThen(fired, _) = *claim { Some(fired) } else { None }).collect();
+        if !asked.is_empty() {
+            findings.first_of_schema = vec![UNASKED; model.schemas.len()];
+            findings.first_of_rule = vec![UNASKED; model.rules.len()];
+            for fired in asked {
+                match fired {
+                    Fired::Schema(schema) => findings.first_of_schema[schema] = NO_CHOICE,
+                    Fired::Instance(rule) => findings.first_of_rule[rule] = NO_CHOICE,
+                    Fired::Picked(pick) => model.picks[pick].rules.iter().for_each(|&rule| findings.first_of_rule[rule] = NO_CHOICE),
+                }
+            }
+        }
+
         let mut places: HashMap<Fired, usize> = HashMap::new();
         for (claim, asked) in model.claims.iter().enumerate() {
             if let Claim::FiresThen(fired, _) = *asked {
@@ -390,7 +428,7 @@ impl<'a> Findings<'a> {
             invariably_broken: vec![None; model.invariably.len()],
             possibly_at: vec![None; model.possibly.len()],
             fired: vec![None; model.schemas.len()],
-            faults: vec![None; model.rules.len()],
+            faults: vec![Vec::new(); model.rules.len()],
             judging_faults: BTreeMap::new(),
             condition_faults: [model.invariably.len(), model.possibly.len()].map(|count| vec![Vec::new(); count]),
             report: Report::default(),
@@ -410,8 +448,10 @@ impl<'a> Findings<'a> {
             labels: Vec::new(),
             picks_failed: vec![Vec::new(); model.claims.len()],
             memo: Memo::default(),
-            by_schema: HashMap::new(),
-            by_instance: HashMap::new(),
+            first_of_schema: Vec::new(),
+            first_of_rule: Vec::new(),
+            next_choice: Vec::new(),
+            listed: Vec::new(),
         }
     }
 
@@ -470,32 +510,49 @@ impl Visit for Findings<'_> {
         if from_start && !(self.fires.is_empty() && self.firing_rules.is_empty()) {
             // The choices that fire, by rule schema and by rule instance, so each claim looks only at its own.
             // A choice whose change goes out of range does not fire: that is reported on its own.
-            let (mut by_schema, mut by_instance) = (std::mem::take(&mut self.by_schema), std::mem::take(&mut self.by_instance));
-            by_schema.clear();
-            by_instance.clear();
-            for (choice, (rule, _, next)) in choices.iter().enumerate() {
-                if next.is_ok() && !model.rules[*rule].declines {
-                    by_schema.entry(model.rules[*rule].schema).or_default().push(choice);
-                    by_instance.entry(*rule).or_default().push(choice);
+            let (mut first_of_schema, mut first_of_rule, mut next_choice) = (std::mem::take(&mut self.first_of_schema), std::mem::take(&mut self.first_of_rule), std::mem::take(&mut self.next_choice));
+            if next_choice.len() < choices.len() {
+                next_choice.resize(choices.len(), [NO_CHOICE; 2]);
+            }
+
+            self.listed.clear();
+            // Taken from the last, so each list goes in the order of the choices; a list is followed only from its first, so other places need no clearing.
+            for (choice, (rule, _, next)) in choices.iter().enumerate().rev() {
+                let schema = model.rules[*rule].schema;
+                let firsts = [first_of_schema[schema], first_of_rule[*rule]];
+                if firsts == [UNASKED; 2] || next.is_err() || model.rules[*rule].declines {
+                    continue;
+                }
+
+                next_choice[choice] = firsts;
+                self.listed.push(choice);
+                if firsts[0] != UNASKED {
+                    first_of_schema[schema] = choice as u32;
+                }
+
+                if firsts[1] != UNASKED {
+                    first_of_rule[*rule] = choice as u32;
                 }
             }
 
             // The choices that fire the rule a claim names in this state: one that indexes following the state picks it here.
             // None where working out which one is picked failed; that is shown only where the claim is read.
-            let firing = |fired: Fired, memo: &mut Memo| -> Option<&[usize]> {
+            let firing = |fired: Fired, memo: &mut Memo| -> Option<(u32, usize)> {
                 let rule = match fired {
-                    Fired::Schema(schema) => return Some(by_schema.get(&schema).map_or(&[][..], Vec::as_slice)),
+                    Fired::Schema(schema) => return Some((first_of_schema[schema], 0)),
                     Fired::Instance(rule) => Some(rule),
                     Fired::Picked(pick) => usize::try_from(model.picks[pick].code.value_in(state, memo).ok()?).ok().and_then(|place| model.picks[pick].rules.get(place).copied()),
                 };
-                Some(rule.and_then(|rule| by_instance.get(&rule)).map_or(&[][..], Vec::as_slice))
+                Some((rule.map_or(NO_CHOICE, |rule| first_of_rule[rule]), 1))
             };
+            let next_of = &next_choice;
+            let found = |(first, list): (u32, usize)| std::iter::successors((first < UNASKED).then_some(first), move |&choice| Some(next_of[choice as usize][list]).filter(|&next| next < UNASKED)).map(|choice| choice as usize);
             for i in 0..self.fires.len() {
                 let (claim, fired) = self.fires[i];
                 match firing(fired, &mut memo) {
                     None => self.picks_failed[claim].push(at),
-                    Some(found) => {
-                        let sure = found.iter().map(|&choice| choices[choice].1).reduce(|a, b| a || b);
+                    Some(first) => {
+                        let sure = found(first).map(|choice| choices[choice].1).reduce(|a, b| a || b);
                         self.holds_at[claim].extend(sure.map(|sure| (at, sure)));
                     }
                 }
@@ -504,11 +561,20 @@ impl Visit for Findings<'_> {
             for i in 0..self.firing_rules.len() {
                 match firing(self.firing_rules[i], &mut memo) {
                     None => self.firings_failed[i].push(at),
-                    Some(found) => self.firings[i].extend(found.iter().filter_map(|&choice| choices[choice].2.as_ref().ok().map(|&next| (at, next, choices[choice].1)))),
+                    Some(first) => self.firings[i].extend(found(first).filter_map(|choice| choices[choice].2.as_ref().ok().map(|&next| (at, next, choices[choice].1)))),
                 }
             }
 
-            (self.by_schema, self.by_instance) = (by_schema, by_instance);
+            for &choice in &self.listed {
+                let rule = choices[choice].0;
+                for first in [&mut first_of_schema[model.rules[rule].schema], &mut first_of_rule[rule]] {
+                    if *first != UNASKED {
+                        *first = NO_CHOICE;
+                    }
+                }
+            }
+
+            (self.first_of_schema, self.first_of_rule, self.next_choice) = (first_of_schema, first_of_rule, next_choice);
         }
 
         self.memo = memo;
@@ -521,8 +587,11 @@ impl Visit for Findings<'_> {
                 }
             }
 
-            if let Err(error) = next {
-                self.faults[*rule].get_or_insert((at, error.clone()));
+            // Each place a rule fails at is kept from the first state it does there.
+            if let Err(error) = next
+                && !self.faults[*rule].iter().any(|(_, known)| known.span == error.span)
+            {
+                self.faults[*rule].push((at, error.clone()));
             }
         }
 
@@ -569,8 +638,9 @@ impl Visit for Findings<'_> {
         }
     }
 
-    fn edges(&self) -> usize {
-        self.edges.to.len()
+    fn kept_bytes(&self) -> usize {
+        let (edges, rest) = self.bytes();
+        edges + rest
     }
 
     fn join(&mut self, later: Self) {
@@ -599,7 +669,10 @@ impl Visit for Findings<'_> {
         firsts(&mut self.invariably_broken, later.invariably_broken);
         firsts(&mut self.possibly_at, later.possibly_at);
         firsts(&mut self.fired, later.fired);
-        firsts(&mut self.faults, later.faults);
+        for (faults, later) in self.faults.iter_mut().zip(later.faults) {
+            later.into_iter().for_each(|(at, fault)| keep_fault(faults, at, fault));
+        }
+
         later.judging_faults.into_iter().for_each(|(place, fault)| {
             self.judging_faults.entry(place).or_insert(fault);
         });
@@ -634,16 +707,29 @@ fn trace_and(model: &Model, graph: &Graph, at: usize, last: Option<usize>) -> St
 }
 
 // Where `invariably` breaks because an `inevitably` inside it does not hold, how a play goes on from there without it.
+// Only an `inevitably` that would make the condition hold there, had it held, is why it broke.
 fn missed_after(model: &Model, search: &Search, graph: &Graph, findings: &Findings, condition: usize, at: usize) -> Vec<String> {
-    let reads: HashSet<usize> = model.invariably[condition].own_reads().into_iter().collect();
+    let code = &model.invariably[condition];
+    let reads: HashSet<usize> = code.own_reads().into_iter().collect();
+    // The state as the condition reads it: the values, then what each claim is there.
+    let variables = graph.states.width() - 1;
+    let mut state = vec![0; variables + 1 + findings.labels.len()];
+    graph.states.read_front(at, &mut state);
+    findings.labels.iter().enumerate().for_each(|(claim, labels)| state[variables + 1 + claim] = i64::from(labels[at]));
     let mut notes = Vec::new();
     for (claim, inevitable) in findings.labels.iter().enumerate().filter(|(claim, _)| matches!(model.claims[*claim], Claim::Inevitably(_))) {
         if !reads.contains(&(model.variables.len() + claim)) || inevitable[at] == YES {
             continue;
         }
 
-        let inevitable: Vec<bool> = inevitable.iter().map(|&label| label == YES).collect();
-        let (way, ends) = missed_way(&findings.edges, &inevitable, at);
+        let before = std::mem::replace(&mut state[variables + 1 + claim], i64::from(YES));
+        let to_blame = matches!(code.holds(&state), Ok(true));
+        state[variables + 1 + claim] = before;
+        if !to_blame {
+            continue;
+        }
+
+        let (way, ends) = missed_way(&findings.edges, &kept_out(inevitable, at), at);
         let rules = rules_of(model, search, graph, played(model, graph, at), &way);
         let then = if ends { "and then, without the condition of `inevitably`, until the play ends" } else { "and then, without the condition of `inevitably`, around forever" };
         let steps: Vec<String> = rules.iter().map(|&rule| model.rule_label(rule)).collect();
@@ -704,6 +790,7 @@ pub fn check(model: &Model, threads: usize, limit: usize, profile: bool) -> (Vec
 }
 
 // After this many searches, each one brings back twice as many counters more, so there are never many.
+// Those come back without a reason found for them, and the profile says how many did, apart from those brought back when no reason was found at all.
 const PATIENCE: u32 = 8;
 
 // The same, or None if `stop` says so before it is done.
@@ -712,7 +799,7 @@ pub fn check_until(model: &Model, threads: usize, limit: usize, profile: bool, s
     let owners = counter_owners(&slimmed);
     let forgotten = forgotten_from(&slimmed);
     let mut mask: Vec<bool> = owners.iter().map(Option::is_some).collect();
-    let mut searches = 0u32;
+    let (mut searches, mut past_patience, mut unexplained) = (0u32, 0usize, 0usize);
     let mut earlier = Duration::ZERO;
     loop {
         let search = Search { mask: &mask, forgotten: &forgotten, limit, threads, profile, stop };
@@ -725,7 +812,16 @@ pub fn check_until(model: &Model, threads: usize, limit: usize, profile: bool, s
         match result {
             Ok((diagnostics, mut summary)) => {
                 if let Some(profile) = &mut summary.profile {
-                    *profile = format!("{:8.2} s  earlier searches ({searches})\n{profile}", earlier.as_secs_f64());
+                    let mut why = String::new();
+                    if past_patience > 0 {
+                        why += &format!(", {past_patience} more counters brought back after {PATIENCE} searches");
+                    }
+
+                    if unexplained > 0 {
+                        why += &format!(", {unexplained} counters brought back with no reason found");
+                    }
+
+                    *profile = format!("{:8.2} s  earlier searches ({searches}{why})\n{profile}", earlier.as_secs_f64());
                 }
 
                 return Some((diagnostics, summary));
@@ -734,14 +830,21 @@ pub fn check_until(model: &Model, threads: usize, limit: usize, profile: bool, s
             Err(needed) => {
                 let before = mask.iter().filter(|&&m| m).count();
                 needed.into_iter().for_each(|v| mask[v] = false);
-                if mask.iter().filter(|&&m| m).count() == before {
+                let left = mask.iter().filter(|&&m| m).count();
+                if left == before {
+                    unexplained += left;
                     mask.fill(false);
                 }
 
                 searches += 1;
                 earlier += started.elapsed();
                 let more = (1usize << searches.saturating_sub(PATIENCE).min(31)) - 1;
-                mask.iter_mut().filter(|m| **m).take(more).for_each(|m| *m = false);
+                let mut brought = 0;
+                mask.iter_mut().filter(|m| **m).take(more).for_each(|m| {
+                    *m = false;
+                    brought += 1;
+                });
+                past_patience += brought;
             }
         }
     }
@@ -756,120 +859,120 @@ pub fn check_unmasked(model: &Model) -> (Vec<Diagnostic>, Summary) {
 }
 
 // For each stage, the variables that nothing reads from there on.
-// Endings and asserts can look at any state, so what they read is never forgotten.
+// Endings and asserts can look at any state, so what they read is forgotten in no stage where they read it.
+// A variable every rule of a stage sets before it reads it is not needed when the play comes to that stage, whatever later stages read.
 fn forgotten_from(model: &Model) -> Vec<Bits> {
-    let mut everywhere = Bits::new(model.variables.len());
+    let (count, stages) = (model.variables.len(), model.stages.len());
     let mut sets = ReadSets::default();
-    mark(model, &mut sets, judging(model), &mut everywhere);
-    let mut read = vec![everywhere; model.stages.len()];
-    let mut next = vec![Vec::new(); model.stages.len()];
+    let judged: Vec<&Code> = judging(model).collect();
+    let mut live: Vec<Bits> = (0..stages)
+        .map(|stage| {
+            let mut read = Bits::new(count);
+            for &code in &judged {
+                mark(model, &mut sets, std::iter::once(&*in_stage(code, stage)), &mut read);
+            }
+
+            read
+        })
+        .collect();
+    let mut killed = vec![Bits::new(count); stages];
+    let mut before = vec![Vec::new(); stages];
     for (at, stage) in model.stages.iter().enumerate() {
+        // What every rule of the stage sets on every way through it, sorted.
+        let mut set_by_all: Option<Vec<usize>> = None;
         for &rule in stage.rules.iter().chain(&stage.fallback) {
             let rule = &model.rules[rule];
-            mark(model, &mut sets, rule_codes(rule, false), &mut read[at]);
+            let set = mark_before_written(model, &mut sets, rule, &mut live[at]);
+            set_by_all = Some(match set_by_all {
+                None => set,
+                Some(all) => all.into_iter().filter(|v| set.binary_search(v).is_ok()).collect(),
+            });
             if let Some((counter, _)) = rule.limit {
-                read[at].insert(counter);
+                live[at].insert(counter);
             }
 
-            for change in &rule.changes {
-                match change {
-                    // Whether the result stays in range depends on the old value, unless it is clamped.
-                    // Only of a sum does that make the old value matter no more: the rest can also fail at 0.
-                    Change::Update { variable, arithmetic, .. } if *arithmetic != Arithmetic::Add || !model.variables[*variable].clamp => read[at].insert(*variable),
-                    Change::Move(stage) if *stage != at => next[at].push(*stage),
-                    _ => {}
-                }
-            }
+            moves_to(rule, at).into_iter().for_each(|later| before[later].push(at));
         }
+
+        set_by_all.unwrap_or_default().into_iter().for_each(|v| killed[at].insert(v));
     }
 
-    next.iter_mut().for_each(|next| {
-        next.sort_unstable();
-        next.dedup();
+    // What a later stage needs is needed here too, but for what every rule here sets first.
+    // Each stage is looked at again when what a stage after it needs grows, which happens at most once for each variable.
+    before.iter_mut().for_each(|before| {
+        before.sort_unstable();
+        before.dedup();
     });
-
-    // What a later stage reads is still needed here.
-    // Stages that lead to each other need what any of them reads, and each group comes after the groups it leads to, so one pass does.
-    let groups = groups_leading_to_each_other(&next);
-    let mut group_of = vec![0; next.len()];
-    for (group, stages) in groups.iter().enumerate() {
-        stages.iter().for_each(|&stage| group_of[stage] = group);
-    }
-
-    for (group, stages) in groups.iter().enumerate() {
-        let mut here = std::mem::take(&mut read[stages[0]]);
-        for &stage in stages {
-            if stage != stages[0] {
-                here.join(&read[stage]);
-            }
-
-            for &later in next[stage].iter().filter(|&&later| group_of[later] != group) {
-                here.join(&read[later]);
+    let mut queued = vec![true; stages];
+    let mut queue: VecDeque<usize> = (0..stages).collect();
+    while let Some(later) = queue.pop_front() {
+        queued[later] = false;
+        for &stage in &before[later] {
+            let (here, there) = if stage < later {
+                let (low, high) = live.split_at_mut(later);
+                (&mut low[stage], &high[0])
+            } else {
+                let (low, high) = live.split_at_mut(stage);
+                (&mut high[0], &low[later])
+            };
+            if here.join_except(there, &killed[stage]) && !queued[stage] {
+                queued[stage] = true;
+                queue.push_back(stage);
             }
         }
-
-        for &stage in &stages[1..] {
-            read[stage] = here.clone();
-        }
-
-        read[stages[0]] = here;
     }
 
-    read.into_iter().map(|read| read.others(model.variables.len())).collect()
+    live.into_iter().map(|read| read.others(count)).collect()
 }
 
-// The stages in groups that lead to each other, each group after the groups it leads to: Tarjan's algorithm, on a stack.
-fn groups_leading_to_each_other(next: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    const UNSEEN: usize = usize::MAX;
-    let (mut number, mut lowest, mut waiting) = (vec![UNSEEN; next.len()], vec![0; next.len()], vec![false; next.len()]);
-    let (mut stack, mut groups, mut count) = (Vec::new(), Vec::new(), 0);
-    for first in 0..next.len() {
-        if number[first] != UNSEEN {
+// A code as it is in one stage: a test of the stage is settled, and what only another stage reads drops out.
+// One that can fail stays whole, as dropping steps could drop a fault.
+fn in_stage(code: &Code, stage: usize) -> std::borrow::Cow<'_, Code> {
+    if code.places.is_some() || !code.steps.iter().any(|op| matches!(op, Op::Stage(..))) {
+        return std::borrow::Cow::Borrowed(code);
+    }
+
+    let steps = code.steps.iter().map(|&op| if let Op::Stage(at, equal) = op { Op::Constant((at as usize == stage) == equal) } else { op }).collect();
+    std::borrow::Cow::Owned(Code { steps: simplified(steps), places: None, calls: code.calls.clone(), tables: code.tables.clone() })
+}
+
+// The stages a rule can leave its own for: on each way through its changes, the last `stage =`, not one a later one replaces.
+fn moves_to(rule: &Rule, own: usize) -> Vec<usize> {
+    // For each place in the changes, the stages the play can be in on the ways there; None where no way leads yet.
+    let mut stage_at: Vec<Option<Vec<usize>>> = vec![None; rule.changes.len() + 1];
+    stage_at[0] = Some(vec![own]);
+    for (at, change) in rule.changes.iter().enumerate() {
+        let Some(mut here) = stage_at[at].take() else {
             continue;
+        };
+
+        if let Change::Move(stage) = change {
+            here = vec![*stage];
         }
 
-        // Stages on the way, and how many of the ones each leads to are done.
-        let mut open = vec![(first, 0)];
-        (number[first], lowest[first], waiting[first]) = (count, count, true);
-        stack.push(first);
-        count += 1;
-        while let Some((at, done)) = open.last_mut() {
-            let at = *at;
-            if let Some(&later) = next[at].get(*done) {
-                *done += 1;
-                if number[later] == UNSEEN {
-                    (number[later], lowest[later], waiting[later]) = (count, count, true);
-                    stack.push(later);
-                    count += 1;
-                    open.push((later, 0));
-                } else if waiting[later] {
-                    lowest[at] = lowest[at].min(number[later]);
+        for to in following(change, at).into_iter().flatten() {
+            stage_at[to] = Some(match stage_at[to].take() {
+                None => here.clone(),
+                Some(mut there) => {
+                    there.extend(&here);
+                    there.sort_unstable();
+                    there.dedup();
+                    there
                 }
-
-                continue;
-            }
-
-            open.pop();
-            if let Some(&(before, _)) = open.last() {
-                lowest[before] = lowest[before].min(lowest[at]);
-            }
-
-            if lowest[at] == number[at] {
-                let mut group = Vec::new();
-                while let Some(stage) = stack.pop() {
-                    waiting[stage] = false;
-                    group.push(stage);
-                    if stage == at {
-                        break;
-                    }
-                }
-
-                groups.push(group);
-            }
+            });
         }
     }
 
-    groups
+    stage_at[rule.changes.len()].take().unwrap_or_default().into_iter().filter(|&stage| stage != own).collect()
+}
+
+// The places a change can go on at: the next one, or where a skip or a condition leads.
+fn following(change: &Change, at: usize) -> [Option<usize>; 2] {
+    match change {
+        Change::Unless(_, to) => [Some(at + 1), Some(*to)],
+        Change::Skip(to) => [Some(*to), None],
+        _ => [Some(at + 1), None],
+    }
 }
 
 // For each variable, the rule whose `limit` counts with it, if any.
@@ -887,6 +990,23 @@ fn counter_owners(model: &Model) -> Vec<Option<usize>> {
 // The masked counters that the `limit` of any of these rules reads.
 fn counters_of(mask: &[bool], owners: &[Option<usize>], rules: &HashSet<usize>) -> Vec<usize> {
     (0..owners.len()).filter(|&v| mask[v] && owners[v].is_some_and(|rule| rules.contains(&rule))).collect()
+}
+
+// Counters behind one choice that the real state behind an abstract one does not take as the abstract one does: those of its rule.
+// A fallback rule applies only when no main rule does, so for one the counters of those come back too; with none at all, every counter of the stage.
+fn blamed(model: &Model, mask: &[bool], owners: &[Option<usize>], state: &State, rule: usize) -> Vec<usize> {
+    let stage = &model.stages[state[0] as usize];
+    let mut rules = HashSet::from([rule]);
+    if stage.fallback.binary_search(&rule).is_ok() {
+        rules.extend(&stage.rules);
+    }
+
+    let counters = counters_of(mask, owners, &rules);
+    if !counters.is_empty() {
+        return counters;
+    }
+
+    counters_of(mask, owners, &stage.rules.iter().chain(&stage.fallback).copied().collect())
 }
 
 // Counters behind the choices of an abstract state that it could not decide.
@@ -980,7 +1100,7 @@ fn judge_claims(model: &Model, graph: &Graph, findings: &mut Findings, search: &
             // Every play is about the real edges: an abstract state could have more or fewer.
             Claim::Inevitably(condition) => {
                 if abstracted {
-                    return Err(Unsure::States(unsure_from(&findings.edges, 0..count)));
+                    return Err(Unsure::States(unsure_from(&findings.edges, 0..count, search.stop)));
                 }
 
                 let holds = holding(graph, &model.nested[condition], &claims, threads, &from_start);
@@ -999,7 +1119,7 @@ fn judge_claims(model: &Model, graph: &Graph, findings: &mut Findings, search: &
             // Whether its rule fires is unsure only where that rule is; elsewhere it is the edges on the way.
             return Err(match *asked {
                 Claim::Fires(fired) | Claim::FiresThen(fired, _) => Unsure::Rules(rules_of_fired(model, fired)),
-                _ => Unsure::States(unsure_from(&findings.edges, (0..count).filter(|&at| may[at] != sure[at]))),
+                _ => Unsure::States(unsure_from(&findings.edges, (0..count).filter(|&at| may[at] != sure[at]), search.stop)),
             });
         }
 
@@ -1008,17 +1128,20 @@ fn judge_claims(model: &Model, graph: &Graph, findings: &mut Findings, search: &
 
     // The way of a play that misses an `inevitably`, for each that an assert asks about from `start` and that does not hold there.
     // Where it cannot be worked out at `start`, why is shown.
-    let asked: HashSet<usize> = model.asserts.iter().flat_map(|assert| &assert.checks).filter_map(|check| if let Check::Inevitably(claim) = check { Some(*claim) } else { None }).collect();
+    // In the order of the claims, and each fault from its first state, so the output is the same every time.
+    let asked: BTreeSet<usize> = model.asserts.iter().flat_map(|assert| &assert.checks).filter_map(|check| if let Check::Inevitably(claim) = check { Some(*claim) } else { None }).collect();
     for &claim in &asked {
         if count > 0 && claims[claim][0] != YES {
-            let inevitable: Vec<bool> = claims[claim].iter().map(|&label| label == YES).collect();
-            findings.missed[claim] = Some(missed_way(&findings.edges, &inevitable, 0));
+            findings.missed[claim] = Some(missed_way(&findings.edges, &kept_out(&claims[claim], 0), 0));
         }
 
         if count > 0 && claims[claim][0] == FAILED
             && let Some((at, fault)) = claim_fault(model, graph, findings, &claims, claim, 0)
         {
-            findings.judging_faults.entry(fault.place()).or_insert((at, fault));
+            let kept = findings.judging_faults.entry(fault.place()).or_insert((at, fault.clone()));
+            if at < kept.0 {
+                *kept = (at, fault);
+            }
         }
     }
 
@@ -1191,12 +1314,17 @@ fn rules_of_fired(model: &Model, fired: Fired) -> Vec<usize> {
 const UNSURE_STATES: usize = 64;
 
 // From these states on, the first states with a choice that is not sure for every real state behind them.
-fn unsure_from(edges: &Edges, from: impl Iterator<Item = usize>) -> Vec<usize> {
-    let (mut from, mut seen, mut queue) = (from, HashSet::new(), VecDeque::new());
-    let (mut found, mut looked) = (Vec::new(), 0);
+// It looks as far as it must to find them, so it gives up the abstraction only where there are none; `stop` is asked between blocks.
+fn unsure_from(edges: &Edges, from: impl Iterator<Item = usize>, stop: &Stop) -> Vec<usize> {
+    let (mut from, mut seen, mut queue) = (from, Bits::new(edges.count.len()), VecDeque::new());
+    let (mut found, mut looked) = (Vec::new(), 0usize);
     // The states it starts from come first, taken one by one, so many of them cost no more than the states looked at.
-    while found.len() < UNSURE_STATES && looked < BLOCK {
-        let Some(at) = from.by_ref().find(|&at| seen.insert(at)).or_else(|| queue.pop_front()) else {
+    while found.len() < UNSURE_STATES {
+        if looked.is_multiple_of(BLOCK) && looked > 0 && stop(0) {
+            break;
+        }
+
+        let Some(at) = from.by_ref().find(|&at| seen.add(at)).or_else(|| queue.pop_front()) else {
             break;
         };
 
@@ -1205,7 +1333,7 @@ fn unsure_from(edges: &Edges, from: impl Iterator<Item = usize>) -> Vec<usize> {
             found.push(at);
         }
 
-        queue.extend(edges.of(at).iter().map(|to| (to & !SURE) as usize).filter(|&to| seen.insert(to)));
+        queue.extend(edges.of(at).iter().map(|to| (to & !SURE) as usize).filter(|&to| seen.add(to)));
     }
 
     found
@@ -1349,12 +1477,16 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
     // Everything one search finds missing comes back at once, so that few searches are needed.
     if graph.undecided.is_some() || !findings.unsure.is_empty() {
         let mut needed = counters_of(mask, owners, &findings.unsure);
-        needed.extend(graph.undecided.iter().flat_map(|&at| undecided(model, mask, owners, &graph.states.get(at))));
+        needed.extend(graph.undecided.iter().flat_map(|&(at, rule)| blamed(model, mask, owners, &graph.states.get(at), rule)));
         return Err(needed);
     }
 
-    if endless_at.is_err() {
-        return Err((0..mask.len()).filter(|&v| mask[v]).collect());
+    // Only the counters behind the choices that keep a play from surely stopping come back first; failing that, all of them.
+    if let Err(states) = &endless_at {
+        let mut needed: Vec<usize> = states.iter().flat_map(|&at| undecided(model, mask, owners, &graph.states.get(at))).collect();
+        needed.sort_unstable();
+        needed.dedup();
+        return Err(if needed.is_empty() { (0..mask.len()).filter(|&v| mask[v]).collect() } else { needed });
     }
 
     if called_off() {
@@ -1375,7 +1507,7 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
 
     let applied = findings.applied.iter().flatten().map(|&(at, rule, in_range)| (at, rule, in_range));
     let fired = findings.fired.iter().flatten().map(|&(at, rule)| (at, rule, true));
-    let faults = findings.faults.iter().enumerate().filter_map(|(rule, hit)| hit.as_ref().map(|(at, _)| (*at, rule, false)));
+    let faults = findings.faults.iter().enumerate().flat_map(|(rule, hits)| hits.iter().map(move |(at, _)| (*at, rule, false)));
     // Each rule that fires in an abstract state is checked for real in the real state behind it: it applies, and goes through or fails.
     // Every abstract state already has a real one behind it, so reaching it needs no check.
     // The same one is checked once, and the real state is made once for all the rules checked there.
@@ -1396,7 +1528,7 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
 
         let goes = real.as_ref().is_some_and(|(_, state)| matches!(model.step(state, rule), Some(next) if next.is_ok() == in_range));
         if !goes {
-            failed.extend(undecided(model, mask, owners, &graph.states.get(at)));
+            failed.extend(blamed(model, mask, owners, &graph.states.get(at), rule));
         }
     }
 
@@ -1488,7 +1620,7 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
 
     // One report per written effect, not per grounded rule instance: the one met first, whose trace is the shortest.
     let mut reported = HashSet::new();
-    let mut hits: Vec<(usize, &(usize, Box<Fault>))> = findings.faults.iter().enumerate().filter_map(|(rule, hit)| hit.as_ref().map(|hit| (rule, hit))).collect();
+    let mut hits: Vec<(usize, &(usize, Box<Fault>))> = findings.faults.iter().enumerate().flat_map(|(rule, hits)| hits.iter().map(move |hit| (rule, hit))).collect();
     hits.sort_by_key(|&(rule, (at, _))| (*at, rule));
     for (rule, (at, fault)) in hits {
         if !reported.insert((model.rules[rule].schema, fault.span.start)) {
@@ -1680,6 +1812,7 @@ fn counter_cost(model: &Model, graph: &Graph, threads: usize, stop: &Stop) -> Op
     let mut rules: Vec<&[usize]> = counters.chunk_by(|&a, &b| model.variables[a].declaration == model.variables[b].declaration).collect();
 
     // Counting exactly takes a round over all states for each rule, so an estimate in one round picks the ones to name.
+    let unnamed = rules.len().saturating_sub(NAMED_RULES);
     if rules.len() > NAMED_RULES {
         if stop(0) {
             return None;
@@ -1706,29 +1839,85 @@ fn counter_cost(model: &Model, graph: &Graph, threads: usize, stop: &Stop) -> Op
 
     // How much each rule's counters alone split the states, worst first.
     // Counters that follow from each other split nothing alone, but still do together.
-    let mut costs: Vec<(f64, &Span)> = rules
+    let mut costs: Vec<(f64, &[usize])> = rules
         .into_iter()
-        .map(|rule| distinct_without(&|v| rule.binary_search(&v).is_ok()).map(|distinct| (states as f64 / distinct as f64, &model.variables[rule[0]].declaration)))
+        .map(|rule| distinct_without(&|v| rule.binary_search(&v).is_ok()).map(|distinct| (states as f64 / distinct as f64, rule)))
         .collect::<Option<_>>()?;
     costs.sort_by(|a, b| b.0.total_cmp(&a.0));
     let (_, worst) = *costs.first()?;
 
+    // What adds the counters of a rule: its `limit`, its `total`, or its being `optional`, by the names the grounder gives them.
+    let kinds: Vec<&str> = [("limit(", "`limit`"), ("total(", "`total`"), ("decided(", "`optional`")]
+        .into_iter()
+        .filter(|(prefix, _)| worst.iter().any(|&v| model.variables[v].name.starts_with(prefix)))
+        .map(|(_, word)| word)
+        .collect();
+    let what = kinds.join(" and ");
+    let splits = if kinds.len() == 1 { "splits" } else { "split" };
     let mut diagnostic = Diagnostic::hint(
         format!("rule counters multiply the states by {:.1}x ({visible} declared states, {states} in all)", states as f64 / visible as f64),
-        worst.clone(),
-        "its `limit` splits the states the most",
+        model.variables[worst[0]].declaration.clone(),
+        format!("its {what} {splits} the states the most"),
     );
     for (cost, rule) in &costs {
-        let name = model.schemas.iter().find(|s| s.span == **rule).map_or("?", |s| s.name.as_str());
+        let declaration = &model.variables[rule[0]].declaration;
+        let name = model.schemas.iter().find(|s| s.span == *declaration).map_or("?", |s| s.name.as_str());
         diagnostic = diagnostic.note(format!("`{name}` alone: x{cost:.1}"));
     }
 
-    Some(diagnostic.note("states that differ only in how often a rule fired are searched apart; if no check needs that, drop the `limit`"))
+    if unnamed > 0 {
+        diagnostic = diagnostic.note(format!("{unnamed} more rules with counters are left out: by an estimate, each splits the states less"));
+    }
+
+    Some(diagnostic.note(format!("states that differ only in how often or whether a rule fired are searched apart; if no check needs that, drop its {what}")))
 }
 
 // Marks every variable the codes look at; the places after the variables are local consts.
 fn mark<'a>(model: &Model, sets: &mut ReadSets, codes: impl Iterator<Item = &'a Code>, read: &mut Bits) {
     codes.flat_map(|code| sets.of(code)).filter(|&variable| variable < model.variables.len()).for_each(|variable| read.insert(variable));
+}
+
+// Marks what a rule reads before it sets it on some way through its changes, so the value it had before the rule matters.
+// A variable the rule sets first on every way needs no value kept for it; `+=` and the like keep needing the old one.
+// The search needs what a rule prints only if working it out can fail.
+// Gives what it sets on every way through, sorted.
+fn mark_before_written(model: &Model, sets: &mut ReadSets, rule: &Rule, read: &mut Bits) -> Vec<usize> {
+    let count = model.variables.len();
+    mark(model, sets, std::iter::once(&rule.condition), read);
+    // For each place in the changes, the variables set on every way there, sorted; None where no way leads yet.
+    // The ways only lead forward, so one pass sees every way into a place before the place.
+    let mut set: Vec<Option<Vec<usize>>> = vec![None; rule.changes.len() + 1];
+    set[0] = Some(Vec::new());
+    for (at, change) in rule.changes.iter().enumerate() {
+        let Some(mut here) = set[at].take() else {
+            continue;
+        };
+
+        let mut reads: Vec<usize> = change_codes(change).filter(|(code, printed)| !printed || code.places.is_some()).flat_map(|(code, _)| sets.of(code)).filter(|&v| v < count).collect();
+        // Whether the result stays in range depends on the old value, unless it is clamped.
+        // Only of a sum does that make the old value matter no more: the rest can also fail at 0.
+        if let Change::Update { variable, arithmetic, .. } = change
+            && (*arithmetic != Arithmetic::Add || !model.variables[*variable].clamp)
+        {
+            reads.push(*variable);
+        }
+
+        reads.into_iter().filter(|v| here.binary_search(v).is_err()).for_each(|v| read.insert(v));
+        if let Change::Set { variable, .. } = change
+            && let Err(place) = here.binary_search(variable)
+        {
+            here.insert(place, *variable);
+        }
+
+        for to in following(change, at).into_iter().flatten() {
+            set[to] = Some(match set[to].take() {
+                None => here.clone(),
+                Some(there) => there.into_iter().filter(|v| here.binary_search(v).is_ok()).collect(),
+            });
+        }
+    }
+
+    set[rule.changes.len()].take().unwrap_or_default()
 }
 
 // The condition of a rule, and every number and condition in its effects.
@@ -1828,11 +2017,17 @@ fn explain_unreachable(model: &Model, no_ends: bool, parts_hold: &[bool], ending
 // Dead ends are reported on their own, so a state that can still fall into one is not counted here.
 // Over abstract states an edge that is not sure may not exist for every real state behind it:
 // a state that can stop only through such edges is undecided, and that is an error the caller resolves by masking less.
-fn endless(edges: &Edges, terminal: &[bool], stop: &Stop) -> Result<Option<usize>, ()> {
+// The error holds the states such a way leaves by an edge that is not sure into a state that surely can stop, so only the counters of those edges come back.
+// Every such way has one, since a terminal state surely stops; once it is sure, the next search finds the one before it.
+fn endless(edges: &Edges, terminal: &[bool], stop: &Stop) -> Result<Option<usize>, Vec<usize>> {
     let back = Back::default();
     let may = edges.can_stop(terminal, false, &back, stop);
-    if edges.to.iter().any(|to| to & SURE == 0) && may != edges.can_stop(terminal, true, &back, stop) {
-        return Err(());
+    if edges.to.iter().any(|to| to & SURE == 0) {
+        let sure = edges.can_stop(terminal, true, &back, stop);
+        if may != sure {
+            let into_sure = |at: usize| edges.of(at).iter().any(|&to| to & SURE == 0 && sure[(to & !SURE) as usize]);
+            return Err((0..may.len()).filter(|&at| may[at] && !sure[at] && into_sure(at)).collect());
+        }
     }
 
     Ok(may.iter().position(|&stops| !stops))

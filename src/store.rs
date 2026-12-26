@@ -41,6 +41,26 @@ impl Bits {
         self.0[number / 64] |= 1 << (number % 64);
     }
 
+    // The same, and true if the number was not in yet.
+    pub fn add(&mut self, number: usize) -> bool {
+        let (word, bit) = (&mut self.0[number / 64], 1 << (number % 64));
+        let new = *word & bit == 0;
+        *word |= bit;
+        new
+    }
+
+    // Adds every number of `other` that is not in `except`; true if any of them is new.
+    pub fn join_except(&mut self, other: &Bits, except: &Bits) -> bool {
+        let mut grown = 0;
+        for ((word, more), out) in self.0.iter_mut().zip(&other.0).zip(&except.0) {
+            let more = more & !out;
+            grown |= more & !*word;
+            *word |= more;
+        }
+
+        grown != 0
+    }
+
     // Adds every number of `other`; true if any of them is new.
     pub fn join(&mut self, other: &Bits) -> bool {
         let mut grown = 0;
@@ -295,6 +315,15 @@ impl Shard {
     pub fn number(&mut self, number: impl Fn(Find) -> usize) {
         for (slot, find) in self.new.drain(..) {
             self.table[slot] = number(find) as u32 + 1;
+        }
+    }
+
+    // Takes back the states claimed in this batch, for a batch that is not added.
+    // They went into free slots after every numbered state, so no lookup of a numbered state goes past them.
+    pub fn unclaim(&mut self) {
+        self.count -= self.new.len();
+        for (slot, _) in self.new.drain(..) {
+            self.table[slot] = 0;
         }
     }
 }

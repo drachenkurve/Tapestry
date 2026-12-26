@@ -14,6 +14,9 @@ use crate::store::{Bits, Find, Reader, SHARDS, Shard, States, Stored, hash, held
 // Without masked counters every choice is sure.
 pub type Choices = [(usize, bool, Result<usize, Box<Fault>>)];
 
+// A state and its choices, as a visit reads them, kept from batch to batch.
+type Visiting = (State, Vec<(usize, bool, Result<usize, Box<Fault>>)>);
+
 // Every abstract state reachable from any checkpoint, with the shortest way it was first reached.
 // An abstract state is a real one with the masked counters left out; with nothing masked the two are the same.
 // Edges are not kept: callers collect what they need from the choices they visit.
@@ -27,7 +30,7 @@ pub struct Graph {
     // With nothing masked the abstract state is the real one, and this stays empty.
     real: Stored,
     // The abstract state where a step that found a new state could not be played for real; the search stops there.
-    pub undecided: Option<usize>,
+    pub undecided: Option<(usize, usize)>,
     // How long trying rules, telling new states apart, collecting them and visiting took.
     pub phases: [Duration; 4],
     // The most bytes the work of one batch held.
@@ -76,8 +79,8 @@ pub trait Visit: Send {
     // `maybe_stop`: a real state behind the abstract one may stop while it cannot tell.
     fn visit(&mut self, at: usize, state: &State, choices: &Choices, from_start: bool, maybe_stop: bool);
     fn join(&mut self, later: Self);
-    // How many edges it keeps.
-    fn edges(&self) -> usize;
+    // The bytes of what it keeps, which grows with the states.
+    fn kept_bytes(&self) -> usize;
 }
 
 // States taken at a time for each four threads, where more is hardly faster but calls a search off later.
@@ -298,12 +301,14 @@ struct Share {
     new: Vec<u32>,
     steps: Vec<(u32, u32)>,
     real: Vec<u32>,
-    undecided: Option<usize>,
+    undecided: Option<(usize, usize)>,
     state: State,
     // The last next state that was looked up.
     last: State,
     packed: Vec<u32>,
     buffers: StepBuffers,
+    // What `bytes` gave after its last batch, so a share left out of a batch is not counted again.
+    held: usize,
 }
 
 impl Share {
@@ -351,7 +356,17 @@ fn explore_with<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> 
     let size = graph.states.size();
     let batch = (BATCH_RULES.min(BATCH_WORDS / size) / most_rules).clamp(1, BATCH.saturating_mul((search.threads / 4).max(1)));
     let mut all_shares: Vec<Share> = Vec::new();
-    let mut head = 0;
+    // Kept from batch to batch: where each share's finds start, and the state and choices each visit reads.
+    let mut start: Vec<usize> = Vec::new();
+    let mut visit_buffers: Vec<Visiting> = Vec::new();
+    // Phases are timed only for the profile: reading the clock four times a batch costs much when a batch is one state.
+    let clock = || search.profile.then(Instant::now);
+    let lap = |phase: &mut Duration, started: Option<Instant>| {
+        if let Some(started) = started {
+            *phase += started.elapsed();
+        }
+    };
+    let (mut head, mut memory_checked) = (0, 0);
     for (checkpoint_index, checkpoint) in model.checkpoints.iter().enumerate() {
         let mut first = checkpoint.state.clone();
         forget(&mut first);
@@ -372,9 +387,18 @@ fn explore_with<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> 
         }
 
         while head < graph.states.len() {
-            graph.truncated = stop(&graph, search, masked.is_empty(), visited.edges());
-            if graph.truncated.is_some() {
+            // Whether to go on is asked every batch; memory, which takes longer to work out, once enough states are added.
+            if (search.stop)(graph.states.len()) {
+                graph.truncated = Some("the search was called off".to_string());
                 return (graph, visited);
+            }
+
+            if graph.states.len() >= memory_checked + SHARE {
+                memory_checked = graph.states.len();
+                graph.truncated = short_of_memory(&graph, masked.is_empty(), visited.kept_bytes());
+                if graph.truncated.is_some() {
+                    return (graph, visited);
+                }
             }
 
             let end = graph.states.len().min(head + batch);
@@ -382,45 +406,59 @@ fn explore_with<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> 
             let each = (end - head).div_ceil(used);
             if all_shares.len() < used {
                 all_shares.resize_with(used, Share::default);
+                visit_buffers.resize_with(used, Default::default);
             }
 
+            // Shares left out of this batch keep the memory of an earlier one.
+            let idle: usize = all_shares[used..].iter().map(|share| share.held).sum();
             let shares = &mut all_shares[..used];
             for (i, share) in shares.iter_mut().enumerate() {
                 share.range = (head + i * each).min(end)..(head + (i + 1) * each).min(end);
             }
 
             head = end;
-            let started = Instant::now();
+            let started = clock();
             crew.each(shares, |_, share| expand(model, search, &graph.states, &masked, &forget, &effects, share));
-            graph.phases[0] += started.elapsed();
+            lap(&mut graph.phases[0], started);
 
             // Each shard settles on its own which finds are new; the first find in order wins.
-            let started = Instant::now();
+            // One share needs no other thread, so it goes through the shards here, with no list of groups.
+            let started = clock();
             let per_group = SHARDS.div_ceil(used);
             let (shards, reader) = graph.states.split();
-            let mut groups: Vec<&mut [Shard]> = shards.chunks_mut(per_group).collect();
-            crew.each(&mut groups, |group, shards| {
+            if used == 1 {
                 for (i, shard) in shards.iter_mut().enumerate() {
-                    claim(shard, reader, shares, size, group * per_group + i);
+                    claim(shard, reader, shares, size, i);
                 }
-            });
+            } else {
+                let mut groups: Vec<&mut [Shard]> = shards.chunks_mut(per_group).collect();
+                crew.each(&mut groups, |group, shards| {
+                    for (i, shard) in shards.iter_mut().enumerate() {
+                        claim(shard, reader, shares, size, group * per_group + i);
+                    }
+                });
+            }
 
-            graph.phases[1] += started.elapsed();
-            let started = Instant::now();
+            lap(&mut graph.phases[1], started);
+            let started = clock();
             crew.each(shares, |i, share| gather(model, &graph, &masked, &forget, i as u32, share));
-            graph.buffers = graph.buffers.max(shares.iter().map(Share::bytes).sum());
+            shares.iter_mut().for_each(|share| share.held = share.bytes());
+            graph.buffers = graph.buffers.max(idle + shares.iter().map(|share| share.held).sum::<usize>());
+            // A batch that is not added takes back what it claimed, so every state the shards hold has a number.
             if let Some(at) = shares.iter().find_map(|share| share.undecided) {
                 graph.undecided = Some(at);
+                graph.states.split().0.iter_mut().for_each(Shard::unclaim);
                 return (graph, visited);
             }
 
             graph.truncated = too_many(&graph, shares.iter().map(|share| share.steps.len()).sum(), search.limit);
             if graph.truncated.is_some() {
+                graph.states.split().0.iter_mut().for_each(Shard::unclaim);
                 return (graph, visited);
             }
 
             // Only this is left for one thread: counting, and putting the pieces one after another.
-            let mut start = Vec::with_capacity(used);
+            start.clear();
             for share in shares.iter() {
                 start.push(graph.states.len());
                 graph.states.append(&share.new);
@@ -428,20 +466,15 @@ fn explore_with<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> 
                 graph.real.append(&share.real);
             }
 
-            graph.phases[2] += started.elapsed();
-            let started = Instant::now();
+            lap(&mut graph.phases[2], started);
+            let started = clock();
             let shares = &*shares;
+            let start = &start;
             let number = |(share, place): Find| start[share as usize] + shares[share as usize].order[place as usize] as usize;
             let (shards, reader) = graph.states.split();
-            let mut groups = shards.chunks_mut(per_group);
-            // The first share follows on what was visited before; a visitor for each batch would cost much when the batches are small.
-            let mut later: Vec<V> = (1..used).map(|_| visitor()).collect();
-            let visitors = std::iter::once(&mut visited).chain(&mut later);
-            let mut visits: Vec<(&mut [Shard], &mut V)> = visitors.map(|visitor| (groups.next().unwrap_or_default(), visitor)).collect();
-            crew.each(&mut visits, |i, (shards, visited)| {
-                shards.iter_mut().for_each(|shard| shard.number(number));
+            let visit = |i: usize, visited: &mut V, (state, choices): &mut Visiting| {
                 let share = &shares[i];
-                let (mut state, mut choices, mut from) = (State::new(), Vec::new(), 0);
+                let mut from = 0;
                 for (at, &(count, maybe_stop)) in share.range.clone().zip(&share.states) {
                     choices.clear();
                     choices.extend(share.choices[from..from + count].iter().map(|(rule, sure, next)| {
@@ -454,13 +487,27 @@ fn explore_with<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> 
                         (*rule, *sure, next)
                     }));
                     from += count;
-                    reader.read(at, &mut state);
-                    visited.visit(at, &state, &choices, checkpoint_index == 0, maybe_stop);
+                    reader.read(at, state);
+                    visited.visit(at, state, choices, checkpoint_index == 0, maybe_stop);
                 }
-            });
+            };
+            if used == 1 {
+                shards.iter_mut().for_each(|shard| shard.number(number));
+                visit(0, &mut visited, &mut visit_buffers[0]);
+            } else {
+                let mut groups = shards.chunks_mut(per_group);
+                // The first share follows on what was visited before; a visitor for each batch would cost much when the batches are small.
+                let mut later: Vec<V> = (1..used).map(|_| visitor()).collect();
+                let visitors = std::iter::once(&mut visited).chain(&mut later);
+                let mut visits: Vec<_> = visitors.zip(visit_buffers.iter_mut()).map(|(visitor, buffers)| (groups.next().unwrap_or_default(), visitor, buffers)).collect();
+                crew.each(&mut visits, |i, (shards, visited, buffers)| {
+                    shards.iter_mut().for_each(|shard| shard.number(number));
+                    visit(i, visited, buffers);
+                });
+                later.into_iter().for_each(|later| visited.join(later));
+            }
 
-            later.into_iter().for_each(|later| visited.join(later));
-            graph.phases[3] += started.elapsed();
+            lap(&mut graph.phases[3], started);
         }
     }
 
@@ -494,17 +541,13 @@ fn too_many(graph: &Graph, new: usize, limit: usize) -> Option<String> {
     (graph.states.len() + new > limit).then(|| format!("state space is larger than {limit} states"))
 }
 
-// Why a search cannot go on, if it cannot.
-fn stop(graph: &Graph, search: &Search, all_real: bool, edges: usize) -> Option<String> {
-    if (search.stop)(graph.states.len()) {
-        return Some("the search was called off".to_string());
-    }
-
+// Why a search cannot go on for memory, if it cannot.
+fn short_of_memory(graph: &Graph, all_real: bool, visited: usize) -> Option<String> {
     let states = graph.states.len();
-    // The packed state, its place in a table, the step to it, its masked counters and its edges, and the work of a batch.
+    // The packed state, its place in a table, the step to it, its masked counters, what the visitor keeps, and the work of a batch.
     // Arrays double as they grow, so half as much again has to stay free.
     let real = if all_real { 0 } else { graph.real.size() };
-    let used = states * ((graph.states.size() + real) * 4 + 24) + edges * 4 + graph.buffers;
+    let used = states * ((graph.states.size() + real) * 4 + 24) + visited + graph.buffers;
     (used > SMALL && memory::available() < used / 2).then(|| format!("memory ran short after {states} states"))
 }
 
@@ -513,10 +556,11 @@ fn expand(model: &Model, search: &Search, known: &States, masked: &[usize], forg
     let Share { range, states, choices, waiting, waiting_hashes, settled, found, hashes, by_shard, first, state, last, packed, buffers, .. } = share;
     states.clear();
     choices.clear();
+    // Only the lists of the shards the last finds went to have anything in them.
+    by_shard.resize_with(SHARDS, Vec::new);
+    hashes.iter().for_each(|&hash| by_shard[shard_of(hash)].clear());
     found.clear();
     hashes.clear();
-    by_shard.resize_with(SHARDS, Vec::new);
-    by_shard.iter_mut().for_each(Vec::clear);
     let size = known.size();
     // The first choice whose next state still waits.
     let mut unsettled = 0;
@@ -643,7 +687,7 @@ fn gather(model: &Model, graph: &Graph, masked: &[usize], forget: &impl Fn(&mut 
 
             // A new abstract state needs a real one behind it, or the counters were masked too early.
             let Some(Ok(mut real)) = model.step(&real_state(graph, masked, at), *rule) else {
-                share.undecided = Some(at);
+                share.undecided = Some((at, *rule));
                 return;
             };
 
@@ -656,7 +700,7 @@ fn gather(model: &Model, graph: &Graph, masked: &[usize], forget: &impl Fn(&mut 
             forget(&mut real);
             graph.states.pack(&real, &mut share.packed);
             if share.packed != packed_next {
-                share.undecided = Some(at);
+                share.undecided = Some((at, *rule));
                 return;
             }
         }
