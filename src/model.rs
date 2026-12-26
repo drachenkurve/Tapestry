@@ -351,14 +351,15 @@ impl Memo {
     }
 }
 
-// The functions being worked out below the one that runs.
+// The functions being worked out below the one that runs, and what each call gave in this run when no memo is given.
 struct Calling<'c, N> {
     below: Vec<Frame<'c, N>>,
+    given_before: GivenBefore<N>,
 }
 
 impl<N> Default for Calling<'_, N> {
     fn default() -> Self {
-        Calling { below: Vec::new() }
+        Calling { below: Vec::new(), given_before: HashMap::default() }
     }
 }
 
@@ -379,12 +380,12 @@ struct Frame<'c, N> {
 // Steps that call no function go without anything for calls, which most steps are once small functions are written in.
 #[inline]
 pub fn run<N: Running>(steps: &[Op], links: Links, from: usize, state: &[i64]) -> Result<(i64, bool), (Reason, Failed)> {
-    run_with::<N>(steps, links, from, state, &mut GivenBefore::default())
+    run_with::<N>(steps, links, from, state, None)
 }
 
-// The same, with what calls gave before on this state.
+// The same, with what calls gave before on this state, if that is kept.
 #[inline]
-pub fn run_with<N: Running>(steps: &[Op], links: Links, from: usize, state: &[i64], given_before: &mut GivenBefore<N>) -> Result<(i64, bool), (Reason, Failed)> {
+pub fn run_with<N: Running>(steps: &[Op], links: Links, from: usize, state: &[i64], given_before: Option<&mut GivenBefore<N>>) -> Result<(i64, bool), (Reason, Failed)> {
     let worked = if links.calls.is_empty() { run_in::<N, false>(steps, links, from, state, given_before) } else { run_in::<N, true>(steps, links, from, state, given_before) };
     // Inside a function its own places tell where it failed.
     worked.map_err(|(reason, at, places)| match places {
@@ -397,7 +398,7 @@ pub fn run_with<N: Running>(steps: &[Op], links: Links, from: usize, state: &[i6
 type Stopped<'c> = (Reason, usize, Option<&'c Places>);
 
 // A call goes on in the steps of the function, on a stack of frames, so a long chain of calls takes no more stack.
-fn run_in<'c, N: Running, const CALLS: bool>(steps: &'c [Op], links: Links<'c>, from: usize, state: &[i64], given_before: &mut GivenBefore<N>) -> Result<(i64, bool), Stopped<'c>> {
+fn run_in<'c, N: Running, const CALLS: bool>(steps: &'c [Op], links: Links<'c>, from: usize, state: &[i64], mut given_before: Option<&mut GivenBefore<N>>) -> Result<(i64, bool), Stopped<'c>> {
     let (mut steps, mut links, mut places): (&[Op], Links, Option<&Places>) = (steps, links, None);
     let (mut number, mut answer, mut at) = (N::default(), true, from);
     let mut saved: Saved<N> = Saved::default();
@@ -424,7 +425,7 @@ fn run_in<'c, N: Running, const CALLS: bool>(steps: &'c [Op], links: Links<'c>, 
             let given = number.finish().map_err(|reason| (reason, steps.len(), places))?;
             let call;
             Frame { steps, links, places, at, number, saved, kept, call } = frame;
-            given_before.insert(call, (given, answer));
+            given_before.as_deref_mut().unwrap_or(&mut calls.given_before).insert(call, (given, answer));
             number = add(number, 1, given).map_err(|reason| (reason, at, places))?;
             at += 1;
             continue;
@@ -436,7 +437,11 @@ fn run_in<'c, N: Running, const CALLS: bool>(steps: &'c [Op], links: Links<'c>, 
                 let callee = &links.calls[function as usize];
                 let given: Vec<N> = (first..first + count).map(|place| kept.get(place as usize).copied().unwrap_or_default()).collect();
                 let call = (Arc::as_ptr(callee) as usize, given);
-                if let Some(&(value, given_answer)) = given_before.get(&call) {
+                let before = match &given_before {
+                    Some(given_before) => given_before.get(&call),
+                    None => calling.as_ref().and_then(|calls| calls.given_before.get(&call)),
+                };
+                if let Some(&(value, given_answer)) = before {
                     number = add(number, 1, value).map_err(failed)?;
                     answer = given_answer;
                     at += 1;
@@ -519,29 +524,30 @@ impl Code {
 
     // The value of a number.
     pub fn value(&self, state: &[i64]) -> Result<i64, Box<Fault>> {
-        self.value_in(state, &mut Memo::default())
+        self.run(state, None).map(|(number, _)| number)
     }
 
     // Whether a condition holds.
     pub fn holds(&self, state: &[i64]) -> Result<bool, Box<Fault>> {
-        self.holds_in(state, &mut Memo::default())
+        self.run(state, None).map(|(_, answer)| answer)
     }
 
     // The same, with what calls gave before on this state.
     pub fn value_in(&self, state: &[i64], memo: &mut Memo) -> Result<i64, Box<Fault>> {
-        self.run(state, memo).map(|(number, _)| number)
+        self.run(state, Some(memo)).map(|(number, _)| number)
     }
 
     pub fn holds_in(&self, state: &[i64], memo: &mut Memo) -> Result<bool, Box<Fault>> {
-        self.run(state, memo).map(|(_, answer)| answer)
+        self.run(state, Some(memo)).map(|(_, answer)| answer)
     }
 
-    fn run(&self, state: &[i64], memo: &mut Memo) -> Result<(i64, bool), Box<Fault>> {
+    // Without a memo nothing is made for calls until one is called, as most codes call nothing.
+    fn run(&self, state: &[i64], memo: Option<&mut Memo>) -> Result<(i64, bool), Box<Fault>> {
         let Some(places) = &self.places else {
-            return Ok(run_with::<i64>(&self.steps, self.links(), 0, state, &mut memo.small).unwrap_or_default());
+            return Ok(run_with::<i64>(&self.steps, self.links(), 0, state, memo.map(|memo| &mut memo.small)).unwrap_or_default());
         };
 
-        run_with::<i128>(&self.steps, self.links(), 0, state, &mut memo.large).map_err(|(reason, failed)| {
+        run_with::<i128>(&self.steps, self.links(), 0, state, memo.map(|memo| &mut memo.large)).map_err(|(reason, failed)| {
             let span = match failed {
                 Failed::Step(at) => places.steps.iter().find(|(step, _)| *step == at).map_or(&places.whole, |(_, span)| span).clone(),
                 Failed::Inside(span) => span,
