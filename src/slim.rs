@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::model::{Change, Code, Model, Op, Part, ReadSets, Rule};
@@ -18,9 +19,10 @@ pub fn slim(model: &Model) -> Model {
     let mut fixed: Vec<Option<i64>> = (0..count).map(|v| (writes[v] == 0 && starts_fixed[v]).then_some(model.variables[v].initial)).collect();
 
     // A rule that never applies writes nothing, and neither does a block never taken, which can fix more variables, which can settle more conditions.
-    // Only the conditions decide what is written, so only they are settled again, each when a variable it reads is fixed; the rest is settled once at the end.
+    // Only the conditions decide what is written, so only they are settled again, each after variables it reads are fixed; the rest is settled once at the end.
     let mut flows: Vec<Flow> = Vec::with_capacity(model.rules.len());
-    let mut readers: Vec<Vec<(usize, usize)>> = vec![Vec::new(); count];
+    let mut readers: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut waiting: Vec<Waiting> = Vec::new();
     let mut sets = ReadSets::default();
     let mut left: Vec<usize> = Vec::new();
     let initial: Vec<i64> = model.variables.iter().map(|variable| variable.initial).collect();
@@ -44,7 +46,8 @@ pub fn slim(model: &Model) -> Model {
             let mut read: Vec<usize> = sets.of(code).into_iter().filter(|&variable| variable < count).collect();
             read.sort_unstable();
             read.dedup();
-            read.into_iter().for_each(|variable| readers[variable].push((index, part)));
+            read.iter().for_each(|&variable| readers[variable].push(waiting.len()));
+            waiting.push(Waiting { rule: index, part, unfixed: read.len(), fixed: 0, steps: code.steps.len() });
         }
 
         let flow = Flow::new(&rule.changes);
@@ -62,38 +65,67 @@ pub fn slim(model: &Model) -> Model {
         }
     }
 
-    while let Some(variable) = left.pop() {
-        for (index, part) in std::mem::take(&mut readers[variable]) {
-            let rule = &mut model.rules[index];
-            if part == CONDITION {
-                let before = rule.condition.steps == NEVER;
-                settle_condition(&mut rule.condition, &fixed);
-                if !before && rule.condition.steps == NEVER {
-                    flows[index].cut(&rule.changes, ENTRY, &mut |variable| fix(variable, &mut writes, &mut fixed, &mut left));
+    // A condition is settled again once half of what it still reads is fixed, so a long one is settled only a few times.
+    // The others wait until nothing else is left, and then the shortest goes first, as it costs the least and may fix more.
+    let mut ready: Vec<usize> = Vec::new();
+    let mut later: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::new();
+    loop {
+        if let Some(variable) = left.pop() {
+            for reader in std::mem::take(&mut readers[variable]) {
+                let part = &mut waiting[reader];
+                part.fixed += 1;
+                if part.fixed * 2 >= part.unfixed {
+                    ready.push(reader);
+                } else if part.fixed == 1 {
+                    later.push(Reverse((part.steps, reader)));
                 }
-
-                continue;
             }
 
-            if !flows[index].reached[part] {
-                continue;
+            continue;
+        }
+
+        let Some(reader) = ready.pop().or_else(|| later.pop().map(|Reverse((_, reader))| reader)) else {
+            break;
+        };
+
+        let Waiting { rule: index, part, fixed: newly, .. } = waiting[reader];
+        if newly == 0 {
+            continue;
+        }
+
+        waiting[reader].unfixed -= newly;
+        waiting[reader].fixed = 0;
+        let rule = &mut model.rules[index];
+        if part == CONDITION {
+            let before = rule.condition.steps == NEVER;
+            settle_condition(&mut rule.condition, &fixed);
+            waiting[reader].steps = rule.condition.steps.len();
+            if !before && rule.condition.steps == NEVER {
+                flows[index].cut(&rule.changes, ENTRY, &mut |variable| fix(variable, &mut writes, &mut fixed, &mut left));
             }
 
-            let Change::Unless(condition, to) = &mut rule.changes[part] else {
-                continue;
-            };
+            continue;
+        }
 
-            let before = decided(condition);
-            settle_condition(condition, &fixed);
-            // A condition that never holds leaves out the block after it, and one that always holds the jump past it.
-            let cut = match (before, decided(condition)) {
-                (None, Some(false)) => Some(part + 1),
-                (None, Some(true)) => Some(*to),
-                _ => None,
-            };
-            if let Some(cut) = cut {
-                flows[index].cut(&rule.changes, cut, &mut |variable| fix(variable, &mut writes, &mut fixed, &mut left));
-            }
+        if !flows[index].reached[part] {
+            continue;
+        }
+
+        let Change::Unless(condition, to) = &mut rule.changes[part] else {
+            continue;
+        };
+
+        let before = decided(condition);
+        settle_condition(condition, &fixed);
+        waiting[reader].steps = condition.steps.len();
+        // A condition that never holds leaves out the block after it, and one that always holds the jump past it.
+        let cut = match (before, decided(condition)) {
+            (None, Some(false)) => Some(part + 1),
+            (None, Some(true)) => Some(*to),
+            _ => None,
+        };
+        if let Some(cut) = cut {
+            flows[index].cut(&rule.changes, cut, &mut |variable| fix(variable, &mut writes, &mut fixed, &mut left));
         }
     }
 
@@ -116,6 +148,15 @@ pub fn slim(model: &Model) -> Model {
 // The part of a rule that is its condition, and the place before its first change.
 const CONDITION: usize = usize::MAX;
 const ENTRY: usize = usize::MAX;
+
+// A condition of a rule that reads variables: how many of them are not fixed as it was last settled, how many were fixed since, and its length then.
+struct Waiting {
+    rule: usize,
+    part: usize,
+    unfixed: usize,
+    fixed: usize,
+    steps: usize,
+}
 
 // Which changes of a rule can be taken, with how many ways lead to each place: one past the changes is where they end.
 // The ways only lead forward, so a place no way leads to any more is never taken, and neither is what only it leads to.
