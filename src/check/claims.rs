@@ -194,8 +194,8 @@ pub(super) fn judge_claims(
 
     // The states go by in blocks, each shared out among the threads, and between blocks it asks whether to go on.
     let codes = [&model.invariably, &model.possibly];
-    // No more threads than the search itself uses, and none without a block of states to judge.
-    let threads = threads.min(SHARDS).min(count.div_ceil(BLOCK)).max(1);
+    // None without a block of states to judge.
+    let threads = usable_threads(threads).min(count.div_ceil(BLOCK));
     let mut shares: Vec<Share> = (0..threads)
         .map(|_| Share {
             range: 0..0,

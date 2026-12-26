@@ -254,33 +254,36 @@ fn stored_states_come_back_unchanged() {
         (0, 100_000),
         (0, 1),
     ];
-    let mut states = store::States::with_ranges(ranges.into_iter());
-    let state = |i: i64| {
-        vec![
-            i % 4,
-            i % 31 - 10,
-            7,
-            i % 601 - 300,
-            if i % 2 == 0 { low + i } else { high - i },
-            i * 20,
-            i % 2,
-        ]
-    };
+    // Any number of shards finds every state in its own table.
+    for shards in [1, 2, 64, 1024] {
+        let mut states = store::States::with_ranges(ranges.into_iter()).sharded(shards);
+        let state = |i: i64| {
+            vec![
+                i % 4,
+                i % 31 - 10,
+                7,
+                i % 601 - 300,
+                if i % 2 == 0 { low + i } else { high - i },
+                i * 20,
+                i % 2,
+            ]
+        };
 
-    let mut packed = Vec::new();
-    // Enough states to grow the table several times.
-    for i in 0..5000 {
-        states.pack(&state(i), &mut packed);
-        assert_eq!(states.find(store::hash(&packed), &packed), None);
-        states.add(&packed);
-    }
+        let mut packed = Vec::new();
+        // Enough states to grow the table several times.
+        for i in 0..5000 {
+            states.pack(&state(i), &mut packed);
+            assert_eq!(states.find(store::hash(&packed), &packed), None);
+            states.add(&packed);
+        }
 
-    assert_eq!(states.len(), 5000);
-    for i in 0..5000 {
-        assert_eq!(states.get(i as usize), state(i));
-        states.pack(&state(i), &mut packed);
-        states.add(&packed);
-        assert_eq!(states.find(store::hash(&packed), &packed), Some(i as usize));
+        assert_eq!(states.len(), 5000);
+        for i in 0..5000 {
+            assert_eq!(states.get(i as usize), state(i));
+            states.pack(&state(i), &mut packed);
+            states.add(&packed);
+            assert_eq!(states.find(store::hash(&packed), &packed), Some(i as usize));
+        }
     }
 }
 

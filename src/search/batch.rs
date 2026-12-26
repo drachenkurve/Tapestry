@@ -91,10 +91,10 @@ pub(super) fn expand(
     states.clear();
     choices.clear();
     // Only the lists of the shards the last finds went to have anything in them.
-    by_shard.resize_with(SHARDS, Vec::new);
+    by_shard.resize_with(known.shards(), Vec::new);
     hashes
         .iter()
-        .for_each(|&hash| by_shard[shard_of(hash)].clear());
+        .for_each(|&hash| by_shard[known.shard_of(hash)].clear());
     found.clear();
     hashes.clear();
     let size = known.size();
@@ -152,7 +152,7 @@ pub(super) fn expand(
                     let place = hashes.len() as u32;
                     found.extend_from_slice(packed);
                     hashes.push(hash);
-                    by_shard[shard_of(hash)].push(place);
+                    by_shard[known.shard_of(hash)].push(place);
                     Next::Found(place)
                 },
                 Next::Known,

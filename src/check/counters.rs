@@ -179,8 +179,7 @@ pub(super) fn counter_cost(
         return None;
     }
 
-    // More threads than the search itself can use would only cost memory.
-    let threads = threads.min(SHARDS);
+    let threads = usable_threads(threads);
     let each = states.div_ceil(threads);
     let share = |i: usize| (i * each).min(states)..((i + 1) * each).min(states);
 

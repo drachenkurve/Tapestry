@@ -22,11 +22,10 @@ pub fn hash(packed: &[u32]) -> u64 {
     hasher.finish()
 }
 
-// States are looked up in this many tables, by the first bits of their hash, so several threads can add to them at once.
-pub const SHARDS: usize = 64;
-
-pub fn shard_of(hash: u64) -> usize {
-    (hash >> (64 - SHARDS.trailing_zeros())) as usize
+// States are looked up in 2^bits tables, by the first bits of their hash, so several threads can add to them at once.
+// Shifting in two steps keeps it in range for 0 bits too.
+pub fn shard_of(hash: u64, bits: u32) -> usize {
+    (hash >> 1 >> (63 - bits)) as usize
 }
 
 // A state found but not numbered yet: the thread that found it, and its place among that thread's finds.
@@ -38,6 +37,8 @@ pub type Find = (u32, u32);
 pub struct Shard {
     pub(super) table: Vec<u32>,
     pub(super) count: usize,
+    // The bits of the hash that chose the shard, which the slot comes after.
+    pub(super) bits: u32,
     // The slot of each new state, and who found it first.
     pub(super) new: Vec<(usize, Find)>,
 }
@@ -47,7 +48,7 @@ pub(super) const NEW: u32 = 1 << 31;
 impl Shard {
     // FxHash mixes upward, so the slot comes from the high bits, after those that chose the shard.
     pub(super) fn first_slot(&self, hash: u64) -> usize {
-        (hash << SHARDS.trailing_zeros() >> (64 - self.table.len().trailing_zeros())) as usize
+        (hash << self.bits >> (64 - self.table.len().trailing_zeros())) as usize
     }
 
     // The number of a packed state, or the free slot where it belongs.

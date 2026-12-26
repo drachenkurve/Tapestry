@@ -143,6 +143,7 @@ fn stages(model: &Model) -> (i64, i64) {
 pub struct States {
     stored: Stored,
     shards: Vec<Shard>,
+    bits: u32,
 }
 
 impl States {
@@ -171,8 +172,30 @@ impl States {
     pub fn with_ranges(ranges: impl Iterator<Item = (i64, i64)>) -> Self {
         States {
             stored: Stored::new(ranges),
-            shards: (0..SHARDS).map(|_| Shard::default()).collect(),
+            shards: vec![Shard::default()],
+            bits: 0,
         }
+    }
+
+    // The same with `count` shards, a power of two, for that many threads adding at once.
+    pub fn sharded(mut self, count: usize) -> Self {
+        assert!(count.is_power_of_two() && self.len() == 0);
+        self.bits = count.trailing_zeros();
+        self.shards = (0..count)
+            .map(|_| Shard {
+                bits: self.bits,
+                ..Shard::default()
+            })
+            .collect();
+        self
+    }
+
+    pub fn shards(&self) -> usize {
+        self.shards.len()
+    }
+
+    pub fn shard_of(&self, hash: u64) -> usize {
+        shard_of(hash, self.bits)
     }
 
     pub fn len(&self) -> usize {
@@ -227,7 +250,7 @@ impl States {
 
     // The number of a packed state with this hash.
     pub fn find(&self, hash: u64, packed: &[u32]) -> Option<usize> {
-        let shard = &self.shards[shard_of(hash)];
+        let shard = &self.shards[self.shard_of(hash)];
         if shard.table.is_empty() {
             return None;
         }
@@ -237,12 +260,12 @@ impl States {
 
     // Asks for the slot that `find` reads first for this hash.
     pub fn expect(&self, hash: u64) {
-        self.shards[shard_of(hash)].expect(hash);
+        self.shards[self.shard_of(hash)].expect(hash);
     }
 
     // Asks for the state that `find` compares with first; the slot should be there by now.
     pub fn expect_state(&self, hash: u64) {
-        let shard = &self.shards[shard_of(hash)];
+        let shard = &self.shards[self.shard_of(hash)];
         if shard.table.is_empty() {
             return;
         }
@@ -256,7 +279,8 @@ impl States {
     // Adds one packed state, unless it is there already.
     pub fn add(&mut self, packed: &[u32]) {
         let hash = hash(packed);
-        let shard = &mut self.shards[shard_of(hash)];
+        let shard_of = self.shard_of(hash);
+        let shard = &mut self.shards[shard_of];
         shard.make_room(Reader(&self.stored), 1);
         if let Err(slot) = shard.slot(&self.stored, hash, packed) {
             self.stored.append(packed);

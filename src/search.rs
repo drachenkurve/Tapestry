@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::memory;
 use crate::model::{Change, Fault, Model, State, StepBuffers};
-use crate::store::{Bits, Find, Reader, SHARDS, Shard, States, Stored, hash, held, shard_of};
+use crate::store::{Bits, Find, Reader, Shard, States, Stored, hash, held};
 
 mod batch;
 mod crew;
@@ -122,14 +122,12 @@ pub fn explore<V: Visit>(model: &Model, search: &Search, visitor: impl Fn() -> V
     let crew = Crew::new();
     std::thread::scope(|scope| {
         let crew = &crew;
-        // A search has at most one piece of work for each shard, so more threads would only wait.
         // Numbers have no gaps: a round for n workers wakes those numbered below n, so the first thread the system refuses ends the crew.
-        let spawned =
-            (0..(search.threads.max(1) as u64 - 1).min(SHARDS as u64 - 1)).map_while(|number| {
-                std::thread::Builder::new()
-                    .spawn_scoped(scope, move || crew.work(number))
-                    .ok()
-            });
+        let spawned = (0..usable_threads(search.threads) as u64 - 1).map_while(|number| {
+            std::thread::Builder::new()
+                .spawn_scoped(scope, move || crew.work(number))
+                .ok()
+        });
         crew.workers
             .get_or_init(|| spawned.map(|handle| handle.thread().clone()).collect());
         let _dismiss = Dismiss(crew);
@@ -147,7 +145,7 @@ fn explore_with<V: Visit>(
     let pieces = if crew.workers().is_empty() {
         1
     } else {
-        ((crew.workers().len() + 1) * PIECES).min(SHARDS)
+        (crew.workers().len() + 1) * PIECES
     };
     let masked: Vec<usize> = (0..search.mask.len()).filter(|&v| search.mask[v]).collect();
     let real = Stored::new(
@@ -156,7 +154,8 @@ fn explore_with<V: Visit>(
             .map(|&v| (model.variables[v].min, model.variables[v].max)),
     );
     let mut graph = Graph {
-        states: States::new(model, search.mask),
+        // A shard for each piece at least, so that the pieces of a batch can add their finds at once.
+        states: States::new(model, search.mask).sharded(pieces.next_power_of_two()),
         steps: Vec::new(),
         truncated: None,
         real,
@@ -262,7 +261,7 @@ fn explore_with<V: Visit>(
             // Each shard settles on its own which finds are new; the first find in order wins.
             // One share needs no other thread, so it goes through the shards here, with no list of groups.
             let started = clock();
-            let per_group = SHARDS.div_ceil(used);
+            let per_group = graph.states.shards().div_ceil(used);
             let (shards, reader) = graph.states.split();
             if used == 1 {
                 for (i, shard) in shards.iter_mut().enumerate() {

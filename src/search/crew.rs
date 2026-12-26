@@ -4,6 +4,11 @@ pub fn default_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
+// More threads than processors would only wait for one.
+pub fn usable_threads(threads: usize) -> usize {
+    threads.clamp(1, default_threads())
+}
+
 // Items that threads take one by one, each by the next number, with no lock between them.
 pub(super) struct Taken<'a, T, W> {
     pub(super) next: AtomicUsize,

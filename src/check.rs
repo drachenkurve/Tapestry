@@ -12,9 +12,11 @@ use crate::model::{
 };
 use crate::profile::{self, Judged};
 use crate::report::Report;
-use crate::search::{Choices, Graph, Search, Stop, Visit, explore, forget, on_threads, real_state};
+use crate::search::{
+    Choices, Graph, Search, Stop, Visit, explore, forget, on_threads, real_state, usable_threads,
+};
 use crate::slim::{simplified, slim};
-use crate::store::{Bits, FxHasher, SHARDS, States, held};
+use crate::store::{Bits, FxHasher, States, held};
 use crate::syntax::{Arithmetic, Operator, Span};
 
 mod claims;
