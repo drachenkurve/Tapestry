@@ -25,117 +25,17 @@ use crate::search;
 use crate::syntax::Span;
 
 mod analysis;
+mod files;
+mod kinds;
+mod rename;
 mod requests;
 #[cfg(test)]
 mod tests;
 
 use analysis::*;
+use files::*;
+pub use kinds::*;
 pub(crate) use requests::*;
-
-pub const KEYWORDS: [&str; 32] = [
-    "import",
-    "export",
-    "enum",
-    "bool",
-    "int",
-    "const",
-    "start",
-    "stage",
-    "rule",
-    "fallback",
-    "optional",
-    "limit",
-    "total",
-    "when",
-    "clamp",
-    "ending",
-    "assert",
-    "checkpoint",
-    "math",
-    "fold",
-    "if",
-    "else",
-    "foreach",
-    "print",
-    "return",
-    "true",
-    "false",
-    "invariably",
-    "possibly",
-    "inevitably",
-    "ends",
-    "fires",
-];
-
-const TOKEN_TYPES: [&str; 12] = [
-    "keyword",
-    "type",
-    "enumMember",
-    "variable",
-    "property",
-    "function",
-    "namespace",
-    "method",
-    "event",
-    "macro",
-    "class",
-    "parameter",
-];
-
-// Bit 0: declaration, bit 1: read only.
-const TOKEN_MODIFIERS: [&str; 2] = ["declaration", "readonly"];
-
-// Token type and extra modifier bits for a symbol kind.
-fn token_type(kind: SymbolKind) -> (u32, u32) {
-    match kind {
-        SymbolKind::Enum => (1, 0),
-        SymbolKind::Constant => (2, 0),
-        SymbolKind::Bool => (3, 0),
-        SymbolKind::Variable => (4, 0),
-        SymbolKind::Const | SymbolKind::Local => (4, 2),
-        SymbolKind::Function => (5, 0),
-        SymbolKind::Stage | SymbolKind::Module => (6, 0),
-        SymbolKind::Rule => (7, 0),
-        SymbolKind::Ending => (8, 0),
-        SymbolKind::Assertion => (9, 0),
-        SymbolKind::Checkpoint => (10, 0),
-        SymbolKind::Parameter => (11, 0),
-    }
-}
-
-fn outline_kind(kind: SymbolKind) -> lsp::SymbolKind {
-    match kind {
-        SymbolKind::Enum => lsp::SymbolKind::ENUM,
-        SymbolKind::Constant => lsp::SymbolKind::ENUM_MEMBER,
-        SymbolKind::Bool => lsp::SymbolKind::BOOLEAN,
-        SymbolKind::Variable => lsp::SymbolKind::NUMBER,
-        SymbolKind::Const | SymbolKind::Local => lsp::SymbolKind::CONSTANT,
-        SymbolKind::Function => lsp::SymbolKind::FUNCTION,
-        SymbolKind::Stage => lsp::SymbolKind::NAMESPACE,
-        SymbolKind::Rule => lsp::SymbolKind::METHOD,
-        SymbolKind::Ending => lsp::SymbolKind::EVENT,
-        SymbolKind::Assertion => lsp::SymbolKind::CONSTANT,
-        SymbolKind::Checkpoint => lsp::SymbolKind::OBJECT,
-        SymbolKind::Parameter => lsp::SymbolKind::VARIABLE,
-        SymbolKind::Module => lsp::SymbolKind::MODULE,
-    }
-}
-
-fn completion_kind(kind: SymbolKind) -> lsp::CompletionItemKind {
-    match kind {
-        SymbolKind::Enum => lsp::CompletionItemKind::ENUM,
-        SymbolKind::Constant => lsp::CompletionItemKind::ENUM_MEMBER,
-        SymbolKind::Bool | SymbolKind::Parameter => lsp::CompletionItemKind::VARIABLE,
-        SymbolKind::Variable => lsp::CompletionItemKind::FIELD,
-        SymbolKind::Const | SymbolKind::Local => lsp::CompletionItemKind::CONSTANT,
-        SymbolKind::Function => lsp::CompletionItemKind::FUNCTION,
-        SymbolKind::Stage | SymbolKind::Module => lsp::CompletionItemKind::MODULE,
-        SymbolKind::Rule => lsp::CompletionItemKind::METHOD,
-        SymbolKind::Ending | SymbolKind::Assertion | SymbolKind::Checkpoint => {
-            lsp::CompletionItemKind::EVENT
-        }
-    }
-}
 
 // Work on another thread, which is called off when nobody holds this any more.
 struct Work(Arc<AtomicBool>);
@@ -143,78 +43,6 @@ struct Work(Arc<AtomicBool>);
 impl Drop for Work {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
-    }
-}
-
-// Every file the server read, so that a key press reads none from the disk.
-#[derive(Default)]
-struct Files {
-    // Unsaved editor text wins over the file on disk.
-    open: HashMap<PathBuf, String>,
-    disk: Mutex<HashMap<PathBuf, String>>,
-    names: Mutex<HashMap<PathBuf, PathBuf>>,
-}
-
-fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
-    shared.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-impl Files {
-    fn with<T>(&self, path: &Path, look: impl FnOnce(&str) -> T) -> std::io::Result<T> {
-        let name = self.canonical(path);
-        if let Some(text) = self.open.get(&name) {
-            return Ok(look(text));
-        }
-
-        if let Some(text) = lock(&self.disk).get(&name) {
-            return Ok(look(text));
-        }
-
-        let text = load::Disk.read(path)?;
-        let result = look(&text);
-        lock(&self.disk).insert(name, text);
-        Ok(result)
-    }
-
-    // Forgets what is on the disk, to read it again.
-    fn forget(&self) {
-        lock(&self.disk).clear();
-        lock(&self.names).clear();
-    }
-}
-
-impl load::Files for Files {
-    fn read(&self, path: &Path) -> std::io::Result<String> {
-        self.with(path, str::to_string)
-    }
-
-    fn canonical(&self, path: &Path) -> PathBuf {
-        if let Some(name) = lock(&self.names).get(path) {
-            return name.clone();
-        }
-
-        let name = normalize(path);
-        lock(&self.names).insert(path.to_path_buf(), name.clone());
-        name
-    }
-}
-
-// The files as they would read with some of them changed, by their canonical path.
-struct Changed<'f> {
-    files: &'f Files,
-    texts: HashMap<PathBuf, String>,
-}
-
-impl load::Files for Changed<'_> {
-    fn read(&self, path: &Path) -> std::io::Result<String> {
-        match self.texts.get(&self.files.canonical(path)) {
-            Some(text) => Ok(text.clone()),
-            None => self.files.read(path),
-        }
-    }
-
-    fn canonical(&self, path: &Path) -> PathBuf {
-        self.files.canonical(path)
     }
 }
 
@@ -430,63 +258,6 @@ fn wanted(request: &Request) -> Option<PathBuf> {
 
     let uri = request.params.get("textDocument")?.get("uri")?.as_str()?;
     path_of(&lsp::Uri::from_str(uri).ok()?)
-}
-
-// `file:///d%3A/x/y.tap` to `d:/x/y.tap`.
-fn path_of(uri: &lsp::Uri) -> Option<PathBuf> {
-    let text = uri.as_str().strip_prefix("file://")?;
-    let mut bytes = Vec::new();
-    let raw = text.as_bytes();
-    let mut i = 0;
-    while i < raw.len() {
-        if raw[i] == b'%'
-            && let Some(digits) = text.get(i + 1..i + 3)
-            && let Ok(byte) = u8::from_str_radix(digits, 16)
-        {
-            bytes.push(byte);
-            i += 3;
-            continue;
-        }
-
-        bytes.push(raw[i]);
-        i += 1;
-    }
-
-    let decoded = String::from_utf8(bytes).ok()?;
-    let windows_drive =
-        decoded.len() > 2 && decoded.starts_with('/') && decoded.as_bytes()[2] == b':';
-    let path = if windows_drive {
-        &decoded[1..]
-    } else {
-        &decoded[..]
-    };
-    Some(PathBuf::from(path))
-}
-
-// The same file always gets the same name.
-fn normalize(path: &Path) -> PathBuf {
-    let canonical = load::Disk.canonical(path);
-    let text = canonical.to_string_lossy();
-    PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text).to_string())
-}
-
-fn uri_of(path: &Path) -> lsp::Uri {
-    let text = path.to_string_lossy().replace('\\', "/");
-    let mut out = String::from(if text.starts_with('/') {
-        "file://"
-    } else {
-        "file:///"
-    });
-    for byte in text.bytes() {
-        let keep = byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte);
-        if keep {
-            out.push(byte as char);
-        } else {
-            out += &format!("%{byte:02X}");
-        }
-    }
-
-    lsp::Uri::from_str(&out).expect("percent-encoded file path is a valid uri")
 }
 
 fn json(value: impl serde::Serialize) -> Value {
@@ -709,35 +480,4 @@ fn crashed(work: &str) -> Diagnostic {
         0..0,
         "here",
     )
-}
-
-// Every `.tap` file under a folder. A link can lead back up, so each folder is read once.
-fn collect_tap_files(folder: &Path, out: &mut Vec<PathBuf>) {
-    let mut seen = HashSet::new();
-    let mut folders = vec![folder.to_path_buf()];
-    while let Some(folder) = folders.pop() {
-        if !seen.insert(normalize(&folder)) {
-            continue;
-        }
-
-        let Ok(entries) = std::fs::read_dir(&folder) else {
-            continue;
-        };
-
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if path.is_dir() {
-                if !name.starts_with('.') && name != "target" && name != "node_modules" {
-                    folders.push(path);
-                }
-
-                continue;
-            }
-
-            if path.extension().is_some_and(|e| e == "tap") {
-                out.push(normalize(&path));
-            }
-        }
-    }
 }
