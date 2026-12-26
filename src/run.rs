@@ -53,7 +53,11 @@ fn endless_from(model: &Model, from: &State, limit: usize) -> Result<Option<Stat
     while at < states.len() {
         states.read(at, &mut state);
         let mut stops = true;
-        for next in model.steps(&state).into_iter().filter_map(|choice| choice.next.ok()) {
+        for next in model
+            .steps(&state)
+            .into_iter()
+            .filter_map(|choice| choice.next.ok())
+        {
             stops = false;
             states.pack(&next, &mut packed);
             states.add(&packed);
@@ -67,7 +71,10 @@ fn endless_from(model: &Model, from: &State, limit: usize) -> Result<Option<Stat
         if states.len() >= checked {
             checked = states.len() * 2;
             if checked > STATE_LIMIT || memory::available() < checked * (states.size() * 4 + 16) {
-                return Err(format!("no end after {limit} steps, and memory ran short after {} states while looking for one", states.len()));
+                return Err(format!(
+                    "no end after {limit} steps, and memory ran short after {} states while looking for one",
+                    states.len()
+                ));
             }
         }
 
@@ -80,14 +87,21 @@ fn endless_from(model: &Model, from: &State, limit: usize) -> Result<Option<Stat
 // Plays `runs` games picking among valid choices, each as likely as the others, and reports how they end.
 // A play is endless only once a search from where it stands finds no way to stop.
 // It searches each time the play doubles in length, for no more states than steps, so searching costs about as much as playing.
-pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random) -> Result<String, String> {
+pub fn random(
+    model: &Model,
+    checkpoint: usize,
+    runs: usize,
+    random: &mut Random,
+) -> Result<String, String> {
     let mut outcomes: BTreeMap<String, usize> = BTreeMap::new();
     let mut total_steps = 0;
     let mut longest = 0;
     let mut ended = 0;
     let mut endless: Vec<States> = Vec::new();
     let mut packed = Vec::new();
-    let values: Vec<usize> = (0..model.variables.len()).filter(|&v| model.variables[v].kind == ValueKind::Int && !model.variables[v].hidden).collect();
+    let values: Vec<usize> = (0..model.variables.len())
+        .filter(|&v| model.variables[v].kind == ValueKind::Int && !model.variables[v].hidden)
+        .collect();
     // The least, the sum and the most of each.
     let mut finals: Vec<Option<(i64, i128, i64)>> = vec![None; values.len()];
     let mut report = Report::default();
@@ -99,13 +113,18 @@ pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random
             let choices = model.steps(&state);
             if choices.is_empty() {
                 break match model.ending(&state) {
-                    Ok(Some(ending)) => report.add(model, ending, &state).map_or_else(Outcome::Failed, |()| Outcome::Ending(ending)),
+                    Ok(Some(ending)) => report
+                        .add(model, ending, &state)
+                        .map_or_else(Outcome::Failed, |()| Outcome::Ending(ending)),
                     Ok(None) => Outcome::DeadEnd,
                     Err(fault) => Outcome::Failed(fault),
                 };
             }
 
-            let mut valid: Vec<State> = choices.into_iter().filter_map(|choice| choice.next.ok()).collect();
+            let mut valid: Vec<State> = choices
+                .into_iter()
+                .filter_map(|choice| choice.next.ok())
+                .collect();
             if valid.is_empty() {
                 break Outcome::Stuck;
             }
@@ -113,7 +132,10 @@ pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random
             if let Some(first) = endless.first() {
                 first.pack(&state, &mut packed);
                 let hash = hash(&packed);
-                if endless.iter().any(|states| states.find(hash, &packed).is_some()) {
+                if endless
+                    .iter()
+                    .any(|states| states.find(hash, &packed).is_some())
+                {
                     break Outcome::Endless;
                 }
             }
@@ -129,7 +151,9 @@ pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random
             }
 
             if told.elapsed() >= PATIENCE {
-                crate::complain(&format!("play {run} of {runs} is still going after {steps} steps and is not known to be endless; Ctrl+C stops it\n"));
+                crate::complain(&format!(
+                    "play {run} of {runs} is still going after {steps} steps and is not known to be endless; Ctrl+C stops it\n"
+                ));
                 told = Instant::now();
             }
 
@@ -162,11 +186,17 @@ pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random
         }
     }
 
-    let mut out = format!("{runs} random plays from `{}`\n", model.checkpoints[checkpoint].name);
+    let mut out = format!(
+        "{runs} random plays from `{}`\n",
+        model.checkpoints[checkpoint].name
+    );
     let mut sorted: Vec<_> = outcomes.into_iter().collect();
     sorted.sort_by_key(|entry| std::cmp::Reverse(entry.1));
     for (label, n) in sorted {
-        out += &format!("  {:>6.2}%  {label} ({n})\n", 100.0 * n as f64 / runs as f64);
+        out += &format!(
+            "  {:>6.2}%  {label} ({n})\n",
+            100.0 * n as f64 / runs as f64
+        );
     }
 
     for (index, ending) in model.endings.iter().enumerate() {
@@ -181,21 +211,33 @@ pub fn random(model: &Model, checkpoint: usize, runs: usize, random: &mut Random
         return Ok(out);
     }
 
-    out += &format!("average length: {:.1} steps\n", total_steps as f64 / ended as f64);
+    out += &format!(
+        "average length: {:.1} steps\n",
+        total_steps as f64 / ended as f64
+    );
     if !values.is_empty() {
         out += "final ints (min / average / max):\n";
     }
 
     for (i, &variable) in values.iter().enumerate() {
         let (least, sum, most) = finals[i].unwrap_or_default();
-        out += &format!("  {}: {least} / {:.2} / {most}\n", model.variables[variable].name, sum as f64 / ended as f64);
+        out += &format!(
+            "  {}: {least} / {:.2} / {most}\n",
+            model.variables[variable].name,
+            sum as f64 / ended as f64
+        );
     }
 
     Ok(out)
 }
 
 // Step-by-step play on the terminal: pick a numbered choice, `u` undoes, 0 quits.
-pub fn play(model: &Model, checkpoint: usize, input: &mut impl BufRead, output: &mut impl Write) -> std::io::Result<()> {
+pub fn play(
+    model: &Model,
+    checkpoint: usize,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> std::io::Result<()> {
     let mut state = model.checkpoints[checkpoint].state.clone();
     let mut history: Vec<State> = Vec::new();
     // The state shown last; what is shown next is how it differs.
@@ -205,7 +247,14 @@ pub fn play(model: &Model, checkpoint: usize, input: &mut impl BufRead, output: 
     }
 
     loop {
-        writeln!(output, "\n{}", shown.as_ref().map_or_else(|| model.describe_state(&state), |shown| model.describe_step(shown, &state)))?;
+        writeln!(
+            output,
+            "\n{}",
+            shown.as_ref().map_or_else(
+                || model.describe_state(&state),
+                |shown| model.describe_step(shown, &state)
+            )
+        )?;
         shown = Some(state.clone());
         let choices = model.steps(&state);
         if choices.is_empty() {
@@ -225,8 +274,17 @@ pub fn play(model: &Model, checkpoint: usize, input: &mut impl BufRead, output: 
         }
 
         for (i, choice) in choices.iter().enumerate() {
-            let note = choice.next.as_ref().err().map_or_else(String::new, |fault| format!("  ({})", fault.brief()));
-            writeln!(output, "  {}: {}{note}", i + 1, model.rule_label(choice.rule))?;
+            let note = choice
+                .next
+                .as_ref()
+                .err()
+                .map_or_else(String::new, |fault| format!("  ({})", fault.brief()));
+            writeln!(
+                output,
+                "  {}: {}{note}",
+                i + 1,
+                model.rule_label(choice.rule)
+            )?;
         }
 
         let undo = if history.is_empty() { "" } else { ", u: undo" };

@@ -25,7 +25,12 @@ pub(super) fn close_sum(open: &mut Vec<Open>) -> Option<Open> {
 // a sum worked out on its own and added some times is added that many times itself, a comparison of one variable and constants becomes one test of the variable,
 // and a `Save` where the number is 0 goes with the step that takes it back, if that leaves the number as it is.
 // A skip only goes forward, so whether the number is 0 where it lands is known when the step is met.
-pub(super) fn fold_numbers(out: &mut Vec<Op>, placed: &mut Vec<(usize, Span)>, from: usize, unread: &[bool]) {
+pub(super) fn fold_numbers(
+    out: &mut Vec<Op>,
+    placed: &mut Vec<(usize, Span)>,
+    from: usize,
+    unread: &[bool],
+) {
     let tail: Vec<Op> = out[from..].to_vec();
     // Where each skip that lands on a step comes from, the first of them.
     let mut first_from: Vec<Option<usize>> = vec![None; tail.len() + 1];
@@ -48,23 +53,34 @@ pub(super) fn fold_numbers(out: &mut Vec<Op>, placed: &mut Vec<(usize, Span)>, f
     let mut sum_from = Some(0);
     // Which step of before each one in `done` was, so the places of those that go can go too; one made anew was none.
     let mut origin: Vec<usize> = Vec::with_capacity(tail.len());
-    let push = |done: &mut Vec<Op>, gone: &mut Vec<bool>, origin: &mut Vec<usize>, from: usize, op: Op| {
-        done.push(op);
-        gone.push(false);
-        origin.push(from);
-    };
+    let push =
+        |done: &mut Vec<Op>, gone: &mut Vec<bool>, origin: &mut Vec<usize>, from: usize, op: Op| {
+            done.push(op);
+            gone.push(false);
+            origin.push(from);
+        };
     for (at, &op) in tail.iter().enumerate() {
         if let Some(first) = first_from[at] {
             zero &= zero_where.remove(&at).unwrap_or(true);
             sum_from = zero.then_some(done.len());
             // The sums opened after where the skip comes from are the last ones on the stack.
-            open.iter_mut().rev().take_while(|open| first < open.written).for_each(|open| open.crossed = true);
+            open.iter_mut()
+                .rev()
+                .take_while(|open| first < open.written)
+                .for_each(|open| open.crossed = true);
         }
 
         moved.push(done.len());
         match op {
             Op::Save => {
-                open.push(Open { written: at, at: done.len(), zero, sum_from, crossed: false, farthest: 0 });
+                open.push(Open {
+                    written: at,
+                    at: done.len(),
+                    zero,
+                    sum_from,
+                    crossed: false,
+                    farthest: 0,
+                });
                 push(&mut done, &mut gone, &mut origin, at, op);
                 zero = true;
                 sum_from = Some(done.len());
@@ -83,12 +99,23 @@ pub(super) fn fold_numbers(out: &mut Vec<Op>, placed: &mut Vec<(usize, Span)>, f
 
                 let whole = !started.crossed && started.farthest <= at;
                 let inside = &done[started.at + 1..];
-                let linear = inside.iter().all(|op| matches!(op, Op::Add(..) | Op::AddConstant(_)) );
-                let scaled: Option<Vec<Op>> = linear.then(|| inside.iter().map(|op| match *op {
-                    Op::Add(n, variable) => n.checked_mul(times).map(|n| Op::Add(n, variable)),
-                    Op::AddConstant(n) => n.checked_mul(times).map(Op::AddConstant),
-                    op => Some(op),
-                }).collect()).flatten();
+                let linear = inside
+                    .iter()
+                    .all(|op| matches!(op, Op::Add(..) | Op::AddConstant(_)));
+                let scaled: Option<Vec<Op>> = linear
+                    .then(|| {
+                        inside
+                            .iter()
+                            .map(|op| match *op {
+                                Op::Add(n, variable) => {
+                                    n.checked_mul(times).map(|n| Op::Add(n, variable))
+                                }
+                                Op::AddConstant(n) => n.checked_mul(times).map(Op::AddConstant),
+                                op => Some(op),
+                            })
+                            .collect()
+                    })
+                    .flatten();
                 match scaled {
                     Some(scaled) if whole => {
                         done.truncate(started.at);
@@ -112,7 +139,11 @@ pub(super) fn fold_numbers(out: &mut Vec<Op>, placed: &mut Vec<(usize, Span)>, f
                 }
             }
             Op::Count(0) => match close_sum(&mut open) {
-                Some(started) if !started.crossed && started.farthest <= at && started.zero && zero => gone[started.at] = true,
+                Some(started)
+                    if !started.crossed && started.farthest <= at && started.zero && zero =>
+                {
+                    gone[started.at] = true
+                }
                 started => {
                     push(&mut done, &mut gone, &mut origin, at, op);
                     zero = started.is_some_and(|started| started.zero);
@@ -137,9 +168,17 @@ pub(super) fn fold_numbers(out: &mut Vec<Op>, placed: &mut Vec<(usize, Span)>, f
                     [] => Some(Op::Constant(operator.evaluate(0, n))),
                     [Op::AddConstant(k)] => Some(Op::Constant(operator.evaluate(k, n))),
                     [Op::Add(1, variable)] => Some(Op::TestVariable(variable, operator, n)),
-                    [Op::Add(1, variable), Op::AddConstant(k)] | [Op::AddConstant(k), Op::Add(1, variable)] => n.checked_sub(k).map(|n| Op::TestVariable(variable, operator, n)),
-                    [Op::Add(-1, variable)] => n.checked_neg().map(|n| Op::TestVariable(variable, operator.mirrored(), n)),
-                    [Op::Add(-1, variable), Op::AddConstant(k)] | [Op::AddConstant(k), Op::Add(-1, variable)] => k.checked_sub(n).map(|n| Op::TestVariable(variable, operator.mirrored(), n)),
+                    [Op::Add(1, variable), Op::AddConstant(k)]
+                    | [Op::AddConstant(k), Op::Add(1, variable)] => n
+                        .checked_sub(k)
+                        .map(|n| Op::TestVariable(variable, operator, n)),
+                    [Op::Add(-1, variable)] => n
+                        .checked_neg()
+                        .map(|n| Op::TestVariable(variable, operator.mirrored(), n)),
+                    [Op::Add(-1, variable), Op::AddConstant(k)]
+                    | [Op::AddConstant(k), Op::Add(-1, variable)] => k
+                        .checked_sub(n)
+                        .map(|n| Op::TestVariable(variable, operator.mirrored(), n)),
                     _ => None,
                 });
                 match (test, sum_from) {
@@ -158,7 +197,17 @@ pub(super) fn fold_numbers(out: &mut Vec<Op>, placed: &mut Vec<(usize, Span)>, f
             // A value that nothing reads goes with the sum it keeps, if that began where the number was 0 and is of constants that fit:
             // the number is 0 after it either way, and the store finds nothing to report.
             Op::Store(_) => {
-                let fits = |done: &[Op]| done.iter().try_fold(0i64, |sum, op| if let Op::AddConstant(n) = op { sum.checked_add(*n) } else { None }).is_some();
+                let fits = |done: &[Op]| {
+                    done.iter()
+                        .try_fold(0i64, |sum, op| {
+                            if let Op::AddConstant(n) = op {
+                                sum.checked_add(*n)
+                            } else {
+                                None
+                            }
+                        })
+                        .is_some()
+                };
                 match sum_from {
                     Some(start) if unread[at] && fits(&done[start..]) => {
                         done.truncate(start);
@@ -248,7 +297,12 @@ pub(super) fn skips_to_next(tail: &[Op], from: usize) -> Vec<bool> {
 }
 
 // The steps from `from` on without the ones marked gone; skips and places go where their steps went.
-pub(super) fn drop_steps(out: &mut Vec<Op>, placed: &mut Vec<(usize, Span)>, from: usize, gone: &[bool]) {
+pub(super) fn drop_steps(
+    out: &mut Vec<Op>,
+    placed: &mut Vec<(usize, Span)>,
+    from: usize,
+    gone: &[bool],
+) {
     if !gone.contains(&true) {
         return;
     }
@@ -278,7 +332,13 @@ pub(super) fn drop_steps(out: &mut Vec<Op>, placed: &mut Vec<(usize, Span)>, fro
 }
 
 // A step of a function written in, with its kept values moved this far on and its functions and tables among those of the code.
-pub(super) fn moved_op(op: Op, offset: u32, function: Option<&Code>, calls: &mut Vec<Arc<Code>>, tables: &mut Vec<Arc<[i64]>>) -> Op {
+pub(super) fn moved_op(
+    op: Op,
+    offset: u32,
+    function: Option<&Code>,
+    calls: &mut Vec<Arc<Code>>,
+    tables: &mut Vec<Arc<[i64]>>,
+) -> Op {
     let Some(function) = function else {
         return op;
     };
@@ -286,7 +346,11 @@ pub(super) fn moved_op(op: Op, offset: u32, function: Option<&Code>, calls: &mut
     match op {
         Op::Load(times, place) => Op::Load(times, place + offset),
         Op::Store(place) => Op::Store(place + offset),
-        Op::Call(callee, first, count) => Op::Call(linked(calls, &function.calls[callee as usize]), first + offset, count),
+        Op::Call(callee, first, count) => Op::Call(
+            linked(calls, &function.calls[callee as usize]),
+            first + offset,
+            count,
+        ),
         Op::Table(table) => Op::Table(linked(tables, &function.tables[table as usize])),
         op => op,
     }
@@ -294,10 +358,13 @@ pub(super) fn moved_op(op: Op, offset: u32, function: Option<&Code>, calls: &mut
 
 // The place of a function or a table among those of the code, added if it is not there yet.
 pub(super) fn linked<T: ?Sized>(list: &mut Vec<Arc<T>>, item: &Arc<T>) -> u32 {
-    let place = list.iter().position(|known| Arc::ptr_eq(known, item)).unwrap_or_else(|| {
-        list.push(item.clone());
-        list.len() - 1
-    });
+    let place = list
+        .iter()
+        .position(|known| Arc::ptr_eq(known, item))
+        .unwrap_or_else(|| {
+            list.push(item.clone());
+            list.len() - 1
+        });
     place as u32
 }
 
@@ -312,7 +379,12 @@ pub(super) fn slots(steps: &[Op]) -> u32 {
 }
 
 // Where the steps that have a place of their own went; a step that became several keeps its place on each of them.
-pub(super) fn place(placed: &mut Vec<(usize, Span)>, places: Option<&Places>, moved: &[usize], end: usize) {
+pub(super) fn place(
+    placed: &mut Vec<(usize, Span)>,
+    places: Option<&Places>,
+    moved: &[usize],
+    end: usize,
+) {
     for (step, span) in places.iter().flat_map(|places| &places.steps) {
         let start = moved.get(*step).copied().unwrap_or(end);
         // The end of the steps keeps its place; a step that became nothing has none.
@@ -322,7 +394,12 @@ pub(super) fn place(placed: &mut Vec<(usize, Span)>, places: Option<&Places>, mo
 }
 
 // The places of the steps from `from` on, moved with them: `origins` says which step of before each one that stays was; the place of one that went goes too.
-pub(super) fn replace(placed: &mut Vec<(usize, Span)>, from: usize, before: usize, origins: &[usize]) {
+pub(super) fn replace(
+    placed: &mut Vec<(usize, Span)>,
+    from: usize,
+    before: usize,
+    origins: &[usize],
+) {
     let mut now: HashMap<usize, usize> = HashMap::new();
     for (at, &origin) in origins.iter().enumerate() {
         now.entry(origin).or_insert(from + at);
@@ -380,10 +457,24 @@ pub fn prune(steps: &mut [Op], calls: &mut Vec<Arc<Code>>, tables: &mut Vec<Arc<
 pub(super) fn called(callee: &Arc<Code>, given: &[i64]) -> Option<(i64, bool)> {
     let mut steps = Vec::with_capacity(given.len() * 4 + 1);
     for (place, &value) in (0..).zip(given) {
-        steps.extend([Op::Save, Op::AddConstant(value), Op::Store(place), Op::Join(0)]);
+        steps.extend([
+            Op::Save,
+            Op::AddConstant(value),
+            Op::Store(place),
+            Op::Join(0),
+        ]);
     }
 
     steps.push(Op::Call(0, 0, given.len() as u32));
     let calls = [callee.clone()];
-    run::<i128>(&steps, Links { calls: &calls, tables: &[] }, 0, &[]).ok()
+    run::<i128>(
+        &steps,
+        Links {
+            calls: &calls,
+            tables: &[],
+        },
+        0,
+        &[],
+    )
+    .ok()
 }

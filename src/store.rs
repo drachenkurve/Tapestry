@@ -136,12 +136,22 @@ impl Stored {
         let fields: Vec<Field> = ranges
             .map(|(min, max)| {
                 let bits = 64 - ((max - min) as u64).leading_zeros();
-                let field = Field { min, word: (used / 32) as usize, shift: used % 32, mask: (1 << bits) - 1 };
+                let field = Field {
+                    min,
+                    word: (used / 32) as usize,
+                    shift: used % 32,
+                    mask: (1 << bits) - 1,
+                };
                 used += bits;
                 field
             })
             .collect();
-        Stored { fields, size: (used as usize).div_ceil(32).max(1), count: 0, blocks: Vec::new() }
+        Stored {
+            fields,
+            size: (used as usize).div_ceil(32).max(1),
+            count: 0,
+            blocks: Vec::new(),
+        }
     }
 
     // Words per row.
@@ -162,7 +172,10 @@ impl Stored {
     // The same into the front of a row at least as long, leaving what comes after as it was.
     pub fn read_front(&self, at: usize, values: &mut [i64]) {
         let packed = self.packed_at(at);
-        values.iter_mut().zip(&self.fields).for_each(|(value, field)| *value = field.value(packed));
+        values
+            .iter_mut()
+            .zip(&self.fields)
+            .for_each(|(value, field)| *value = field.value(packed));
     }
 
     // A row as it is stored.
@@ -194,7 +207,10 @@ impl Stored {
 
             let states = (packed.len() / self.size).min(BLOCK_STATES - used);
             let (now, later) = packed.split_at(states * self.size);
-            self.blocks.last_mut().expect("a block was just added").extend_from_slice(now);
+            self.blocks
+                .last_mut()
+                .expect("a block was just added")
+                .extend_from_slice(now);
             self.count += states;
             packed = later;
         }
@@ -206,7 +222,9 @@ pub fn expect<T>(place: &T) {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: a prefetch reads nothing and cannot fail.
     unsafe {
-        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(std::ptr::from_ref(place).cast());
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+            std::ptr::from_ref(place).cast(),
+        );
     }
 
     #[cfg(not(target_arch = "x86_64"))]
@@ -215,7 +233,9 @@ pub fn expect<T>(place: &T) {
 
 pub fn hash(packed: &[u32]) -> u64 {
     let mut hasher = FxHasher::default();
-    packed.iter().for_each(|&word| hasher.write_u64(u64::from(word)));
+    packed
+        .iter()
+        .for_each(|&word| hasher.write_u64(u64::from(word)));
     hasher.finish()
 }
 
@@ -353,17 +373,31 @@ pub struct States {
 impl States {
     // A masked variable always has its start value, so it takes no bits.
     pub fn new(model: &Model, mask: &[bool]) -> Self {
-        let range = |(v, &masked): (&Variable, &bool)| if masked { (v.initial, v.initial) } else { (v.min, v.max) };
-        Self::with_ranges(std::iter::once(stages(model)).chain(model.variables.iter().zip(mask).map(range)))
+        let range = |(v, &masked): (&Variable, &bool)| {
+            if masked {
+                (v.initial, v.initial)
+            } else {
+                (v.min, v.max)
+            }
+        };
+        Self::with_ranges(
+            std::iter::once(stages(model)).chain(model.variables.iter().zip(mask).map(range)),
+        )
     }
 
     // For states that hold only the stage and some of the variables.
     pub fn of(model: &Model, variables: impl Iterator<Item = usize>) -> Self {
-        Self::with_ranges(std::iter::once(stages(model)).chain(variables.map(|v| (model.variables[v].min, model.variables[v].max))))
+        Self::with_ranges(
+            std::iter::once(stages(model))
+                .chain(variables.map(|v| (model.variables[v].min, model.variables[v].max))),
+        )
     }
 
     pub fn with_ranges(ranges: impl Iterator<Item = (i64, i64)>) -> Self {
-        States { stored: Stored::new(ranges), shards: (0..SHARDS).map(|_| Shard::default()).collect() }
+        States {
+            stored: Stored::new(ranges),
+            shards: (0..SHARDS).map(|_| Shard::default()).collect(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -372,7 +406,13 @@ impl States {
 
     // The bytes of the stored states, and of the tables that look them up.
     pub fn bytes(&self) -> (usize, usize) {
-        (self.stored.bytes(), self.shards.iter().map(|shard| held(&shard.table) + held(&shard.new)).sum())
+        (
+            self.stored.bytes(),
+            self.shards
+                .iter()
+                .map(|shard| held(&shard.table) + held(&shard.new))
+                .sum(),
+        )
     }
 
     pub fn get(&self, at: usize) -> State {
@@ -457,7 +497,10 @@ impl States {
 
     pub fn append(&mut self, packed: &[u32]) {
         self.stored.append(packed);
-        assert!(self.stored.count < NEW as usize, "the state limit fits in 31 bits");
+        assert!(
+            self.stored.count < NEW as usize,
+            "the state limit fits in 31 bits"
+        );
     }
 
     pub fn split(&mut self) -> (&mut [Shard], Reader<'_>) {

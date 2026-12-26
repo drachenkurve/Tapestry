@@ -12,11 +12,26 @@ const ALWAYS: [Op; 1] = [Op::Constant(true)];
 pub fn slim(model: &Model) -> Model {
     let mut model = model.clone();
     let count = model.variables.len();
-    let starts_fixed: Vec<bool> =
-        model.variables.iter().enumerate().map(|(v, variable)| model.checkpoints.iter().all(|checkpoint| checkpoint.state[v + 1] == variable.initial)).collect();
+    let starts_fixed: Vec<bool> = model
+        .variables
+        .iter()
+        .enumerate()
+        .map(|(v, variable)| {
+            model
+                .checkpoints
+                .iter()
+                .all(|checkpoint| checkpoint.state[v + 1] == variable.initial)
+        })
+        .collect();
     let mut writes = vec![0usize; count];
-    model.rules.iter().flat_map(written).for_each(|variable| writes[variable] += 1);
-    let mut fixed: Vec<Option<i64>> = (0..count).map(|v| (writes[v] == 0 && starts_fixed[v]).then_some(model.variables[v].initial)).collect();
+    model
+        .rules
+        .iter()
+        .flat_map(written)
+        .for_each(|variable| writes[variable] += 1);
+    let mut fixed: Vec<Option<i64>> = (0..count)
+        .map(|v| (writes[v] == 0 && starts_fixed[v]).then_some(model.variables[v].initial))
+        .collect();
 
     // A rule that never applies writes nothing, and neither does a block never taken, which can fix more variables, which can settle more conditions.
     // Only the conditions decide what is written, so only they are settled again, each after variables it reads are fixed; the rest is settled once at the end.
@@ -25,15 +40,32 @@ pub fn slim(model: &Model) -> Model {
     let mut waiting: Vec<Waiting> = Vec::new();
     let mut sets = ReadSets::default();
     let mut left: Vec<usize> = Vec::new();
-    let initial: Vec<i64> = model.variables.iter().map(|variable| variable.initial).collect();
+    let initial: Vec<i64> = model
+        .variables
+        .iter()
+        .map(|variable| variable.initial)
+        .collect();
     // A rule of a stage that no play gets to never applies, so what it writes fixes nothing.
     let reached = reached_stages(&model);
     let mut in_reached = vec![false; model.rules.len()];
-    for stage in model.stages.iter().zip(&reached).filter(|(_, reached)| **reached).map(|(stage, _)| stage) {
-        stage.rules.iter().chain(&stage.fallback).for_each(|&rule| in_reached[rule] = true);
+    for stage in model
+        .stages
+        .iter()
+        .zip(&reached)
+        .filter(|(_, reached)| **reached)
+        .map(|(stage, _)| stage)
+    {
+        stage
+            .rules
+            .iter()
+            .chain(&stage.fallback)
+            .for_each(|&rule| in_reached[rule] = true);
     }
 
-    let fix = |variable: usize, writes: &mut [usize], fixed: &mut [Option<i64>], left: &mut Vec<usize>| {
+    let fix = |variable: usize,
+               writes: &mut [usize],
+               fixed: &mut [Option<i64>],
+               left: &mut Vec<usize>| {
         writes[variable] -= 1;
         if writes[variable] == 0 && starts_fixed[variable] && fixed[variable].is_none() {
             fixed[variable] = Some(initial[variable]);
@@ -52,13 +84,32 @@ pub fn slim(model: &Model) -> Model {
             }
         }
 
-        let parts = std::iter::once((CONDITION, &rule.condition)).chain(rule.changes.iter().enumerate().filter_map(|(at, change)| if let Change::Unless(condition, _) = change { Some((at, condition)) } else { None }));
+        let parts = std::iter::once((CONDITION, &rule.condition)).chain(
+            rule.changes.iter().enumerate().filter_map(|(at, change)| {
+                if let Change::Unless(condition, _) = change {
+                    Some((at, condition))
+                } else {
+                    None
+                }
+            }),
+        );
         for (part, code) in parts {
-            let mut read: Vec<usize> = sets.of(code).into_iter().filter(|&variable| variable < count).collect();
+            let mut read: Vec<usize> = sets
+                .of(code)
+                .into_iter()
+                .filter(|&variable| variable < count)
+                .collect();
             read.sort_unstable();
             read.dedup();
-            read.iter().for_each(|&variable| readers[variable].push(waiting.len()));
-            waiting.push(Waiting { rule: index, part, unfixed: read.len(), fixed: 0, steps: code.steps.len() });
+            read.iter()
+                .for_each(|&variable| readers[variable].push(waiting.len()));
+            waiting.push(Waiting {
+                rule: index,
+                part,
+                unfixed: read.len(),
+                fixed: 0,
+                steps: code.steps.len(),
+            });
         }
 
         let flow = Flow::new(&rule.changes);
@@ -72,7 +123,9 @@ pub fn slim(model: &Model) -> Model {
 
         flows.push(flow);
         if rule.condition.steps == NEVER {
-            flows[index].cut(&rule.changes, ENTRY, &mut |variable| fix(variable, &mut writes, &mut fixed, &mut left));
+            flows[index].cut(&rule.changes, ENTRY, &mut |variable| {
+                fix(variable, &mut writes, &mut fixed, &mut left)
+            });
         }
     }
 
@@ -95,11 +148,19 @@ pub fn slim(model: &Model) -> Model {
             continue;
         }
 
-        let Some(reader) = ready.pop().or_else(|| later.pop().map(|Reverse((_, reader))| reader)) else {
+        let Some(reader) = ready
+            .pop()
+            .or_else(|| later.pop().map(|Reverse((_, reader))| reader))
+        else {
             break;
         };
 
-        let Waiting { rule: index, part, fixed: newly, .. } = waiting[reader];
+        let Waiting {
+            rule: index,
+            part,
+            fixed: newly,
+            ..
+        } = waiting[reader];
         if newly == 0 {
             continue;
         }
@@ -112,7 +173,9 @@ pub fn slim(model: &Model) -> Model {
             settle_condition(&mut rule.condition, &fixed);
             waiting[reader].steps = rule.condition.steps.len();
             if !before && rule.condition.steps == NEVER {
-                flows[index].cut(&rule.changes, ENTRY, &mut |variable| fix(variable, &mut writes, &mut fixed, &mut left));
+                flows[index].cut(&rule.changes, ENTRY, &mut |variable| {
+                    fix(variable, &mut writes, &mut fixed, &mut left)
+                });
             }
 
             continue;
@@ -136,15 +199,29 @@ pub fn slim(model: &Model) -> Model {
             _ => None,
         };
         if let Some(cut) = cut {
-            flows[index].cut(&rule.changes, cut, &mut |variable| fix(variable, &mut writes, &mut fixed, &mut left));
+            flows[index].cut(&rule.changes, cut, &mut |variable| {
+                fix(variable, &mut writes, &mut fixed, &mut left)
+            });
         }
     }
 
-    model.rules.iter_mut().for_each(|rule| settle_rule(rule, &fixed));
+    model
+        .rules
+        .iter_mut()
+        .for_each(|rule| settle_rule(rule, &fixed));
     let mut writes = vec![0usize; count];
-    model.rules.iter().flat_map(written).for_each(|variable| writes[variable] += 1);
+    model
+        .rules
+        .iter()
+        .flat_map(written)
+        .for_each(|variable| writes[variable] += 1);
 
-    model.invariably.iter_mut().chain(&mut model.possibly).chain(&mut model.nested).for_each(|condition| settle_condition(condition, &fixed));
+    model
+        .invariably
+        .iter_mut()
+        .chain(&mut model.possibly)
+        .chain(&mut model.nested)
+        .for_each(|condition| settle_condition(condition, &fixed));
     let rules = &model.rules;
     for stage in &mut model.stages {
         for list in [&mut stage.rules, &mut stage.fallback] {
@@ -159,14 +236,28 @@ pub fn slim(model: &Model) -> Model {
 // The stages a play can be in: those of the checkpoints, and those a rule of one of them moves to.
 fn reached_stages(model: &Model) -> Vec<bool> {
     let mut reached = vec![false; model.stages.len()];
-    let mut left: Vec<usize> = model.checkpoints.iter().map(|checkpoint| checkpoint.state[0] as usize).collect();
+    let mut left: Vec<usize> = model
+        .checkpoints
+        .iter()
+        .map(|checkpoint| checkpoint.state[0] as usize)
+        .collect();
     while let Some(stage) = left.pop() {
         if std::mem::replace(&mut reached[stage], true) {
             continue;
         }
 
-        for &rule in model.stages[stage].rules.iter().chain(&model.stages[stage].fallback) {
-            left.extend(model.rules[rule].changes.iter().filter_map(|change| if let Change::Move(to) = change { Some(*to) } else { None }));
+        for &rule in model.stages[stage]
+            .rules
+            .iter()
+            .chain(&model.stages[stage].fallback)
+        {
+            left.extend(model.rules[rule].changes.iter().filter_map(|change| {
+                if let Change::Move(to) = change {
+                    Some(*to)
+                } else {
+                    None
+                }
+            }));
         }
     }
 
@@ -195,12 +286,18 @@ struct Flow {
 
 impl Flow {
     fn new(changes: &[Change]) -> Self {
-        let mut flow = Flow { ways: vec![0; changes.len() + 1], reached: vec![false; changes.len() + 1] };
+        let mut flow = Flow {
+            ways: vec![0; changes.len() + 1],
+            reached: vec![false; changes.len() + 1],
+        };
         flow.ways[0] = 1;
         for at in 0..changes.len() {
             flow.reached[at] = flow.ways[at] > 0;
             if flow.reached[at] {
-                leads(changes, at).into_iter().flatten().for_each(|to| flow.ways[to] += 1);
+                leads(changes, at)
+                    .into_iter()
+                    .flatten()
+                    .for_each(|to| flow.ways[to] += 1);
             }
         }
 
@@ -259,9 +356,16 @@ fn drop_unused(model: &mut Model, writes: &[usize]) {
     let count = writes.len();
     let mut used: Vec<bool> = writes.iter().map(|&writes| writes > 0).collect();
     let mut sets = ReadSets::default();
-    codes(model).into_iter().flat_map(|code| sets.of(code)).filter(|&v| v < count).for_each(|v| used[v] = true);
+    codes(model)
+        .into_iter()
+        .flat_map(|code| sets.of(code))
+        .filter(|&v| v < count)
+        .for_each(|v| used[v] = true);
     for (v, used) in used.iter_mut().enumerate() {
-        *used |= model.checkpoints.iter().any(|checkpoint| checkpoint.state[v + 1] != model.variables[v].initial);
+        *used |= model
+            .checkpoints
+            .iter()
+            .any(|checkpoint| checkpoint.state[v + 1] != model.variables[v].initial);
     }
 
     let mut numbers = Vec::with_capacity(count);
@@ -272,11 +376,21 @@ fn drop_unused(model: &mut Model, writes: &[usize]) {
     }
 
     // The places after the variables, of the values of blocks and of the claims, move down with them.
-    let number = |place: usize| if place < count { numbers[place] } else { place - count + kept };
+    let number = |place: usize| {
+        if place < count {
+            numbers[place]
+        } else {
+            place - count + kept
+        }
+    };
     let renumber = |steps: &mut Vec<Op>| {
         for op in steps {
             // A block read by a position is used whole, so it stays in one piece.
-            if let Op::Add(_, variable) | Op::TestVariable(variable, ..) | Op::Claim(variable) | Op::Index(variable, _) = op {
+            if let Op::Add(_, variable)
+            | Op::TestVariable(variable, ..)
+            | Op::Claim(variable)
+            | Op::Index(variable, _) = op
+            {
                 *variable = number(*variable as usize) as u32;
             }
         }
@@ -285,13 +399,30 @@ fn drop_unused(model: &mut Model, writes: &[usize]) {
     codes.iter_mut().for_each(|code| renumber(&mut code.steps));
     renumber_calls(&mut codes, renumber);
 
-    for change in model.rules.iter_mut().flat_map(|rule| &mut rule.changes).chain(model.endings.iter_mut().flat_map(|ending| &mut ending.report)) {
-        if let Change::Update { variable, .. } | Change::Set { variable, .. } | Change::Keep(variable, _) = change {
+    for change in model
+        .rules
+        .iter_mut()
+        .flat_map(|rule| &mut rule.changes)
+        .chain(
+            model
+                .endings
+                .iter_mut()
+                .flat_map(|ending| &mut ending.report),
+        )
+    {
+        if let Change::Update { variable, .. }
+        | Change::Set { variable, .. }
+        | Change::Keep(variable, _) = change
+        {
             *variable = number(*variable);
         }
     }
 
-    for (counter, _) in model.rules.iter_mut().filter_map(|rule| rule.limit.as_mut()) {
+    for (counter, _) in model
+        .rules
+        .iter_mut()
+        .filter_map(|rule| rule.limit.as_mut())
+    {
         *counter = number(*counter);
     }
 
@@ -312,7 +443,11 @@ fn drop_unused(model: &mut Model, writes: &[usize]) {
 fn renumber_calls(codes: &mut [&mut Code], renumber: impl Fn(&mut Vec<Op>)) {
     let mut order: Vec<Arc<Code>> = Vec::new();
     let mut seen = HashSet::new();
-    let mut left: Vec<(Arc<Code>, bool)> = codes.iter().flat_map(|code| code.calls.iter().cloned()).map(|callee| (callee, false)).collect();
+    let mut left: Vec<(Arc<Code>, bool)> = codes
+        .iter()
+        .flat_map(|code| code.calls.iter().cloned())
+        .map(|callee| (callee, false))
+        .collect();
     while let Some((code, callees_first)) = left.pop() {
         if callees_first {
             order.push(code);
@@ -329,28 +464,47 @@ fn renumber_calls(codes: &mut [&mut Code], renumber: impl Fn(&mut Vec<Op>)) {
     for code in order {
         let mut copy = (*code).clone();
         renumber(&mut copy.steps);
-        copy.calls = copy.calls.iter().map(|callee| renumbered[&Arc::as_ptr(callee)].clone()).collect();
+        copy.calls = copy
+            .calls
+            .iter()
+            .map(|callee| renumbered[&Arc::as_ptr(callee)].clone())
+            .collect();
         renumbered.insert(Arc::as_ptr(&code), Arc::new(copy));
     }
 
     for code in codes {
-        code.calls = code.calls.iter().map(|callee| renumbered[&Arc::as_ptr(callee)].clone()).collect();
+        code.calls = code
+            .calls
+            .iter()
+            .map(|callee| renumbered[&Arc::as_ptr(callee)].clone())
+            .collect();
     }
 }
 
 // Every code of the model that looks at variables.
 fn codes(model: &mut Model) -> Vec<&mut Code> {
     let picks = model.picks.iter_mut().map(|pick| &mut pick.code);
-    let mut out: Vec<&mut Code> = model.invariably.iter_mut().chain(&mut model.possibly).chain(&mut model.nested).chain(picks).collect();
+    let mut out: Vec<&mut Code> = model
+        .invariably
+        .iter_mut()
+        .chain(&mut model.possibly)
+        .chain(&mut model.nested)
+        .chain(picks)
+        .collect();
     for rule in &mut model.rules {
         out.push(&mut rule.condition);
-        rule.changes.iter_mut().for_each(|change| change_codes(change, &mut out));
+        rule.changes
+            .iter_mut()
+            .for_each(|change| change_codes(change, &mut out));
     }
 
     for ending in &mut model.endings {
         out.push(&mut ending.condition);
         out.extend(ending.parts.iter_mut().map(|(_, part)| part));
-        ending.report.iter_mut().for_each(|change| change_codes(change, &mut out));
+        ending
+            .report
+            .iter_mut()
+            .for_each(|change| change_codes(change, &mut out));
     }
 
     out
@@ -358,15 +512,30 @@ fn codes(model: &mut Model) -> Vec<&mut Code> {
 
 fn change_codes<'a>(change: &'a mut Change, out: &mut Vec<&'a mut Code>) {
     match change {
-        Change::Unless(code, _) | Change::Update { amount: code, .. } | Change::Set { value: code, .. } | Change::Keep(_, code) => out.push(code),
-        Change::Print(parts) => out.extend(parts.iter_mut().filter_map(|part| if let Part::Value(code, _) = part { Some(code) } else { None })),
+        Change::Unless(code, _)
+        | Change::Update { amount: code, .. }
+        | Change::Set { value: code, .. }
+        | Change::Keep(_, code) => out.push(code),
+        Change::Print(parts) => out.extend(parts.iter_mut().filter_map(|part| {
+            if let Part::Value(code, _) = part {
+                Some(code)
+            } else {
+                None
+            }
+        })),
         Change::Move(_) | Change::Skip(_) => {}
     }
 }
 
 // The codes of a rule that are settled; what it prints is left as it is.
 fn written(rule: &Rule) -> impl Iterator<Item = usize> {
-    rule.changes.iter().filter_map(|change| if let Change::Update { variable, .. } | Change::Set { variable, .. } = change { Some(*variable) } else { None })
+    rule.changes.iter().filter_map(|change| {
+        if let Change::Update { variable, .. } | Change::Set { variable, .. } = change {
+            Some(*variable)
+        } else {
+            None
+        }
+    })
 }
 
 fn settle_rule(rule: &mut Rule, fixed: &[Option<i64>]) {
@@ -380,7 +549,9 @@ fn settle_rule(rule: &mut Rule, fixed: &[Option<i64>]) {
     for change in &mut rule.changes {
         match change {
             Change::Unless(condition, _) => settle_condition(condition, fixed),
-            Change::Update { amount: code, .. } | Change::Set { value: code, .. } | Change::Keep(_, code) => settle(code, fixed),
+            Change::Update { amount: code, .. }
+            | Change::Set { value: code, .. }
+            | Change::Keep(_, code) => settle(code, fixed),
             Change::Print(_) | Change::Move(_) | Change::Skip(_) => {}
         }
     }
@@ -439,7 +610,11 @@ fn settle_condition(code: &mut Code, fixed: &[Option<i64>]) {
     }
 
     let looks = code.steps.iter().any(Op::looks);
-    let always = if looks { answers(&code.steps)[code.steps.len()].flatten() } else { code.holds(&[]).ok() };
+    let always = if looks {
+        answers(&code.steps)[code.steps.len()].flatten()
+    } else {
+        code.holds(&[]).ok()
+    };
     if let Some(on) = always {
         code.steps = vec![Op::Constant(on)];
     }
@@ -454,8 +629,12 @@ fn settle(code: &mut Code, fixed: &[Option<i64>]) {
     let value = |variable: u32| fixed.get(variable as usize).copied().flatten();
     for op in &mut code.steps {
         *op = match *op {
-            Op::Add(times, variable) => value(variable).map_or(*op, |value| Op::AddConstant(times * value)),
-            Op::TestVariable(variable, operator, n) => value(variable).map_or(*op, |value| Op::Constant(operator.evaluate(value, n))),
+            Op::Add(times, variable) => {
+                value(variable).map_or(*op, |value| Op::AddConstant(times * value))
+            }
+            Op::TestVariable(variable, operator, n) => {
+                value(variable).map_or(*op, |value| Op::Constant(operator.evaluate(value, n)))
+            }
             op => op,
         };
     }
@@ -485,7 +664,9 @@ pub fn answers(steps: &[Op]) -> Vec<Known> {
         let after = match *op {
             Op::Constant(on) => Some(Some(on)),
             Op::Flip => Some(answer.map(|on| !on)),
-            Op::Test(..) | Op::TestVariable(..) | Op::Claim(_) | Op::Stage(..) | Op::Call(..) => Some(None),
+            Op::Test(..) | Op::TestVariable(..) | Op::Claim(_) | Op::Stage(..) | Op::Call(..) => {
+                Some(None)
+            }
             Op::SkipIf(when, to) => {
                 if answer != Some(!when) {
                     known[to as usize] = either(known[to as usize], Some(Some(when)));
@@ -538,7 +719,11 @@ pub fn simplified(mut steps: Vec<Op>) -> Vec<Op> {
         }
 
         match op {
-            Op::Constant(_) | Op::Test(..) | Op::TestVariable(..) | Op::Claim(_) | Op::Stage(..) => wanted = false,
+            Op::Constant(_)
+            | Op::Test(..)
+            | Op::TestVariable(..)
+            | Op::Claim(_)
+            | Op::Stage(..) => wanted = false,
             Op::SkipIf(..) | Op::Count(_) => wanted = true,
             _ => {}
         }
@@ -555,6 +740,12 @@ pub fn simplified(mut steps: Vec<Op>) -> Vec<Op> {
     }
 
     places.push(place);
-    let moved = |op| if let Op::SkipIf(when, to) = op { Op::SkipIf(when, places[to as usize]) } else { op };
+    let moved = |op| {
+        if let Op::SkipIf(when, to) = op {
+            Op::SkipIf(when, places[to as usize])
+        } else {
+            op
+        }
+    };
     kept.into_iter().flatten().map(moved).collect()
 }

@@ -30,7 +30,14 @@ struct Cost {
 // Where the time of a finished search went.
 // The search only times its phases; what is inside them is measured afterwards on a sample, so it does not slow the search down.
 // `kept` is the bytes of the edges, and of what the checks keep for each state; `labels` is what each claim is in each state.
-pub fn describe(model: &Model, search: &Search, graph: &Graph, kept: (usize, usize), judged: &[Judged], labels: &[Vec<u8>]) -> String {
+pub fn describe(
+    model: &Model,
+    search: &Search,
+    graph: &Graph,
+    kept: (usize, usize),
+    judged: &[Judged],
+    labels: &[Vec<u8>],
+) -> String {
     let count = graph.states.len();
     if count == 0 {
         return String::new();
@@ -43,21 +50,38 @@ pub fn describe(model: &Model, search: &Search, graph: &Graph, kept: (usize, usi
     let states: Vec<State> = taken.iter().map(|&at| graph.states.get(at)).collect();
     let reading = started.elapsed();
     let masked: Vec<usize> = (0..search.mask.len()).filter(|&v| search.mask[v]).collect();
-    let (mut conditions, mut changes, mut lookups, mut choices) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, 0);
+    let (mut conditions, mut changes, mut lookups, mut choices) =
+        (Duration::ZERO, Duration::ZERO, Duration::ZERO, 0);
     let mut costs: Vec<Cost> = Vec::new();
     let mut main_applies = vec![false; sample];
     for fallback in [false, true] {
         // A fallback rule is only tried where no main rule surely applies.
-        let settled = if fallback { main_applies.clone() } else { vec![false; sample] };
+        let settled = if fallback {
+            main_applies.clone()
+        } else {
+            vec![false; sample]
+        };
         let mut by_schema = vec![Vec::new(); model.schemas.len()];
         for stage in &model.stages {
-            let rules = if fallback { &stage.fallback } else { &stage.rules };
-            rules.iter().for_each(|&rule| by_schema[model.rules[rule].schema].push(rule));
+            let rules = if fallback {
+                &stage.fallback
+            } else {
+                &stage.rules
+            };
+            rules
+                .iter()
+                .for_each(|&rule| by_schema[model.rules[rule].schema].push(rule));
         }
 
-        for (schema, rules) in by_schema.iter().enumerate().filter(|(_, rules)| !rules.is_empty()) {
+        for (schema, rules) in by_schema
+            .iter()
+            .enumerate()
+            .filter(|(_, rules)| !rules.is_empty())
+        {
             let stage = model.rules[rules[0]].stage as i64;
-            let tried: Vec<usize> = (0..sample).filter(|&i| states[i][0] == stage && !settled[i]).collect();
+            let tried: Vec<usize> = (0..sample)
+                .filter(|&i| states[i][0] == stage && !settled[i])
+                .collect();
             let mut held = Vec::new();
             let started = Instant::now();
             for &i in &tried {
@@ -111,7 +135,11 @@ pub fn describe(model: &Model, search: &Search, graph: &Graph, kept: (usize, usi
             costs.push(Cost {
                 name: format!("rule `{}`", model.schemas[schema].name),
                 time: condition + change + lookup,
-                note: format!("instances: {}, choices per state: {:.1}", rules.len(), held.len() as f64 / sample as f64),
+                note: format!(
+                    "instances: {}, choices per state: {:.1}",
+                    rules.len(),
+                    held.len() as f64 / sample as f64
+                ),
             });
         }
     }
@@ -126,32 +154,73 @@ pub fn describe(model: &Model, search: &Search, graph: &Graph, kept: (usize, usi
         }
     }
 
-    for Judged { name, invariably, condition, states: seen } in judged {
-        let code = if *invariably { &model.invariably[*condition] } else { &model.possibly[*condition] };
+    for Judged {
+        name,
+        invariably,
+        condition,
+        states: seen,
+    } in judged
+    {
+        let code = if *invariably {
+            &model.invariably[*condition]
+        } else {
+            &model.possibly[*condition]
+        };
         let started = Instant::now();
         states.iter().for_each(|state| {
             black_box(code.holds(state).is_ok());
         });
         let time = started.elapsed().mul_f64(*seen as f64 / count as f64);
-        costs.push(Cost { name: format!("assert `{name}`"), time, note: format!("steps: {}", code.steps.len()) });
+        costs.push(Cost {
+            name: format!("assert `{name}`"),
+            time,
+            note: format!("steps: {}", code.steps.len()),
+        });
     }
 
     // The sample says how trying rules divides; the search says how long it took, on all its threads.
-    let whole = (reading + conditions + changes + lookups).as_secs_f64().max(f64::MIN_POSITIVE);
+    let whole = (reading + conditions + changes + lookups)
+        .as_secs_f64()
+        .max(f64::MIN_POSITIVE);
     let scale = graph.phases[0].as_secs_f64() / whole;
     let line = |time: f64, name: &str| format!("{time:8.2} s  {name}\n");
     let [trying, telling, collecting, judging] = graph.phases.map(|time| time.as_secs_f64());
-    let mut out = format!("{count} states, {} bytes each, choices per state: {:.1}\n", graph.states.size() * 4, choices as f64 / sample as f64);
+    let mut out = format!(
+        "{count} states, {} bytes each, choices per state: {:.1}\n",
+        graph.states.size() * 4,
+        choices as f64 / sample as f64
+    );
     // What the last search holds at its end, as allocated; the work of a batch comes and goes beside it, so the parts do not add up to the peak.
     let (stored, tables) = graph.states.bytes();
-    let parts = [("stored states", stored), ("lookup tables", tables), ("search paths", graph.path_bytes()), ("edges", kept.0), ("what the checks keep per state", kept.1)];
-    out += &format!("memory: {} at most\n  held at the end of the search:\n", megabytes(memory::peak()));
-    parts.iter().for_each(|(name, bytes)| out += &format!("  {:>9}  {name}\n", megabytes(Some(*bytes))));
-    out += &format!("  the work of one batch: {} at most\n", megabytes(Some(graph.buffers)));
+    let parts = [
+        ("stored states", stored),
+        ("lookup tables", tables),
+        ("search paths", graph.path_bytes()),
+        ("edges", kept.0),
+        ("what the checks keep per state", kept.1),
+    ];
+    out += &format!(
+        "memory: {} at most\n  held at the end of the search:\n",
+        megabytes(memory::peak())
+    );
+    parts
+        .iter()
+        .for_each(|(name, bytes)| out += &format!("  {:>9}  {name}\n", megabytes(Some(*bytes))));
+    out += &format!(
+        "  the work of one batch: {} at most\n",
+        megabytes(Some(graph.buffers))
+    );
 
     out += &line(trying, "trying rules, of which about:");
-    let parts = [("reading states", reading), ("conditions", conditions), ("changes", changes), ("looking up next states", lookups)];
-    parts.iter().for_each(|(name, time)| out += &format!("  {}", line(time.as_secs_f64() * scale, name)));
+    let parts = [
+        ("reading states", reading),
+        ("conditions", conditions),
+        ("changes", changes),
+        ("looking up next states", lookups),
+    ];
+    parts
+        .iter()
+        .for_each(|(name, time)| out += &format!("  {}", line(time.as_secs_f64() * scale, name)));
     out += &line(telling, "telling new states apart");
     out += &line(collecting, "collecting new states");
     out += &line(judging, "judging states");

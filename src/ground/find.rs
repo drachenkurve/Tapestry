@@ -44,7 +44,11 @@ impl<'a> Trie<'a> {
     }
 
     // A new root with the name standing for this, over what `root` holds.
-    pub(super) fn with(root: Option<&Rc<Trie<'a>>>, name: &'a str, bound: Bound<'a>) -> Rc<Trie<'a>> {
+    pub(super) fn with(
+        root: Option<&Rc<Trie<'a>>>,
+        name: &'a str,
+        bound: Bound<'a>,
+    ) -> Rc<Trie<'a>> {
         let hash = Self::hash(name);
         let mut path: Vec<Trie<'a>> = Vec::with_capacity(TRIE_LEVELS as usize);
         let mut at = root.cloned();
@@ -77,7 +81,10 @@ impl<'a> Trie<'a> {
             at = at.below[Self::slot(hash, level)].as_deref()?;
         }
 
-        at.names.iter().find(|(known, _)| *known == name).map(|(_, bound)| bound)
+        at.names
+            .iter()
+            .find(|(known, _)| *known == name)
+            .map(|(_, bound)| bound)
     }
 }
 
@@ -96,12 +103,23 @@ pub(super) enum Bound<'a> {
 }
 
 impl<'a> Bindings<'a> {
-    pub(super) fn new(parameters: &'a [Parameter], bounds: impl IntoIterator<Item = Bound<'a>>) -> Self {
-        parameters.iter().zip(bounds).fold(Bindings::default(), |around, (parameter, bound)| around.with(&parameter.name.text, bound))
+    pub(super) fn new(
+        parameters: &'a [Parameter],
+        bounds: impl IntoIterator<Item = Bound<'a>>,
+    ) -> Self {
+        parameters
+            .iter()
+            .zip(bounds)
+            .fold(Bindings::default(), |around, (parameter, bound)| {
+                around.with(&parameter.name.text, bound)
+            })
     }
 
     pub(super) fn constants(parameters: &'a [Parameter], constants: &[usize]) -> Self {
-        Bindings::new(parameters, constants.iter().map(|&constant| Bound::Constant(constant)))
+        Bindings::new(
+            parameters,
+            constants.iter().map(|&constant| Bound::Constant(constant)),
+        )
     }
 
     pub(super) fn with(self, name: &'a str, bound: Bound<'a>) -> Self {
@@ -120,9 +138,22 @@ impl<'a> Bindings<'a> {
                 since.push((binding.name, binding.bound.clone()));
             }
 
-            since.into_iter().rev().fold(root, |root, (name, bound)| Some(Trie::with(root.as_ref(), name, bound))).unwrap_or_default()
+            since
+                .into_iter()
+                .rev()
+                .fold(root, |root, (name, bound)| {
+                    Some(Trie::with(root.as_ref(), name, bound))
+                })
+                .unwrap_or_default()
         });
-        Bindings(Some(Rc::new(Binding { name, bound, around: self, depth, written, index })))
+        Bindings(Some(Rc::new(Binding {
+            name,
+            bound,
+            around: self,
+            depth,
+            written,
+            index,
+        })))
     }
 
     pub(super) fn written(&self) -> bool {
@@ -168,7 +199,11 @@ impl<'a> Grounder<'a> {
     // A parameter hides everything declared outside, as in C#.
     // One with arguments is found after the names with arguments nested in them, from the innermost out, and each is remembered:
     // finding the outer one then only looks them up, so a deep nesting costs a loop and not the stack.
-    pub(super) fn find(&mut self, reference: &'a Reference, bindings: &Bindings<'a>) -> Option<Found<'a>> {
+    pub(super) fn find(
+        &mut self,
+        reference: &'a Reference,
+        bindings: &Bindings<'a>,
+    ) -> Option<Found<'a>> {
         if reference.arguments.is_empty() {
             return self.find_now(reference, bindings);
         }
@@ -196,10 +231,27 @@ impl<'a> Grounder<'a> {
         self.found = None;
     }
 
-    pub(super) fn find_remembered(&mut self, reference: &'a Reference, bindings: &Bindings<'a>) -> Option<Found<'a>> {
-        let key = |reference: &Reference| (std::ptr::from_ref(reference) as usize, bindings.0.as_ref().map_or(0, |b| Rc::as_ptr(b) as usize));
-        let remembered = |g: &Self, reference: &Reference| g.found.as_ref().is_some_and(|found| found.contains_key(&key(reference)));
-        if let Some((_, found)) = self.found.as_ref().and_then(|found| found.get(&key(reference))) {
+    pub(super) fn find_remembered(
+        &mut self,
+        reference: &'a Reference,
+        bindings: &Bindings<'a>,
+    ) -> Option<Found<'a>> {
+        let key = |reference: &Reference| {
+            (
+                std::ptr::from_ref(reference) as usize,
+                bindings.0.as_ref().map_or(0, |b| Rc::as_ptr(b) as usize),
+            )
+        };
+        let remembered = |g: &Self, reference: &Reference| {
+            g.found
+                .as_ref()
+                .is_some_and(|found| found.contains_key(&key(reference)))
+        };
+        if let Some((_, found)) = self
+            .found
+            .as_ref()
+            .and_then(|found| found.get(&key(reference)))
+        {
             return found.clone();
         }
 
@@ -239,10 +291,21 @@ impl<'a> Grounder<'a> {
         }
     }
 
-    pub(super) fn find_now(&mut self, reference: &'a Reference, bindings: &Bindings<'a>) -> Option<Found<'a>> {
+    pub(super) fn find_now(
+        &mut self,
+        reference: &'a Reference,
+        bindings: &Bindings<'a>,
+    ) -> Option<Found<'a>> {
         let (path, span) = (&reference.path, &reference.span);
         if reference.is_stage() {
-            self.errors.push(Diagnostic::error("`stage` is not a value of its own", span.clone(), "the current stage").note("compare it, as in `stage == <name>`"));
+            self.errors.push(
+                Diagnostic::error(
+                    "`stage` is not a value of its own",
+                    span.clone(),
+                    "the current stage",
+                )
+                .note("compare it, as in `stage == <name>`"),
+            );
             return None;
         }
 
@@ -250,7 +313,11 @@ impl<'a> Grounder<'a> {
         if let Some(bound) = path.alone().and_then(|name| bindings.get(name)) {
             if reference.brackets != Brackets::None {
                 let what = self.bound_kind(bound);
-                self.errors.push(Diagnostic::error(format!("`{n}` is a {what} and takes no arguments"), span.clone(), "here"));
+                self.errors.push(Diagnostic::error(
+                    format!("`{n}` is a {what} and takes no arguments"),
+                    span.clone(),
+                    "here",
+                ));
                 return None;
             }
 
@@ -259,15 +326,21 @@ impl<'a> Grounder<'a> {
                     let c = &self.constants[*constant];
                     Found::Constant(c.enumeration, c.position)
                 }
-                Bound::Written(value, kind, around) => Found::Written(*value, *kind, around.clone()),
+                Bound::Written(value, kind, around) => {
+                    Found::Written(*value, *kind, around.clone())
+                }
                 Bound::Local(place, kind, _) => Found::Variable(*place, *kind),
-                Bound::Kept(place, kind, _) | Bound::Parameter(place, kind) => Found::Kept(*place, *kind),
+                Bound::Kept(place, kind, _) | Bound::Parameter(place, kind) => {
+                    Found::Kept(*place, *kind)
+                }
             });
         }
 
         let spaces = [Space::Value, Space::Constant];
         let Some(symbol) = self.known(self.names.look(path, &spaces))? else {
-            if let (Some("true" | "false"), true) = (path.alone(), reference.brackets == Brackets::None) {
+            if let (Some("true" | "false"), true) =
+                (path.alone(), reference.brackets == Brackets::None)
+            {
                 return Some(Found::Bool(n == "true"));
             }
 
@@ -275,7 +348,9 @@ impl<'a> Grounder<'a> {
             let error = self.names.unknown_beside(path, &spaces, "name", &beside);
             self.errors.push(match n {
                 "min" | "max" | "clamp" => error.note(format!("the function is `math.{n}(...)`")),
-                "all" | "any" | "count" | "sum" => error.note(format!("the fold is `fold.{n}(T x, ...)`")),
+                "all" | "any" | "count" | "sum" => {
+                    error.note(format!("the fold is `fold.{n}(T x, ...)`"))
+                }
                 _ => error,
             });
             return None;
@@ -285,14 +360,24 @@ impl<'a> Grounder<'a> {
             kind @ (SymbolKind::Const | SymbolKind::Function) => {
                 // One that refers to itself was reported.
                 let definition = *self.definitions.get(&symbol)?;
-                let table = if let Definition::Const(declaration) = definition { Some(declaration).filter(|declaration| !declaration.indices.is_empty()) } else { None };
+                let table = if let Definition::Const(declaration) = definition {
+                    Some(declaration).filter(|declaration| !declaration.indices.is_empty())
+                } else {
+                    None
+                };
                 let (what, wanted, how) = match (kind, table) {
-                    (SymbolKind::Function, _) => ("function", Brackets::Round, "call it with `( )`"),
+                    (SymbolKind::Function, _) => {
+                        ("function", Brackets::Round, "call it with `( )`")
+                    }
                     (_, Some(_)) => ("const", Brackets::Square, "index it with `[ ]`"),
                     _ => ("const", Brackets::None, "write it without brackets"),
                 };
                 if reference.brackets != wanted {
-                    self.errors.push(Diagnostic::error(format!("`{n}` is a {what}; {how}"), span.clone(), what));
+                    self.errors.push(Diagnostic::error(
+                        format!("`{n}` is a {what}; {how}"),
+                        span.clone(),
+                        what,
+                    ));
                     return None;
                 }
 
@@ -301,7 +386,16 @@ impl<'a> Grounder<'a> {
                     // The value that is written for these constants, or the one for all of them; by a position where an index follows the state.
                     let indices = self.tables.get(&symbol)?.indices.clone();
                     let chosen = self.arguments(reference, &indices, bindings)?;
-                    let constants: Option<Vec<usize>> = chosen.iter().map(|chosen| if let Chosen::Constant(constant) = chosen { Some(*constant) } else { None }).collect();
+                    let constants: Option<Vec<usize>> = chosen
+                        .iter()
+                        .map(|chosen| {
+                            if let Chosen::Constant(constant) = chosen {
+                                Some(*constant)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
                     let Some(constants) = constants else {
                         // A table with more entries than a number holds is too large.
                         let Some(position) = self.position(&chosen, &indices) else {
@@ -314,12 +408,22 @@ impl<'a> Grounder<'a> {
 
                     // An entry worked out already is its value; written in again, a table that reads another one twice would double at every step.
                     if let Some(Some(entries)) = self.entries.get(&symbol)
-                        && let Some(value) = entries.written.get(&constants).copied().or(entries.otherwise)
+                        && let Some(value) = entries
+                            .written
+                            .get(&constants)
+                            .copied()
+                            .or(entries.otherwise)
                     {
                         return Some(Found::Value(value, gives));
                     }
 
-                    let entry = self.tables.get(&symbol)?.entries.get(&constants).copied().unwrap_or(declaration.body);
+                    let entry = self
+                        .tables
+                        .get(&symbol)?
+                        .entries
+                        .get(&constants)
+                        .copied()
+                        .unwrap_or(declaration.body);
                     return Some(Found::Written(entry, gives, Bindings::default()));
                 }
 
@@ -358,13 +462,21 @@ impl<'a> Grounder<'a> {
                 }
 
                 Some(match definition {
-                    Definition::Const(_) => Found::Definition(symbol, definition, Bindings::default(), gives),
-                    Definition::Function(_) => Found::Call(symbol, &reference.arguments, bindings.clone(), gives),
+                    Definition::Const(_) => {
+                        Found::Definition(symbol, definition, Bindings::default(), gives)
+                    }
+                    Definition::Function(_) => {
+                        Found::Call(symbol, &reference.arguments, bindings.clone(), gives)
+                    }
                 })
             }
             SymbolKind::Constant => {
                 if reference.brackets != Brackets::None {
-                    self.errors.push(Diagnostic::error(format!("`{n}` is a constant and takes no arguments"), span.clone(), "here"));
+                    self.errors.push(Diagnostic::error(
+                        format!("`{n}` is a constant and takes no arguments"),
+                        span.clone(),
+                        "here",
+                    ));
                     return None;
                 }
 
@@ -372,29 +484,66 @@ impl<'a> Grounder<'a> {
                 Some(Found::Constant(c.enumeration, c.position))
             }
             kind => {
-                if self.not_fixed(if kind == SymbolKind::Bool { "bool" } else { "number" }, span) {
+                if self.not_fixed(
+                    if kind == SymbolKind::Bool {
+                        "bool"
+                    } else {
+                        "number"
+                    },
+                    span,
+                ) {
                     return None;
                 }
 
                 if reference.brackets == Brackets::Round && reference.arguments.is_empty() {
-                    self.errors.push(Diagnostic::error(format!("`{n}` is a variable; write it without `( )`"), span.clone(), "drop the `( )`"));
+                    self.errors.push(Diagnostic::error(
+                        format!("`{n}` is a variable; write it without `( )`"),
+                        span.clone(),
+                        "drop the `( )`",
+                    ));
                     return None;
                 }
 
                 if reference.brackets == Brackets::Round {
-                    let written = |&argument: &usize| self.name_of(argument).map_or("...", |name| name.path.name.text.as_str());
+                    let written = |&argument: &usize| {
+                        self.name_of(argument)
+                            .map_or("...", |name| name.path.name.text.as_str())
+                    };
                     let arguments: Vec<&str> = reference.arguments.iter().map(written).collect();
-                    self.errors.push(Diagnostic::error(format!("`{n}` is a variable; index it with `[ ]`"), span.clone(), "use `[ ]`").note(format!("write `{n}[{}]`", arguments.join(", "))));
+                    self.errors.push(
+                        Diagnostic::error(
+                            format!("`{n}` is a variable; index it with `[ ]`"),
+                            span.clone(),
+                            "use `[ ]`",
+                        )
+                        .note(format!("write `{n}[{}]`", arguments.join(", "))),
+                    );
                     return None;
                 }
 
                 // A variable whose type is unknown was reported.
-                let Declaration { base, indices, kind } = self.declarations.get(&symbol)?;
+                let Declaration {
+                    base,
+                    indices,
+                    kind,
+                } = self.declarations.get(&symbol)?;
                 let (base, indices, kind) = (*base, indices.clone(), *kind);
                 let chosen = self.arguments(reference, &indices, bindings)?;
                 let position = self.position(&chosen, &indices)?;
-                let count = indices.iter().map(|&enumeration| self.enumerations[enumeration].constants.len()).product();
-                let fixed: Option<i64> = position.iter().map(|&(chosen, times, _)| if let Chosen::Constant(constant) = chosen { Some(times * self.constants[constant].position as i64) } else { None }).sum();
+                let count = indices
+                    .iter()
+                    .map(|&enumeration| self.enumerations[enumeration].constants.len())
+                    .product();
+                let fixed: Option<i64> = position
+                    .iter()
+                    .map(|&(chosen, times, _)| {
+                        if let Chosen::Constant(constant) = chosen {
+                            Some(times * self.constants[constant].position as i64)
+                        } else {
+                            None
+                        }
+                    })
+                    .sum();
                 Some(match fixed {
                     Some(offset) => Found::Variable(base + offset as usize, kind),
                     None => Found::Indexed(base, count, kind, bindings.clone(), position),
@@ -410,9 +559,17 @@ impl<'a> Grounder<'a> {
         };
 
         let error = if fixed.start <= span.start && span.end <= fixed.end {
-            Diagnostic::error(format!("expected a constant {wanted}"), span.clone(), "not constant")
+            Diagnostic::error(
+                format!("expected a constant {wanted}"),
+                span.clone(),
+                "not constant",
+            )
         } else {
-            Diagnostic::error(format!("expected a constant {wanted}"), fixed.clone(), "calls a function that reads the state")
+            Diagnostic::error(
+                format!("expected a constant {wanted}"),
+                fixed.clone(),
+                "calls a function that reads the state",
+            )
         };
         self.errors.push(error.note("this value is worked out once, before the story starts; for one that follows the state, write a function: `int name() { return ...; }`"));
         true

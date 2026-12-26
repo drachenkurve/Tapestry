@@ -23,8 +23,17 @@ pub enum Part {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Change {
     // Combines the old value with an amount, as `+=` does.
-    Update { variable: usize, arithmetic: Arithmetic, amount: Code, span: Span },
-    Set { variable: usize, value: Code, span: Span },
+    Update {
+        variable: usize,
+        arithmetic: Arithmetic,
+        amount: Code,
+        span: Span,
+    },
+    Set {
+        variable: usize,
+        value: Code,
+        span: Span,
+    },
     Move(usize),
     // Goes on at another step if the condition does not hold.
     Unless(Code, usize),
@@ -223,14 +232,32 @@ impl Model {
     // A condition that cannot be worked out counts as one that holds, and taking the rule fails.
     fn applies(&self, rule: usize, state: &[i64], memo: &mut Memo) -> bool {
         let rule = &self.rules[rule];
-        rule.limit.is_none_or(|(counter, most)| state[counter + 1] < most) && rule.condition.holds_in(state, memo).unwrap_or(true)
+        rule.limit
+            .is_none_or(|(counter, most)| state[counter + 1] < most)
+            && rule.condition.holds_in(state, memo).unwrap_or(true)
     }
 
     // The same without knowing the masked counters: None when it depends on one.
     // A masked counter is read by nothing but the `limit` of its rule.
-    pub fn applies_masked(&self, rule: usize, state: &[i64], mask: &[bool], memo: &mut Memo) -> Option<bool> {
+    pub fn applies_masked(
+        &self,
+        rule: usize,
+        state: &[i64],
+        mask: &[bool],
+        memo: &mut Memo,
+    ) -> Option<bool> {
         match self.rules[rule].limit {
-            Some((counter, _)) if mask[counter] => if self.rules[rule].condition.holds_in(state, memo).unwrap_or(true) { None } else { Some(false) },
+            Some((counter, _)) if mask[counter] => {
+                if self.rules[rule]
+                    .condition
+                    .holds_in(state, memo)
+                    .unwrap_or(true)
+                {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
             _ => Some(self.applies(rule, state, memo)),
         }
     }
@@ -240,7 +267,10 @@ impl Model {
         let stage = &self.stages[state[0] as usize];
         let mut memo = Memo::default();
         let mut holds = |r: &usize| self.applies(*r, state, &mut memo);
-        let applies = holds(&rule) && (stage.rules.binary_search(&rule).is_ok() || (stage.fallback.binary_search(&rule).is_ok() && !stage.rules.iter().any(&mut holds)));
+        let applies = holds(&rule)
+            && (stage.rules.binary_search(&rule).is_ok()
+                || (stage.fallback.binary_search(&rule).is_ok()
+                    && !stage.rules.iter().any(&mut holds)));
         applies.then(|| {
             let mut next = state.clone();
             self.take(rule, &mut next).map(|()| next)
@@ -260,16 +290,26 @@ impl Model {
     // The choices of an abstract state, where the variables in `mask`, listed in `masked`, are unknown and stay at their start value.
     // `emit` gets each rule, whether it surely applies, and the next state: a sure rule is taken in every real state behind this one, another only in some.
     // Returns true when a real state behind this one may have no choice that stays in range, so may stop, while this one cannot tell.
-    pub fn each_step(&self, state: &State, mask: &[bool], masked: &[usize], effects: &[Option<u32>], buffers: &mut StepBuffers, mut emit: impl FnMut(usize, bool, bool, Result<&mut State, Box<Fault>>)) -> bool {
+    pub fn each_step(
+        &self,
+        state: &State,
+        mask: &[bool],
+        masked: &[usize],
+        effects: &[Option<u32>],
+        buffers: &mut StepBuffers,
+        mut emit: impl FnMut(usize, bool, bool, Result<&mut State, Box<Fault>>),
+    ) -> bool {
         let stage = &self.stages[state[0] as usize];
         let StepBuffers { held, next, memo } = buffers;
         held.clear();
         memo.clear();
         let mut judge = |rules: &[usize], main: bool| {
             let before = held.len();
-            held.extend(rules.iter().filter_map(|&rule| match self.applies_masked(rule, state, mask, memo) {
-                Some(false) => None,
-                holds => Some((rule, main, holds == Some(true))),
+            held.extend(rules.iter().filter_map(|&rule| {
+                match self.applies_masked(rule, state, mask, memo) {
+                    Some(false) => None,
+                    holds => Some((rule, main, holds == Some(true))),
+                }
             }));
             held[before..].iter().any(|(_, _, holds)| *holds)
         };
@@ -281,7 +321,8 @@ impl Model {
 
         // Fallback rules surely apply only when every main rule surely does not.
         let no_main = !held.iter().any(|(_, main, _)| *main);
-        let (mut unsure, mut sure_goes_on, mut main_fails, mut fallback_goes_on) = (false, false, false, false);
+        let (mut unsure, mut sure_goes_on, mut main_fails, mut fallback_goes_on) =
+            (false, false, false, false);
         let mut last = None;
         for &(rule, main, holds) in held.iter() {
             let effect = effects.get(rule).copied().flatten();
@@ -325,7 +366,10 @@ impl Model {
                 .filter(|&&rule| self.applies(rule, state, &mut memo))
                 .map(|&rule| {
                     let mut next = state.clone();
-                    Step { rule, next: self.take(rule, &mut next).map(|()| next) }
+                    Step {
+                        rule,
+                        next: self.take(rule, &mut next).map(|()| next),
+                    }
                 })
                 .collect();
 
@@ -339,7 +383,12 @@ impl Model {
 
     // Changes run in order; each one sees the state left by the ones before it.
     // `see` gets each `print` that is reached: its place among the changes, its parts, and the state there.
-    pub fn apply_into(&self, changes: &[Change], next: &mut State, see: &mut impl FnMut(usize, &[Part], &State) -> Result<(), Box<Fault>>) -> Result<(), Box<Fault>> {
+    pub fn apply_into(
+        &self,
+        changes: &[Change],
+        next: &mut State,
+        see: &mut impl FnMut(usize, &[Part], &State) -> Result<(), Box<Fault>>,
+    ) -> Result<(), Box<Fault>> {
         let mut at = 0;
         while let Some(change) = changes.get(at) {
             at += 1;
@@ -368,7 +417,13 @@ impl Model {
                 Change::Print(parts) => {
                     // A value that cannot be worked out is an error whether or not anybody looks.
                     for part in parts {
-                        if let Part::Value(code @ Code { places: Some(_), .. }, _) = part {
+                        if let Part::Value(
+                            code @ Code {
+                                places: Some(_), ..
+                            },
+                            _,
+                        ) = part
+                        {
                             code.value(next)?;
                         }
                     }
@@ -376,20 +431,49 @@ impl Model {
                     see(at - 1, parts, next)?;
                     continue;
                 }
-                Change::Update { variable, arithmetic, amount, span } => {
+                Change::Update {
+                    variable,
+                    arithmetic,
+                    amount,
+                    span,
+                } => {
                     let (old, amount) = (next[variable + 1], amount.value(next)?);
                     // What is clamped has no use for the digits past 64 bits, so it never fails, whatever the old value is.
                     let clamped = self.variables[*variable].clamp && *arithmetic == Arithmetic::Add;
-                    let value = if clamped { Ok(old.saturating_add(amount)) } else { combine(*arithmetic, old, amount) };
-                    (*variable, value.map_err(|reason| Box::new(Fault { reason, span: span.clone() }))?, span)
+                    let value = if clamped {
+                        Ok(old.saturating_add(amount))
+                    } else {
+                        combine(*arithmetic, old, amount)
+                    };
+                    (
+                        *variable,
+                        value.map_err(|reason| {
+                            Box::new(Fault {
+                                reason,
+                                span: span.clone(),
+                            })
+                        })?,
+                        span,
+                    )
                 }
-                Change::Set { variable, value, span } => (*variable, value.value(next)?, span),
+                Change::Set {
+                    variable,
+                    value,
+                    span,
+                } => (*variable, value.value(next)?, span),
             };
 
             let declared = &self.variables[variable];
-            let value = if declared.clamp { value.clamp(declared.min, declared.max) } else { value };
+            let value = if declared.clamp {
+                value.clamp(declared.min, declared.max)
+            } else {
+                value
+            };
             if value < declared.min || value > declared.max {
-                return Err(Box::new(Fault { reason: Reason::Range(variable, value), span: span.clone() }));
+                return Err(Box::new(Fault {
+                    reason: Reason::Range(variable, value),
+                    span: span.clone(),
+                }));
             }
 
             next[variable + 1] = value;
@@ -431,7 +515,10 @@ impl Model {
     // The one ending whose condition holds, or else the fallback ending; two that hold are a fault at the second.
     pub fn ending(&self, state: &State) -> Result<Option<usize>, Box<Fault>> {
         let (ending, faults) = self.ending_and_faults(state);
-        faults.into_iter().next().map_or(Ok(ending), |fault| Err(Box::new(fault)))
+        faults
+            .into_iter()
+            .next()
+            .map_or(Ok(ending), |fault| Err(Box::new(fault)))
     }
 
     // The same, with every fault: each condition that fails, and each pair of endings that match together.
@@ -439,7 +526,12 @@ impl Model {
     pub fn ending_and_faults(&self, state: &State) -> (Option<usize>, Vec<Fault>) {
         let (mut matched, mut faults) = (Vec::new(), Vec::new());
         let mut memo = Memo::default();
-        for (i, ending) in self.endings.iter().enumerate().filter(|(_, ending)| !ending.fallback) {
+        for (i, ending) in self
+            .endings
+            .iter()
+            .enumerate()
+            .filter(|(_, ending)| !ending.fallback)
+        {
             match ending.condition.holds_in(state, &mut memo) {
                 Ok(true) => matched.push(i),
                 Ok(false) => {}
@@ -448,14 +540,23 @@ impl Model {
         }
 
         for (at, &second) in matched.iter().enumerate() {
-            faults.extend(matched[..at].iter().map(|&first| Fault { reason: Reason::Endings(first, second), span: self.endings[second].span.clone() }));
+            faults.extend(matched[..at].iter().map(|&first| Fault {
+                reason: Reason::Endings(first, second),
+                span: self.endings[second].span.clone(),
+            }));
         }
 
         if !faults.is_empty() {
             return (None, faults);
         }
 
-        (matched.first().copied().or_else(|| self.endings.iter().position(|ending| ending.fallback)), faults)
+        (
+            matched
+                .first()
+                .copied()
+                .or_else(|| self.endings.iter().position(|ending| ending.fallback)),
+            faults,
+        )
     }
 
     pub fn rule_label(&self, rule: usize) -> String {
@@ -470,7 +571,11 @@ impl Model {
                 continue;
             }
 
-            out += &format!(", {} = {}", variable.name, self.format(variable.kind, *value));
+            out += &format!(
+                ", {} = {}",
+                variable.name,
+                self.format(variable.kind, *value)
+            );
         }
 
         out
@@ -478,40 +583,80 @@ impl Model {
 
     // The stage and what differs from the start values, for a report.
     pub fn describe_changed(&self, state: &State) -> String {
-        let (changed, all) = self.differing(state, &self.checkpoints[0].state, |now, _| format!(" = {now}"));
-        let rest = if all { "" } else { " (the rest as at the start)" };
-        format!("stage `{}`{changed}{rest}", self.stages[state[0] as usize].name)
+        let (changed, all) = self.differing(state, &self.checkpoints[0].state, |now, _| {
+            format!(" = {now}")
+        });
+        let rest = if all {
+            ""
+        } else {
+            " (the rest as at the start)"
+        };
+        format!(
+            "stage `{}`{changed}{rest}",
+            self.stages[state[0] as usize].name
+        )
     }
 
     // What a choice did to the state it was made in.
     pub fn describe_step(&self, before: &State, after: &State) -> String {
         let stages = [before, after].map(|state| &self.stages[state[0] as usize].name);
-        let stage = if stages[0] == stages[1] { format!("stage `{}`", stages[1]) } else { format!("stage `{}` -> `{}`", stages[0], stages[1]) };
-        stage + &self.differing(after, before, |now, before| format!(": {before} -> {now}")).0
+        let stage = if stages[0] == stages[1] {
+            format!("stage `{}`", stages[1])
+        } else {
+            format!("stage `{}` -> `{}`", stages[0], stages[1])
+        };
+        stage
+            + &self
+                .differing(after, before, |now, before| format!(": {before} -> {now}"))
+                .0
     }
 
     // The shown variables that differ, and whether all of them do.
     // Instances of one index that `text` shows alike are put together: `gone[{dogmeat, fawkes}] = true`.
-    fn differing(&self, state: &State, from: &State, text: impl Fn(&str, &str) -> String) -> (String, bool) {
+    fn differing(
+        &self,
+        state: &State,
+        from: &State,
+        text: impl Fn(&str, &str) -> String,
+    ) -> (String, bool) {
         let mut groups: Vec<(&Variable, Vec<&str>, String)> = Vec::new();
         let mut all = true;
-        for (i, variable) in self.variables.iter().enumerate().filter(|(_, variable)| !variable.hidden) {
+        for (i, variable) in self
+            .variables
+            .iter()
+            .enumerate()
+            .filter(|(_, variable)| !variable.hidden)
+        {
             let (now, before) = (state[i + 1], from[i + 1]);
             if now == before {
                 all = false;
                 continue;
             }
 
-            let shown = text(&self.format(variable.kind, now), &self.format(variable.kind, before));
-            let index = variable.name.split_once('[').map(|(_, index)| index.trim_end_matches(']')).filter(|index| !index.contains(','));
-            let alike = groups.iter_mut().rev().take_while(|(first, ..)| first.declaration == variable.declaration).find(|(_, _, text)| *text == shown);
+            let shown = text(
+                &self.format(variable.kind, now),
+                &self.format(variable.kind, before),
+            );
+            let index = variable
+                .name
+                .split_once('[')
+                .map(|(_, index)| index.trim_end_matches(']'))
+                .filter(|index| !index.contains(','));
+            let alike = groups
+                .iter_mut()
+                .rev()
+                .take_while(|(first, ..)| first.declaration == variable.declaration)
+                .find(|(_, _, text)| *text == shown);
             match (index, alike) {
                 (Some(index), Some((_, indices, _))) => indices.push(index),
                 _ => groups.push((variable, index.into_iter().collect(), shown)),
             }
         }
 
-        let one = |(variable, indices, shown): &(&Variable, Vec<&str>, String)| match (indices.len(), variable.name.split_once('[')) {
+        let one = |(variable, indices, shown): &(&Variable, Vec<&str>, String)| match (
+            indices.len(),
+            variable.name.split_once('['),
+        ) {
             (2.., Some((name, _))) => format!(", {name}[{{{}}}]{shown}", indices.join(", ")),
             _ => format!(", {}{shown}", variable.name),
         };

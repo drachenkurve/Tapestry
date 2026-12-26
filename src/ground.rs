@@ -7,12 +7,17 @@ use crate::diagnostic::Diagnostic;
 use crate::index::Index;
 use crate::lexer::{INT, INT_NOTE};
 use crate::load::Loaded;
-use crate::model::{Assert, Change, Check, Checkpoint, Code, Ending, Fired, Links, Pick, Claim, Model, Op, Part, Places, Reason, Rule, Schema, Stage, State, ValueKind, Variable, bound, combine, run};
+use crate::model::{
+    Assert, Change, Check, Checkpoint, Claim, Code, Ending, Fired, Links, Model, Op, Part, Pick,
+    Places, Reason, Rule, Schema, Stage, State, ValueKind, Variable, bound, combine, run,
+};
 use crate::names::{Names, Space, SymbolKind, duplicate};
 use crate::propagate::{Functions, propagate, prune};
 use crate::syntax::{
-    Arithmetic, Bounded, Brackets, ConstDeclaration, Entry, ExpressionKind, Fold, FunctionDeclaration, Item, ItemKind, Name, Operator, Parameter, Path, Piece, Reference, Rule as WrittenRule, Span,
-    Statement, Tree, TypeName, VariableDeclaration, VariableKind, values_of,
+    Arithmetic, Bounded, Brackets, ConstDeclaration, Entry, ExpressionKind, Fold,
+    FunctionDeclaration, Item, ItemKind, Name, Operator, Parameter, Path, Piece, Reference,
+    Rule as WrittenRule, Span, Statement, Tree, TypeName, VariableDeclaration, VariableKind,
+    values_of,
 };
 
 mod compile;
@@ -145,7 +150,10 @@ impl Found<'_> {
             Found::Bool(_) => ValueKind::Bool,
             Found::Value(_, kind) => *kind,
             Found::Definition(.., kind) => *kind,
-            Found::Kept(_, kind) | Found::Indexed(_, _, kind, ..) | Found::Tabled(_, kind, ..) | Found::Call(.., kind) => *kind,
+            Found::Kept(_, kind)
+            | Found::Indexed(_, _, kind, ..)
+            | Found::Tabled(_, kind, ..)
+            | Found::Call(.., kind) => *kind,
         }
     }
 }
@@ -326,7 +334,12 @@ struct Grounder<'a> {
 // None for a file without `start`: its names and types are checked, but there is no story to search.
 // `room` is about how many bytes the story may take.
 // Once `stop` is set the rest is skipped, and what comes back means nothing.
-pub fn ground(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Result<Option<Model>, Vec<Diagnostic>> {
+pub fn ground(
+    loaded: &Loaded,
+    index: &Index,
+    room: usize,
+    stop: &AtomicBool,
+) -> Result<Option<Model>, Vec<Diagnostic>> {
     // A rule or function with parameters is grounded once per instance, so one mistake can be found many times.
     build(loaded, index, room, stop).map_err(|mut errors| {
         let mut seen = HashSet::new();
@@ -335,7 +348,12 @@ pub fn ground(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) ->
     })
 }
 
-fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Result<Option<Model>, Vec<Diagnostic>> {
+fn build(
+    loaded: &Loaded,
+    index: &Index,
+    room: usize,
+    stop: &AtomicBool,
+) -> Result<Option<Model>, Vec<Diagnostic>> {
     let names = &index.names;
     let mut g = Grounder {
         tree: &loaded.tree,
@@ -414,7 +432,12 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
             && let Some(symbol) = names.declared(name)
         {
             g.stage_index.insert(symbol, g.stages.len());
-            g.stages.push(Stage { name: names.label(symbol), span: name.span.clone(), rules: Vec::new(), fallback: Vec::new() });
+            g.stages.push(Stage {
+                name: names.label(symbol),
+                span: name.span.clone(),
+                rules: Vec::new(),
+                fallback: Vec::new(),
+            });
         }
     }
 
@@ -426,16 +449,36 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
 
     // Every function the rest can call, callees first.
     g.declaring = false;
-    let definitions: Vec<usize> = loaded.items().filter_map(|item| Definition::of(&item.kind)).filter_map(|definition| names.declared(definition.name())).collect();
+    let definitions: Vec<usize> = loaded
+        .items()
+        .filter_map(|item| Definition::of(&item.kind))
+        .filter_map(|definition| names.declared(definition.name()))
+        .collect();
     g.compile_definitions(definitions);
 
     let mut start = None;
-    for (module, item) in loaded.modules.iter().enumerate().flat_map(|(i, module)| module.items.iter().map(move |item| (i, item))) {
+    for (module, item) in loaded
+        .modules
+        .iter()
+        .enumerate()
+        .flat_map(|(i, module)| module.items.iter().map(move |item| (i, item)))
+    {
         if let ItemKind::Start(path) = &item.kind {
             if module != 0 {
-                g.errors.push(Diagnostic::error("`start` is only allowed in the file that is checked", path.span(), "in a used file").note("move it to the file that uses this one"));
+                g.errors.push(
+                    Diagnostic::error(
+                        "`start` is only allowed in the file that is checked",
+                        path.span(),
+                        "in a used file",
+                    )
+                    .note("move it to the file that uses this one"),
+                );
             } else if start.is_some() {
-                g.errors.push(Diagnostic::error("`start` is declared twice", path.span(), "second `start`"));
+                g.errors.push(Diagnostic::error(
+                    "`start` is declared twice",
+                    path.span(),
+                    "second `start`",
+                ));
             } else {
                 start = Some(g.stage(path));
             }
@@ -453,7 +496,11 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
         {
             g.at = name.span.clone();
             let checks = g.checks(*claim, &mut assertions);
-            assertions.asserts.push(Assert { name: names.label(symbol), span: name.span.clone(), checks });
+            assertions.asserts.push(Assert {
+                name: names.label(symbol),
+                span: name.span.clone(),
+                checks,
+            });
         }
     }
 
@@ -488,7 +535,16 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
 
     let mut state: State = vec![start as i64];
     state.extend(g.variables.iter().map(|v| v.initial));
-    let enums = g.enumerations.iter().map(|e| e.constants.iter().map(|&c| g.constants[c].name.clone()).collect()).collect();
+    let enums = g
+        .enumerations
+        .iter()
+        .map(|e| {
+            e.constants
+                .iter()
+                .map(|&c| g.constants[c].name.clone())
+                .collect()
+        })
+        .collect();
     let mut model = Model {
         enums,
         variables: g.variables,
@@ -502,7 +558,11 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
         claims: g.claims.items,
         nested: g.nested.items,
         picks: g.picks,
-        checkpoints: vec![Checkpoint { name: "start".to_string(), state: state.clone(), printed: Vec::new() }],
+        checkpoints: vec![Checkpoint {
+            name: "start".to_string(),
+            state: state.clone(),
+            printed: Vec::new(),
+        }],
     };
 
     // A checkpoint starts from the `start` state and applies its effects once.
@@ -510,7 +570,11 @@ fn build(loaded: &Loaded, index: &Index, room: usize, stop: &AtomicBool) -> Resu
     for (name, changes) in checkpoint_changes {
         let mut next = state.clone();
         match model.apply_into(&changes, &mut next, &mut |_, _, _| Ok(())) {
-            Ok(()) => model.checkpoints.push(Checkpoint { name, state: next, printed: model.printed(&changes, &state) }),
+            Ok(()) => model.checkpoints.push(Checkpoint {
+                name,
+                state: next,
+                printed: model.printed(&changes, &state),
+            }),
             Err(fault) => errors.push(fault.diagnostic(Some(&model))),
         }
     }
@@ -531,7 +595,10 @@ struct Interned<T> {
 
 impl<T> Default for Interned<T> {
     fn default() -> Self {
-        Interned { items: Vec::new(), places: HashMap::new() }
+        Interned {
+            items: Vec::new(),
+            places: HashMap::new(),
+        }
     }
 }
 

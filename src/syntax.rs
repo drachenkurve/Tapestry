@@ -180,8 +180,19 @@ pub enum ExpressionKind {
 
 impl Tree {
     // The stage that `stage == <name>` or `stage != <name>` names, on either side; an error if it compares `stage` with anything else.
-    pub fn stage_test(&self, operator: Operator, left: usize, right: usize) -> Option<Result<&Path, ()>> {
-        let name = |side: usize| if let ExpressionKind::Name(reference) = &self.expressions[side].kind { Some(reference) } else { None };
+    pub fn stage_test(
+        &self,
+        operator: Operator,
+        left: usize,
+        right: usize,
+    ) -> Option<Result<&Path, ()>> {
+        let name = |side: usize| {
+            if let ExpressionKind::Name(reference) = &self.expressions[side].kind {
+                Some(reference)
+            } else {
+                None
+            }
+        };
         let is_stage = |side: usize| name(side).is_some_and(Reference::is_stage);
         let other = match (is_stage(left), is_stage(right)) {
             (false, false) => return None,
@@ -190,7 +201,11 @@ impl Tree {
         };
 
         Some(match (name(other), operator) {
-            (Some(name), Operator::Equal | Operator::NotEqual) if name.brackets == Brackets::None && !name.is_stage() => Ok(&name.path),
+            (Some(name), Operator::Equal | Operator::NotEqual)
+                if name.brackets == Brackets::None && !name.is_stage() =>
+            {
+                Ok(&name.path)
+            }
             _ => Err(()),
         })
     }
@@ -254,7 +269,8 @@ pub struct Entry {
 // Every value of a declaration: the one it has, or those of its entries.
 pub fn values_of(one: usize, entries: &[Entry]) -> impl Iterator<Item = usize> {
     let one = entries.is_empty().then_some(one);
-    one.into_iter().chain(entries.iter().map(|entry| entry.value))
+    one.into_iter()
+        .chain(entries.iter().map(|entry| entry.value))
 }
 
 // `bool 떠남[동료] = false;`, `clamp int[0, 30] 캡 = 5;` or `동료 동행 = 도그미트;`.

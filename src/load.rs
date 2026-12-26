@@ -3,8 +3,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::diagnostic::{Diagnostic, SourceMap};
-use crate::syntax::{self, BUILT_IN, Item, ItemKind, Span, Tree};
 use crate::parse;
+use crate::syntax::{self, BUILT_IN, Item, ItemKind, Span, Tree};
 
 // One file: its name is the name of the module.
 pub struct Module {
@@ -35,7 +35,9 @@ pub struct Loaded {
 impl Loaded {
     // The items of used modules come before those of the module that uses them.
     pub fn items(&self) -> impl Iterator<Item = &Item> {
-        self.order.iter().flat_map(|&module| &self.modules[module].items)
+        self.order
+            .iter()
+            .flat_map(|&module| &self.modules[module].items)
     }
 }
 
@@ -67,13 +69,21 @@ pub fn without_mark(text: &str) -> &str {
 // Reads a root file and every file it uses, directly or through another; files may use each other.
 // Only a root file that is not there is an error at once.
 pub fn load(root: &Path, map: &mut SourceMap, files: &dyn Files) -> Result<Loaded, Diagnostic> {
-    let mut loaded = Loaded { modules: Vec::new(), order: Vec::new(), tree: Tree::default(), keywords: Vec::new(), errors: Vec::new(), unread: false };
+    let mut loaded = Loaded {
+        modules: Vec::new(),
+        order: Vec::new(),
+        tree: Tree::default(),
+        keywords: Vec::new(),
+        errors: Vec::new(),
+        unread: false,
+    };
     let mut known: HashMap<PathBuf, usize> = HashMap::new();
     // Each module with each one it uses, once however many times it is imported.
     let mut used_by: HashSet<(usize, usize)> = HashSet::new();
     // The files on the way from the root, each with the `import` declarations that are left.
     let mut open: Vec<(usize, std::vec::IntoIter<(syntax::Path, PathBuf)>)> = Vec::new();
-    let mut next: Option<(PathBuf, Option<(usize, syntax::Path)>)> = Some((root.to_path_buf(), None));
+    let mut next: Option<(PathBuf, Option<(usize, syntax::Path)>)> =
+        Some((root.to_path_buf(), None));
     let folder = folder_of(root);
     loop {
         if let Some((path, by)) = next.take() {
@@ -84,7 +94,11 @@ pub fn load(root: &Path, map: &mut SourceMap, files: &dyn Files) -> Result<Loade
             if let Some((user, import)) = by {
                 span = import.span();
                 if user == module {
-                    loaded.errors.push(Diagnostic::error(format!("`{}` uses itself", import.name.text), span, "here"));
+                    loaded.errors.push(Diagnostic::error(
+                        format!("`{}` uses itself", import.name.text),
+                        span,
+                        "here",
+                    ));
                     continue;
                 }
 
@@ -96,15 +110,26 @@ pub fn load(root: &Path, map: &mut SourceMap, files: &dyn Files) -> Result<Loade
                 match files.read(&path) {
                     Ok(raw) => Some(raw),
                     Err(error) => {
-                        let unread = Diagnostic::error(format!("cannot read `{}`: {error}", path.display()), span, "here");
+                        let unread = Diagnostic::error(
+                            format!("cannot read `{}`: {error}", path.display()),
+                            span,
+                            "here",
+                        );
                         // Only an `import` has a place in a file.
                         if uses.is_none() {
                             return Err(unread);
                         }
 
-                        let start = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+                        let start = if folder.as_os_str().is_empty() {
+                            Path::new(".")
+                        } else {
+                            folder
+                        };
                         loaded.unread = true;
-                        loaded.errors.push(unread.note(format!("an `import` starts at the folder of the file that is checked, `{}`", start.display())));
+                        loaded.errors.push(unread.note(format!(
+                            "an `import` starts at the folder of the file that is checked, `{}`",
+                            start.display()
+                        )));
                         continue;
                     }
                 }
@@ -112,7 +137,15 @@ pub fn load(root: &Path, map: &mut SourceMap, files: &dyn Files) -> Result<Loade
                 None
             };
 
-            let dotted = uses.as_ref().map(|(_, import)| import.around.iter().chain([&import.name]).map(|name| name.text.as_str()).collect::<Vec<_>>().join("."));
+            let dotted = uses.as_ref().map(|(_, import)| {
+                import
+                    .around
+                    .iter()
+                    .chain([&import.name])
+                    .map(|name| name.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(".")
+            });
             if let Some((user, import)) = uses
                 && used_by.insert((user, module))
             {
@@ -123,16 +156,42 @@ pub fn load(root: &Path, map: &mut SourceMap, files: &dyn Files) -> Result<Loade
                 known.insert(canonical, module);
                 let text = without_mark(&raw).to_string();
                 let base = map.add(&path, text.clone());
-                let parse::Parsed { items, keywords, errors } = parse::parse(&text, base, &mut loaded.tree);
+                let parse::Parsed {
+                    items,
+                    keywords,
+                    errors,
+                } = parse::parse(&text, base, &mut loaded.tree);
                 loaded.keywords.extend(keywords);
                 loaded.errors.extend(errors);
-                let (built_in, own): (Vec<&syntax::Path>, Vec<&syntax::Path>) = imports(&items).partition(|import| BUILT_IN.contains(&import.name.text.as_str()));
-                let named = |import: &&syntax::Path| Diagnostic::error(format!("`{}` is a built-in module, so no file can have its name", import.name.text), import.span(), "rename the file");
+                let (built_in, own): (Vec<&syntax::Path>, Vec<&syntax::Path>) = imports(&items)
+                    .partition(|import| BUILT_IN.contains(&import.name.text.as_str()));
+                let named = |import: &&syntax::Path| {
+                    Diagnostic::error(
+                        format!(
+                            "`{}` is a built-in module, so no file can have its name",
+                            import.name.text
+                        ),
+                        import.span(),
+                        "rename the file",
+                    )
+                };
                 loaded.errors.extend(built_in.iter().map(named));
-                let used: Vec<(syntax::Path, PathBuf)> = own.into_iter().map(|import| (import.clone(), folder.join(file_of(import)))).collect();
-                let name = path.file_stem().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
+                let used: Vec<(syntax::Path, PathBuf)> = own
+                    .into_iter()
+                    .map(|import| (import.clone(), folder.join(file_of(import))))
+                    .collect();
+                let name = path
+                    .file_stem()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 let path = dotted.unwrap_or_else(|| name.clone());
-                loaded.modules.push(Module { name, path, base, items, uses: Vec::new() });
+                loaded.modules.push(Module {
+                    name,
+                    path,
+                    base,
+                    items,
+                    uses: Vec::new(),
+                });
                 open.push((module, used.into_iter()));
             }
         }
@@ -153,7 +212,16 @@ pub fn load(root: &Path, map: &mut SourceMap, files: &dyn Files) -> Result<Loade
 
 // The files it uses, so without the built-in `import math;` and `import fold;`.
 fn imports(items: &[Item]) -> impl Iterator<Item = &syntax::Path> {
-    items.iter().filter_map(|item| if let ItemKind::Import(path) = &item.kind { Some(path) } else { None }).filter(|path| !path.alone().is_some_and(|name| BUILT_IN.contains(&name)))
+    items
+        .iter()
+        .filter_map(|item| {
+            if let ItemKind::Import(path) = &item.kind {
+                Some(path)
+            } else {
+                None
+            }
+        })
+        .filter(|path| !path.alone().is_some_and(|name| BUILT_IN.contains(&name)))
 }
 
 // Every path in a story starts here, whichever file it is written in.
@@ -179,5 +247,10 @@ pub struct Outline {
 
 pub fn outline(text: &str) -> Outline {
     let items = parse::parse(without_mark(text), 0, &mut Tree::default()).items;
-    Outline { uses: imports(&items).map(file_of).collect(), starts: items.iter().any(|item| matches!(item.kind, ItemKind::Start(_))) }
+    Outline {
+        uses: imports(&items).map(file_of).collect(),
+        starts: items
+            .iter()
+            .any(|item| matches!(item.kind, ItemKind::Start(_))),
+    }
 }

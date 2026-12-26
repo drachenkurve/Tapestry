@@ -20,7 +20,9 @@ pub fn available() -> usize {
 pub fn available() -> usize {
     let read = || {
         let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let line = text.lines().find_map(|line| line.strip_prefix("MemAvailable:"))?;
+        let line = text
+            .lines()
+            .find_map(|line| line.strip_prefix("MemAvailable:"))?;
         line.split_whitespace().next()?.parse::<usize>().ok()
     };
 
@@ -52,5 +54,8 @@ pub fn peak() -> Option<usize> {
 
 // Bytes as megabytes for a report, or `unknown`.
 pub fn megabytes(bytes: Option<usize>) -> String {
-    bytes.map_or_else(|| "unknown".to_string(), |bytes| format!("{:.1} MB", bytes as f64 / (1 << 20) as f64))
+    bytes.map_or_else(
+        || "unknown".to_string(),
+        |bytes| format!("{:.1} MB", bytes as f64 / (1 << 20) as f64),
+    )
 }

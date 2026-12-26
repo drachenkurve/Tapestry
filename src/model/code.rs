@@ -46,7 +46,16 @@ pub enum Op {
 impl Op {
     // Whether the step looks at the state, at a kept value or into a function, so the steps around it are not one constant.
     pub fn looks(&self) -> bool {
-        matches!(self, Op::Add(..) | Op::TestVariable(..) | Op::Claim(_) | Op::Stage(..) | Op::Load(..) | Op::Index(..) | Op::Call(..))
+        matches!(
+            self,
+            Op::Add(..)
+                | Op::TestVariable(..)
+                | Op::Claim(_)
+                | Op::Stage(..)
+                | Op::Load(..)
+                | Op::Index(..)
+                | Op::Call(..)
+        )
     }
 }
 
@@ -75,7 +84,11 @@ pub struct Fault {
 impl Fault {
     // Where it is reported once: its place, and for two endings that match, also the first of them.
     pub fn place(&self) -> (usize, usize) {
-        let other = if let Reason::Endings(first, _) = self.reason { first + 1 } else { 0 };
+        let other = if let Reason::Endings(first, _) = self.reason {
+            first + 1
+        } else {
+            0
+        };
         (self.span.start, other)
     }
 }
@@ -99,17 +112,47 @@ impl Fault {
         let (message, label) = match (self.reason, model) {
             (Reason::Range(variable, value), Some(model)) => {
                 let Variable { name, min, max, .. } = &model.variables[variable];
-                (format!("`{name}` goes out of range [{min}, {max}]"), format!("would become {value}"))
+                (
+                    format!("`{name}` goes out of range [{min}, {max}]"),
+                    format!("would become {value}"),
+                )
             }
-            (Reason::Range(..), None) => ("a variable goes out of range".to_string(), "here".to_string()),
-            (Reason::DivisionByZero, _) => ("division by zero".to_string(), "divides by 0".to_string()),
-            (Reason::Overflow, _) => ("number does not fit in 64 bits".to_string(), "too large".to_string()),
-            (Reason::Endings(first, second), Some(model)) => (format!("endings `{}` and `{}` both match", model.endings[first].name, model.endings[second].name), "matches as well".to_string()),
-            (Reason::Endings(..), None) => ("two endings match".to_string(), "matches as well".to_string()),
-            (Reason::Claim(_), _) => ("a claim inside cannot be worked out".to_string(), "here".to_string()),
+            (Reason::Range(..), None) => (
+                "a variable goes out of range".to_string(),
+                "here".to_string(),
+            ),
+            (Reason::DivisionByZero, _) => {
+                ("division by zero".to_string(), "divides by 0".to_string())
+            }
+            (Reason::Overflow, _) => (
+                "number does not fit in 64 bits".to_string(),
+                "too large".to_string(),
+            ),
+            (Reason::Endings(first, second), Some(model)) => (
+                format!(
+                    "endings `{}` and `{}` both match",
+                    model.endings[first].name, model.endings[second].name
+                ),
+                "matches as well".to_string(),
+            ),
+            (Reason::Endings(..), None) => (
+                "two endings match".to_string(),
+                "matches as well".to_string(),
+            ),
+            (Reason::Claim(_), _) => (
+                "a claim inside cannot be worked out".to_string(),
+                "here".to_string(),
+            ),
             (Reason::EmptyRange(bounded), _) => {
-                let name = if bounded == Bounded::Clamp { "clamp" } else { "wrap" };
-                (format!("`math.{name}` has its low bound above its high bound"), "no value fits".to_string())
+                let name = if bounded == Bounded::Clamp {
+                    "clamp"
+                } else {
+                    "wrap"
+                };
+                (
+                    format!("`math.{name}` has its low bound above its high bound"),
+                    "no value fits".to_string(),
+                )
             }
         };
         Diagnostic::error(message, self.span.clone(), label)
@@ -122,21 +165,44 @@ pub fn combine(arithmetic: Arithmetic, a: i64, b: i64) -> Result<i64, Reason> {
         Arithmetic::Add => a.checked_add(b),
         Arithmetic::Subtract => a.checked_sub(b),
         Arithmetic::Multiply => a.checked_mul(b),
-        Arithmetic::Divide | Arithmetic::Remainder | Arithmetic::DivideUp | Arithmetic::DivideDown | Arithmetic::DivideNearest if b == 0 => return Err(Reason::DivisionByZero),
+        Arithmetic::Divide
+        | Arithmetic::Remainder
+        | Arithmetic::DivideUp
+        | Arithmetic::DivideDown
+        | Arithmetic::DivideNearest
+            if b == 0 =>
+        {
+            return Err(Reason::DivisionByZero);
+        }
         Arithmetic::Divide => a.checked_div(b),
         Arithmetic::Remainder => Some(a.wrapping_rem(b)),
         Arithmetic::Min => Some(a.min(b)),
         Arithmetic::Max => Some(a.max(b)),
-        Arithmetic::DivideUp | Arithmetic::DivideDown | Arithmetic::DivideNearest => a.checked_div(b).map(|quotient| {
-            let (rest, same_signs) = (a.wrapping_rem(b), (a < 0) == (b < 0));
-            let away = if same_signs { 1 } else { -1 };
-            let step = match arithmetic {
-                Arithmetic::DivideUp => rest != 0 && same_signs,
-                Arithmetic::DivideDown => rest != 0 && !same_signs,
-                _ => 2 * i128::from(rest).abs() >= i128::from(b).abs(),
-            };
-            if step { if arithmetic == Arithmetic::DivideDown { quotient - 1 } else { quotient + if arithmetic == Arithmetic::DivideUp { 1 } else { away } } } else { quotient }
-        }),
+        Arithmetic::DivideUp | Arithmetic::DivideDown | Arithmetic::DivideNearest => {
+            a.checked_div(b).map(|quotient| {
+                let (rest, same_signs) = (a.wrapping_rem(b), (a < 0) == (b < 0));
+                let away = if same_signs { 1 } else { -1 };
+                let step = match arithmetic {
+                    Arithmetic::DivideUp => rest != 0 && same_signs,
+                    Arithmetic::DivideDown => rest != 0 && !same_signs,
+                    _ => 2 * i128::from(rest).abs() >= i128::from(b).abs(),
+                };
+                if step {
+                    if arithmetic == Arithmetic::DivideDown {
+                        quotient - 1
+                    } else {
+                        quotient
+                            + if arithmetic == Arithmetic::DivideUp {
+                                1
+                            } else {
+                                away
+                            }
+                    }
+                } else {
+                    quotient
+                }
+            })
+        }
         Arithmetic::Abs => a.checked_abs(),
     };
     number.ok_or(Reason::Overflow)
@@ -150,7 +216,11 @@ pub fn bound(bounded: Bounded, value: i64, low: i64, high: i64) -> Result<i64, R
     Ok(match bounded {
         Bounded::Clamp => value.clamp(low, high),
         // The ring has `high - low + 1` numbers, which may not fit in 64 bits on the way.
-        Bounded::Wrap => (i128::from(low) + (i128::from(value) - i128::from(low)).rem_euclid(i128::from(high) - i128::from(low) + 1)) as i64,
+        Bounded::Wrap => {
+            (i128::from(low)
+                + (i128::from(value) - i128::from(low))
+                    .rem_euclid(i128::from(high) - i128::from(low) + 1)) as i64
+        }
     })
 }
 
@@ -174,9 +244,17 @@ impl PartialEq for Code {
         self.steps == other.steps
             && self.places == other.places
             && self.tables.len() == other.tables.len()
-            && self.tables.iter().zip(&other.tables).all(|(a, b)| Arc::ptr_eq(a, b))
+            && self
+                .tables
+                .iter()
+                .zip(&other.tables)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
             && self.calls.len() == other.calls.len()
-            && self.calls.iter().zip(&other.calls).all(|(a, b)| Arc::ptr_eq(a, b))
+            && self
+                .calls
+                .iter()
+                .zip(&other.calls)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
     }
 }
 
@@ -186,14 +264,23 @@ impl std::hash::Hash for Code {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.steps.hash(state);
         self.places.hash(state);
-        self.tables.iter().for_each(|table| Arc::as_ptr(table).cast::<i64>().hash(state));
-        self.calls.iter().for_each(|callee| Arc::as_ptr(callee).hash(state));
+        self.tables
+            .iter()
+            .for_each(|table| Arc::as_ptr(table).cast::<i64>().hash(state));
+        self.calls
+            .iter()
+            .for_each(|callee| Arc::as_ptr(callee).hash(state));
     }
 }
 
 impl std::fmt::Debug for Code {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Code").field("steps", &self.steps).field("places", &self.places).field("calls", &self.calls.len()).field("tables", &self.tables).finish()
+        f.debug_struct("Code")
+            .field("steps", &self.steps)
+            .field("places", &self.places)
+            .field("calls", &self.calls.len())
+            .field("tables", &self.tables)
+            .finish()
     }
 }
 
@@ -255,7 +342,10 @@ impl Running for i128 {
     }
 
     fn plus(self, times: i64, value: Self) -> Result<Self, Reason> {
-        i128::from(times).checked_mul(value).and_then(|more| self.checked_add(more)).ok_or(Reason::Overflow)
+        i128::from(times)
+            .checked_mul(value)
+            .and_then(|more| self.checked_add(more))
+            .ok_or(Reason::Overflow)
     }
 
     fn combine(arithmetic: Arithmetic, a: Self, b: Self) -> Result<Self, Reason> {
@@ -317,7 +407,10 @@ pub struct Links<'c> {
 
 impl Code {
     pub fn links(&self) -> Links<'_> {
-        Links { calls: &self.calls, tables: &self.tables }
+        Links {
+            calls: &self.calls,
+            tables: &self.tables,
+        }
     }
 }
 
@@ -353,7 +446,10 @@ pub(super) struct Calling<'c, N> {
 
 impl<N> Default for Calling<'_, N> {
     fn default() -> Self {
-        Calling { below: Vec::new(), given_before: HashMap::default() }
+        Calling {
+            below: Vec::new(),
+            given_before: HashMap::default(),
+        }
     }
 }
 
@@ -373,17 +469,42 @@ pub(super) struct Frame<'c, N> {
 // Works out the steps from one on, with `i64` where no overflow is possible and `i128` where one is.
 // Steps that call no function go without anything for calls, which most steps are once small functions are written in.
 #[inline]
-pub fn run<N: Running>(steps: &[Op], links: Links, from: usize, state: &[i64]) -> Result<(i64, bool), (Reason, Failed)> {
+pub fn run<N: Running>(
+    steps: &[Op],
+    links: Links,
+    from: usize,
+    state: &[i64],
+) -> Result<(i64, bool), (Reason, Failed)> {
     run_with::<N>(steps, links, from, state, None)
 }
 
 // The same, with what calls gave before on this state, if that is kept.
 #[inline]
-pub fn run_with<N: Running>(steps: &[Op], links: Links, from: usize, state: &[i64], given_before: Option<&mut GivenBefore<N>>) -> Result<(i64, bool), (Reason, Failed)> {
-    let worked = if links.calls.is_empty() { run_in::<N, false>(steps, links, from, state, given_before) } else { run_in::<N, true>(steps, links, from, state, given_before) };
+pub fn run_with<N: Running>(
+    steps: &[Op],
+    links: Links,
+    from: usize,
+    state: &[i64],
+    given_before: Option<&mut GivenBefore<N>>,
+) -> Result<(i64, bool), (Reason, Failed)> {
+    let worked = if links.calls.is_empty() {
+        run_in::<N, false>(steps, links, from, state, given_before)
+    } else {
+        run_in::<N, true>(steps, links, from, state, given_before)
+    };
     // Inside a function its own places tell where it failed.
     worked.map_err(|(reason, at, places)| match places {
-        Some(places) => (reason, Failed::Inside(places.steps.iter().find(|(step, _)| *step == at).map_or(&places.whole, |(_, span)| span).clone())),
+        Some(places) => (
+            reason,
+            Failed::Inside(
+                places
+                    .steps
+                    .iter()
+                    .find(|(step, _)| *step == at)
+                    .map_or(&places.whole, |(_, span)| span)
+                    .clone(),
+            ),
+        ),
         None => (reason, Failed::Step(at)),
     })
 }
@@ -392,7 +513,13 @@ pub fn run_with<N: Running>(steps: &[Op], links: Links, from: usize, state: &[i6
 pub(super) type Stopped<'c> = (Reason, usize, Option<&'c Places>);
 
 // A call goes on in the steps of the function, on a stack of frames, so a long chain of calls takes no more stack.
-pub(super) fn run_in<'c, N: Running, const CALLS: bool>(steps: &'c [Op], links: Links<'c>, from: usize, state: &[i64], mut given_before: Option<&mut GivenBefore<N>>) -> Result<(i64, bool), Stopped<'c>> {
+pub(super) fn run_in<'c, N: Running, const CALLS: bool>(
+    steps: &'c [Op],
+    links: Links<'c>,
+    from: usize,
+    state: &[i64],
+    mut given_before: Option<&mut GivenBefore<N>>,
+) -> Result<(i64, bool), Stopped<'c>> {
     let (mut steps, mut links, mut places): (&[Op], Links, Option<&Places>) = (steps, links, None);
     let (mut number, mut answer, mut at) = (N::default(), true, from);
     let mut saved: Saved<N> = Saved::default();
@@ -416,10 +543,24 @@ pub(super) fn run_in<'c, N: Running, const CALLS: bool>(steps: &'c [Op], links: 
             };
 
             // What the function gives goes back to the steps that called it, and has to fit in 64 bits.
-            let given = number.finish().map_err(|reason| (reason, steps.len(), places))?;
+            let given = number
+                .finish()
+                .map_err(|reason| (reason, steps.len(), places))?;
             let call;
-            Frame { steps, links, places, at, number, saved, kept, call } = frame;
-            given_before.as_deref_mut().unwrap_or(&mut calls.given_before).insert(call, (given, answer));
+            Frame {
+                steps,
+                links,
+                places,
+                at,
+                number,
+                saved,
+                kept,
+                call,
+            } = frame;
+            given_before
+                .as_deref_mut()
+                .unwrap_or(&mut calls.given_before)
+                .insert(call, (given, answer));
             number = add(number, 1, given).map_err(|reason| (reason, at, places))?;
             at += 1;
             continue;
@@ -429,11 +570,15 @@ pub(super) fn run_in<'c, N: Running, const CALLS: bool>(steps: &'c [Op], links: 
         match *op {
             Op::Call(function, first, count) if CALLS => {
                 let callee = &links.calls[function as usize];
-                let given: Vec<N> = (first..first + count).map(|place| kept.get(place as usize).copied().unwrap_or_default()).collect();
+                let given: Vec<N> = (first..first + count)
+                    .map(|place| kept.get(place as usize).copied().unwrap_or_default())
+                    .collect();
                 let call = (Arc::as_ptr(callee) as usize, given);
                 let before = match &given_before {
                     Some(given_before) => given_before.get(&call),
-                    None => calling.as_ref().and_then(|calls| calls.given_before.get(&call)),
+                    None => calling
+                        .as_ref()
+                        .and_then(|calls| calls.given_before.get(&call)),
                 };
                 if let Some(&(value, given_answer)) = before {
                     number = add(number, 1, value).map_err(failed)?;
@@ -444,8 +589,21 @@ pub(super) fn run_in<'c, N: Running, const CALLS: bool>(steps: &'c [Op], links: 
 
                 let given = call.1.clone();
                 let calls = calling.get_or_insert_with(Box::default);
-                calls.below.push(Frame { steps, links, places, at, number, saved: std::mem::take(&mut saved), kept: std::mem::replace(&mut kept, given), call });
-                (steps, links, places) = (&callee.steps, callee.links(), Some(callee.places.as_deref().unwrap_or(&NOWHERE)));
+                calls.below.push(Frame {
+                    steps,
+                    links,
+                    places,
+                    at,
+                    number,
+                    saved: std::mem::take(&mut saved),
+                    kept: std::mem::replace(&mut kept, given),
+                    call,
+                });
+                (steps, links, places) = (
+                    &callee.steps,
+                    callee.links(),
+                    Some(callee.places.as_deref().unwrap_or(&NOWHERE)),
+                );
                 (number, answer, at) = (N::default(), true, 0);
                 continue;
             }
@@ -459,13 +617,17 @@ pub(super) fn run_in<'c, N: Running, const CALLS: bool>(steps: &'c [Op], links: 
                 let position = number.finish().map_err(failed)?;
                 number = N::of(links.tables[table as usize][position as usize]);
             }
-            Op::Add(times, variable) => number = add(number, times, state[variable as usize + 1]).map_err(failed)?,
+            Op::Add(times, variable) => {
+                number = add(number, times, state[variable as usize + 1]).map_err(failed)?
+            }
             Op::AddConstant(n) => number = add(number, 1, n).map_err(failed)?,
             Op::Test(operator, n) => {
                 answer = operator.evaluate(number, N::of(n));
                 number = N::default();
             }
-            Op::TestVariable(variable, operator, n) => answer = operator.evaluate(state[variable as usize + 1], n),
+            Op::TestVariable(variable, operator, n) => {
+                answer = operator.evaluate(state[variable as usize + 1], n)
+            }
             Op::Claim(place) => match state[place as usize + 1] {
                 LABEL_FAILED => return Err(failed(Reason::Claim(place))),
                 label => answer = label == 1,
@@ -480,8 +642,12 @@ pub(super) fn run_in<'c, N: Running, const CALLS: bool>(steps: &'c [Op], links: 
                 }
             }
             Op::Save => saved.push(std::mem::take(&mut number)),
-            Op::Count(times) => number = add(saved.pop(), times, i64::from(answer)).map_err(failed)?,
-            Op::Combine(arithmetic) => number = N::combine(arithmetic, saved.pop(), number).map_err(failed)?,
+            Op::Count(times) => {
+                number = add(saved.pop(), times, i64::from(answer)).map_err(failed)?
+            }
+            Op::Combine(arithmetic) => {
+                number = N::combine(arithmetic, saved.pop(), number).map_err(failed)?
+            }
             Op::Clamp(bounded) => {
                 let low = saved.pop();
                 number = N::within(bounded, saved.pop(), low, number).map_err(failed)?;
@@ -497,23 +663,40 @@ pub(super) fn run_in<'c, N: Running, const CALLS: bool>(steps: &'c [Op], links: 
                 value.finish().map_err(failed)?;
                 kept[place] = value;
             }
-            Op::Load(times, place) => number = number.plus(times, kept.get(place as usize).copied().unwrap_or_default()).map_err(failed)?,
+            Op::Load(times, place) => {
+                number = number
+                    .plus(times, kept.get(place as usize).copied().unwrap_or_default())
+                    .map_err(failed)?
+            }
         }
 
         at += 1;
     }
 
     // The whole expression is the place of a number that does not fit when it leaves.
-    Ok((number.finish().map_err(|reason| (reason, steps.len(), places))?, answer))
+    Ok((
+        number
+            .finish()
+            .map_err(|reason| (reason, steps.len(), places))?,
+        answer,
+    ))
 }
 
 // The places of a function that cannot fail: none.
-pub(super) static NOWHERE: Places = Places { whole: 0..0, steps: Vec::new() };
+pub(super) static NOWHERE: Places = Places {
+    whole: 0..0,
+    steps: Vec::new(),
+};
 
 impl Code {
     // Steps that cannot fail.
     pub fn new(steps: Vec<Op>) -> Self {
-        Code { steps, places: None, calls: Vec::new(), tables: Vec::new() }
+        Code {
+            steps,
+            places: None,
+            calls: Vec::new(),
+            tables: Vec::new(),
+        }
     }
 
     // The value of a number.
@@ -536,14 +719,37 @@ impl Code {
     }
 
     // Without a memo nothing is made for calls until one is called, as most codes call nothing.
-    pub(super) fn run(&self, state: &[i64], memo: Option<&mut Memo>) -> Result<(i64, bool), Box<Fault>> {
+    pub(super) fn run(
+        &self,
+        state: &[i64],
+        memo: Option<&mut Memo>,
+    ) -> Result<(i64, bool), Box<Fault>> {
         let Some(places) = &self.places else {
-            return Ok(run_with::<i64>(&self.steps, self.links(), 0, state, memo.map(|memo| &mut memo.small)).unwrap_or_default());
+            return Ok(run_with::<i64>(
+                &self.steps,
+                self.links(),
+                0,
+                state,
+                memo.map(|memo| &mut memo.small),
+            )
+            .unwrap_or_default());
         };
 
-        run_with::<i128>(&self.steps, self.links(), 0, state, memo.map(|memo| &mut memo.large)).map_err(|(reason, failed)| {
+        run_with::<i128>(
+            &self.steps,
+            self.links(),
+            0,
+            state,
+            memo.map(|memo| &mut memo.large),
+        )
+        .map_err(|(reason, failed)| {
             let span = match failed {
-                Failed::Step(at) => places.steps.iter().find(|(step, _)| *step == at).map_or(&places.whole, |(_, span)| span).clone(),
+                Failed::Step(at) => places
+                    .steps
+                    .iter()
+                    .find(|(step, _)| *step == at)
+                    .map_or(&places.whole, |(_, span)| span)
+                    .clone(),
                 Failed::Inside(span) => span,
             };
             Box::new(Fault { reason, span })
@@ -557,8 +763,12 @@ impl Code {
         let mut blocks = std::collections::HashSet::new();
         for op in &self.steps {
             match *op {
-                Op::Add(_, variable) | Op::TestVariable(variable, ..) | Op::Claim(variable) => read.push(variable as usize),
-                Op::Index(first, count) if blocks.insert(first) => read.extend(first as usize..(first + count) as usize),
+                Op::Add(_, variable) | Op::TestVariable(variable, ..) | Op::Claim(variable) => {
+                    read.push(variable as usize)
+                }
+                Op::Index(first, count) if blocks.insert(first) => {
+                    read.extend(first as usize..(first + count) as usize)
+                }
                 _ => {}
             }
         }
@@ -594,12 +804,21 @@ impl ReadSets {
 
             if !callees_done {
                 left.push((code, true));
-                left.extend(code.calls.iter().filter(|callee| !self.0.contains_key(&key(callee))).map(|callee| (&**callee, false)));
+                left.extend(
+                    code.calls
+                        .iter()
+                        .filter(|callee| !self.0.contains_key(&key(callee)))
+                        .map(|callee| (&**callee, false)),
+                );
                 continue;
             }
 
             let own = code.own_reads();
-            let mut lists: Vec<&Arc<[usize]>> = code.calls.iter().map(|callee| &self.0[&key(callee)]).collect();
+            let mut lists: Vec<&Arc<[usize]>> = code
+                .calls
+                .iter()
+                .map(|callee| &self.0[&key(callee)])
+                .collect();
             lists.sort_unstable_by_key(|list| Arc::as_ptr(list).cast::<usize>());
             lists.dedup_by(|a, b| Arc::ptr_eq(a, b));
             let read = match lists.as_slice() {

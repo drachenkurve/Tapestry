@@ -32,7 +32,10 @@ impl Parser<'_> {
     }
 
     // Reads up to the end of the next statement, or into or out of a block.
-    pub(super) fn statement(&mut self, open: &mut Vec<(Block, Vec<usize>)>) -> Result<(), Diagnostic> {
+    pub(super) fn statement(
+        &mut self,
+        open: &mut Vec<(Block, Vec<usize>)>,
+    ) -> Result<(), Diagnostic> {
         if let Some((block, statements)) = open.last_mut() {
             if !self.eat_symbol("}") {
                 if self.is_word_at(0, "if") {
@@ -55,7 +58,10 @@ impl Parser<'_> {
                 return Ok(());
             }
 
-            let (block, inside) = (std::mem::replace(block, Block::Done), std::mem::take(statements));
+            let (block, inside) = (
+                std::mem::replace(block, Block::Done),
+                std::mem::take(statements),
+            );
             open.pop();
             let statement = match block {
                 Block::Foreach(parameter) => Statement::Foreach(parameter, inside),
@@ -73,7 +79,9 @@ impl Parser<'_> {
                 }
                 Block::Then(condition) => Statement::If(condition, inside, Vec::new()),
                 Block::Else(condition, then) => Statement::If(condition, then, inside),
-                Block::ElseIf(..) | Block::Whole | Block::Done => unreachable!("an `else if` ends with the statement after it"),
+                Block::ElseIf(..) | Block::Whole | Block::Done => {
+                    unreachable!("an `else if` ends with the statement after it")
+                }
             };
 
             let mut statement = self.add_statement(statement);
@@ -119,7 +127,10 @@ impl Parser<'_> {
 
         if self.is_word_at(0, "int") && self.is_symbol_at(1, "[") {
             let note = "write `int name = ...;`: only a variable of the story is kept in a range";
-            return Err(Diagnostic::error("a value in a block has no range", self.span(), "here").note(note));
+            return Err(
+                Diagnostic::error("a value in a block has no range", self.span(), "here")
+                    .note(note),
+            );
         }
 
         // `int 합 = 0;`: a value of the block that the statements after it can change.
@@ -127,7 +138,12 @@ impl Parser<'_> {
         if changes || self.eat_keyword("const") {
             let mut declaration = self.constant()?;
             if !declaration.indices.is_empty() {
-                return Err(Diagnostic::error("a value in a block takes no index", declaration.name.span, "here").note("declare the table outside the stages"));
+                return Err(Diagnostic::error(
+                    "a value in a block takes no index",
+                    declaration.name.span,
+                    "here",
+                )
+                .note("declare the table outside the stages"));
             }
 
             declaration.changes = changes;
@@ -150,22 +166,38 @@ impl Parser<'_> {
 
         let path = self.path()?;
         let (mut brackets, mut arguments) = (Brackets::None, Vec::new());
-        if let Some((_, written, close)) = BRACKETS.into_iter().find(|(open, ..)| self.eat_symbol(open)) {
+        if let Some((_, written, close)) = BRACKETS
+            .into_iter()
+            .find(|(open, ..)| self.eat_symbol(open))
+        {
             brackets = written;
             if brackets != Brackets::Round || !self.eat_symbol(")") {
                 arguments = self.list(close, Self::expression)?;
             }
         }
 
-        let target = Reference { path, arguments, brackets, span: start..self.previous_end() };
-        let Some((_, arithmetic)) = ASSIGNMENTS.into_iter().find(|(symbol, _)| self.is_symbol(symbol)) else {
+        let target = Reference {
+            path,
+            arguments,
+            brackets,
+            span: start..self.previous_end(),
+        };
+        let Some((_, arithmetic)) = ASSIGNMENTS
+            .into_iter()
+            .find(|(symbol, _)| self.is_symbol(symbol))
+        else {
             let n = &target.path.name.text;
             let hint = match self.peek() {
-                TokenKind::Symbol("+" | "-" | "++" | "--") => format!("write `{n} += ...` or `{n} -= ...`"),
+                TokenKind::Symbol("+" | "-" | "++" | "--") => {
+                    format!("write `{n} += ...` or `{n} -= ...`")
+                }
                 _ => format!("write `{n} = true;` or `{n} = ...;`"),
             };
 
-            let symbols: Vec<String> = ASSIGNMENTS.iter().map(|(symbol, _)| format!("`{symbol}`")).collect();
+            let symbols: Vec<String> = ASSIGNMENTS
+                .iter()
+                .map(|(symbol, _)| format!("`{symbol}`"))
+                .collect();
             return Err(self.unexpected(&symbols.join(", ")).note(hint));
         };
 
@@ -183,7 +215,11 @@ impl Parser<'_> {
         }
 
         // A statement that starts with a keyword is that statement.
-        if RESERVED.iter().chain(&[STAGE]).any(|word| self.is_word_at(0, word)) {
+        if RESERVED
+            .iter()
+            .chain(&[STAGE])
+            .any(|word| self.is_word_at(0, word))
+        {
             return false;
         }
 

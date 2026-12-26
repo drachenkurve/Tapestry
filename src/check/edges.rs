@@ -32,13 +32,21 @@ impl Edges {
     // The edges of the next state.
     pub(super) fn add(&mut self, choices: &Choices) {
         let first = self.to.len();
-        let edges = choices.iter().filter_map(|(_, sure, next)| next.as_ref().ok().map(|&next| (next as u32, if *sure { SURE } else { 0 })));
+        let edges = choices.iter().filter_map(|(_, sure, next)| {
+            next.as_ref()
+                .ok()
+                .map(|&next| (next as u32, if *sure { SURE } else { 0 }))
+        });
         // Many rules can lead to the same next state; the loop check needs each pair once, sure if any of them is.
         // Each goes where it was first met, however many choices there are, so a trace does not change with their number.
         if choices.len() > MANY_CHOICES {
             let mut sorting = std::mem::take(&mut self.sorting);
             sorting.clear();
-            sorting.extend(edges.enumerate().map(|(place, (next, sure))| (next, sure, place as u32)));
+            sorting.extend(
+                edges
+                    .enumerate()
+                    .map(|(place, (next, sure))| (next, sure, place as u32)),
+            );
             sorting.sort_unstable_by_key(|&(next, _, place)| (next, place));
             sorting.dedup_by(|later, kept| {
                 let same = later.0 == kept.0;
@@ -46,7 +54,8 @@ impl Edges {
                 same
             });
             sorting.sort_unstable_by_key(|&(_, _, place)| place);
-            self.to.extend(sorting.iter().map(|&(next, sure, _)| next | sure));
+            self.to
+                .extend(sorting.iter().map(|&(next, sure, _)| next | sure));
             self.sorting = sorting;
             self.finish(first);
             return;
@@ -87,13 +96,23 @@ impl Edges {
 
     pub(super) fn of(&self, state: usize) -> &[u32] {
         let group = state / GROUP;
-        let start = self.start[group] + self.count[group * GROUP..state].iter().map(|&count| count as usize).sum::<usize>();
+        let start = self.start[group]
+            + self.count[group * GROUP..state]
+                .iter()
+                .map(|&count| count as usize)
+                .sum::<usize>();
         &self.to[start..start + self.count[state] as usize]
     }
 
     // Which states can reach a terminal one, by any edge or only by sure ones.
     // What it gives once `stop` calls it off means nothing; the caller asks too.
-    pub(super) fn can_stop(&self, terminal: &[bool], only_sure: bool, back: &Back, stop: &Stop) -> Vec<bool> {
+    pub(super) fn can_stop(
+        &self,
+        terminal: &[bool],
+        only_sure: bool,
+        back: &Back,
+        stop: &Stop,
+    ) -> Vec<bool> {
         let follows = |to: u32| !only_sure || to & SURE != 0;
         let mut can_stop = terminal.to_vec();
         // Most edges lead to a state found later, so one pass from the back settles nearly every story.
@@ -102,7 +121,11 @@ impl Edges {
                 return can_stop;
             }
 
-            can_stop[state] = can_stop[state] || self.of(state).iter().any(|&to| follows(to) && can_stop[(to & !SURE) as usize]);
+            can_stop[state] = can_stop[state]
+                || self
+                    .of(state)
+                    .iter()
+                    .any(|&to| follows(to) && can_stop[(to & !SURE) as usize]);
         }
 
         if can_stop.iter().all(|&stops| stops) {
@@ -135,7 +158,12 @@ impl Edges {
 
     // The states each edge comes from, by the state it leads to: those of state `s` are `back[start[s]..start[s + 1]]`.
     // None once `stop` calls it off.
-    pub(super) fn back(&self, states: usize, follows: impl Fn(u32) -> bool, stop: &Stop) -> Option<(Vec<usize>, Vec<u32>)> {
+    pub(super) fn back(
+        &self,
+        states: usize,
+        follows: impl Fn(u32) -> bool,
+        stop: &Stop,
+    ) -> Option<(Vec<usize>, Vec<u32>)> {
         // First where those of each state end; every one put in place moves that back, down to where they start.
         let mut start = vec![0usize; states + 1];
         for from in 0..states {
@@ -143,7 +171,10 @@ impl Edges {
                 return None;
             }
 
-            self.of(from).iter().filter(|to| follows(**to)).for_each(|to| start[(to & !SURE) as usize] += 1);
+            self.of(from)
+                .iter()
+                .filter(|to| follows(**to))
+                .for_each(|to| start[(to & !SURE) as usize] += 1);
         }
 
         for i in 0..states {
@@ -208,8 +239,15 @@ pub(super) struct Back {
 }
 
 impl Back {
-    pub(super) fn get(&self, edges: &Edges, states: usize, only_sure: bool, stop: &Stop) -> Option<&(Vec<usize>, Vec<u32>)> {
+    pub(super) fn get(
+        &self,
+        edges: &Edges,
+        states: usize,
+        only_sure: bool,
+        stop: &Stop,
+    ) -> Option<&(Vec<usize>, Vec<u32>)> {
         let cell = if only_sure { &self.sure } else { &self.all };
-        cell.get_or_init(|| edges.back(states, |to| !only_sure || to & SURE != 0, stop)).as_ref()
+        cell.get_or_init(|| edges.back(states, |to| !only_sure || to & SURE != 0, stop))
+            .as_ref()
     }
 }

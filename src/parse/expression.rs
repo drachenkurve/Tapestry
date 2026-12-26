@@ -10,7 +10,9 @@ impl Parser<'_> {
         }
 
         if !self.eat_symbol(OPEN_TEXT) {
-            return Err(self.unexpected("a string").note("for example `print($\"caps: {caps}\");`"));
+            return Err(self
+                .unexpected("a string")
+                .note("for example `print($\"caps: {caps}\");`"));
         }
 
         let mut pieces = Vec::new();
@@ -59,7 +61,11 @@ impl Parser<'_> {
                     break;
                 }
 
-                if matches!(open.last(), Some(Open::Arguments { .. } | Open::Call { .. })) && self.eat_symbol(",") {
+                if matches!(
+                    open.last(),
+                    Some(Open::Arguments { .. } | Open::Call { .. })
+                ) && self.eat_symbol(",")
+                {
                     break;
                 }
 
@@ -67,7 +73,13 @@ impl Parser<'_> {
                     Some(Open::Fold(fold, parameter, start)) => {
                         self.expect_symbol(")")?;
                         let (body, _) = operands.pop().expect("a fold has a body");
-                        operands.push((self.add(ExpressionKind::Fold(fold, parameter, body), start..self.previous_end()), false));
+                        operands.push((
+                            self.add(
+                                ExpressionKind::Fold(fold, parameter, body),
+                                start..self.previous_end(),
+                            ),
+                            false,
+                        ));
                     }
                     Some(Open::Group(start)) => {
                         self.expect_symbol(")")?;
@@ -76,16 +88,39 @@ impl Parser<'_> {
                             *grows = false;
                         }
                     }
-                    Some(Open::Arguments { path, brackets, first }) => {
-                        self.expect_symbol(if brackets == Brackets::Square { "]" } else { ")" })?;
+                    Some(Open::Arguments {
+                        path,
+                        brackets,
+                        first,
+                    }) => {
+                        self.expect_symbol(if brackets == Brackets::Square {
+                            "]"
+                        } else {
+                            ")"
+                        })?;
                         let span = path.span().start..self.previous_end();
-                        let arguments = operands.drain(first..).map(|(argument, _)| argument).collect();
-                        let reference = Reference { path, arguments, brackets, span: span.clone() };
+                        let arguments = operands
+                            .drain(first..)
+                            .map(|(argument, _)| argument)
+                            .collect();
+                        let reference = Reference {
+                            path,
+                            arguments,
+                            brackets,
+                            span: span.clone(),
+                        };
                         operands.push((self.add(ExpressionKind::Name(reference), span), false));
                     }
-                    Some(Open::Call { function, start, first }) => {
+                    Some(Open::Call {
+                        function,
+                        start,
+                        first,
+                    }) => {
                         self.expect_symbol(")")?;
-                        let arguments: Vec<usize> = operands.drain(first..).map(|(argument, _)| argument).collect();
+                        let arguments: Vec<usize> = operands
+                            .drain(first..)
+                            .map(|(argument, _)| argument)
+                            .collect();
                         let span = start..self.previous_end();
                         let kind = self.call(function, &arguments, &span)?;
                         operands.push((self.add(kind, span), false));
@@ -97,7 +132,11 @@ impl Parser<'_> {
     }
 
     // Reads up to the end of the next number or name, whatever has to be opened on the way.
-    pub(super) fn operand(&mut self, operands: &mut Vec<Operand>, open: &mut Vec<Open>) -> Result<(), Diagnostic> {
+    pub(super) fn operand(
+        &mut self,
+        operands: &mut Vec<Operand>,
+        open: &mut Vec<Open>,
+    ) -> Result<(), Diagnostic> {
         loop {
             let span = self.span();
             if let TokenKind::Integer(n) = *self.peek() {
@@ -116,20 +155,31 @@ impl Parser<'_> {
                 self.fold.get_or_insert(span.clone());
                 self.keyword();
                 self.advance();
-                let Some((word, fold)) = FOLDS.into_iter().find(|(word, _)| self.is_word_at(0, word)) else {
-                    return Err(self.unexpected("`all`, `any`, `count`, `sum`, `min` or `max`").note("these are the functions of `fold`"));
+                let Some((word, fold)) =
+                    FOLDS.into_iter().find(|(word, _)| self.is_word_at(0, word))
+                else {
+                    return Err(self
+                        .unexpected("`all`, `any`, `count`, `sum`, `min` or `max`")
+                        .note("these are the functions of `fold`"));
                 };
 
                 self.keyword();
                 Some(Open::Fold(fold, self.fold_binder(word)?, span.start))
-            } else if self.claims == Claims::All && self.is_word_at(0, "ends") && !self.is_symbol_at(1, "(") {
+            } else if self.claims == Claims::All
+                && self.is_word_at(0, "ends")
+                && !self.is_symbol_at(1, "(")
+            {
                 // `ends` alone: the play has ended here, in any ending.
                 self.keyword();
                 operands.push((self.add(ExpressionKind::Ends(None), span), false));
                 return Ok(());
             } else if let Some(function) = self.built_in()? {
                 self.expect_symbol("(")?;
-                Some(Open::Call { function, start: span.start, first: operands.len() })
+                Some(Open::Call {
+                    function,
+                    start: span.start,
+                    first: operands.len(),
+                })
             } else {
                 None
             };
@@ -143,36 +193,72 @@ impl Parser<'_> {
                 return Err(self.unexpected("a value"));
             }
 
-            if let Some((word, function)) = CLAIMS.into_iter().find(|(word, _)| self.is_word_at(0, word)) {
+            if let Some((word, function)) = CLAIMS
+                .into_iter()
+                .find(|(word, _)| self.is_word_at(0, word))
+            {
                 let message = match function {
-                    Function::Ends | Function::Fires => format!("`{word}` stands only in an `assert`"),
+                    Function::Ends | Function::Fires => {
+                        format!("`{word}` stands only in an `assert`")
+                    }
                     _ => format!("`{word}` stands only in an `assert`, around a condition"),
                 };
-                return Err(Diagnostic::error(message, span, "a claim").note("for example `assert escape_stays_open invariably(possibly(ends(escape)));`"));
+                return Err(Diagnostic::error(message, span, "a claim").note(
+                    "for example `assert escape_stays_open invariably(possibly(ends(escape)));`",
+                ));
             }
 
-            if [STAGE, "true", "false"].iter().any(|word| self.is_word_at(0, word)) {
+            if [STAGE, "true", "false"]
+                .iter()
+                .any(|word| self.is_word_at(0, word))
+            {
                 self.keywords.push(span.clone());
             }
 
             // A built-in value is no name, so its word is taken as it is.
-            let path = if [STAGE, "true", "false"].iter().any(|word| self.is_word_at(0, word)) {
-                let Token { kind: TokenKind::Word(text), span } = self.advance() else {
+            let path = if [STAGE, "true", "false"]
+                .iter()
+                .any(|word| self.is_word_at(0, word))
+            {
+                let Token {
+                    kind: TokenKind::Word(text),
+                    span,
+                } = self.advance()
+                else {
                     unreachable!("a word was just seen")
                 };
 
-                Path { around: Vec::new(), name: Name { text, span } }
+                Path {
+                    around: Vec::new(),
+                    name: Name { text, span },
+                }
             } else {
                 self.path()?
             };
-            let written = BRACKETS.into_iter().find(|(open, ..)| self.eat_symbol(open)).map_or(Brackets::None, |(_, brackets, _)| brackets);
+            let written = BRACKETS
+                .into_iter()
+                .find(|(open, ..)| self.eat_symbol(open))
+                .map_or(Brackets::None, |(_, brackets, _)| brackets);
             if written != Brackets::None && !(written == Brackets::Round && self.eat_symbol(")")) {
-                open.push(Open::Arguments { path, brackets: written, first: operands.len() });
+                open.push(Open::Arguments {
+                    path,
+                    brackets: written,
+                    first: operands.len(),
+                });
                 continue;
             }
 
-            let span = if written == Brackets::None { path.span() } else { span.start..self.previous_end() };
-            let reference = Reference { path, arguments: Vec::new(), brackets: written, span: span.clone() };
+            let span = if written == Brackets::None {
+                path.span()
+            } else {
+                span.start..self.previous_end()
+            };
+            let reference = Reference {
+                path,
+                arguments: Vec::new(),
+                brackets: written,
+                span: span.clone(),
+            };
             operands.push((self.add(ExpressionKind::Name(reference), span), false));
             return Ok(());
         }
@@ -185,23 +271,43 @@ impl Parser<'_> {
             self.math.get_or_insert(span);
             self.keyword();
             self.advance();
-            if let Some((_, function)) = MATH_FUNCTIONS.into_iter().find(|(word, _)| self.is_word_at(0, word)) {
+            if let Some((_, function)) = MATH_FUNCTIONS
+                .into_iter()
+                .find(|(word, _)| self.is_word_at(0, word))
+            {
                 self.keyword();
                 return Ok(Some(function));
             }
 
-            let names: Vec<String> = MATH_FUNCTIONS.iter().map(|(word, _)| format!("`{word}`")).collect();
-            return Err(self.unexpected(&names.join(", ")).note("these are the functions of `math`"));
+            let names: Vec<String> = MATH_FUNCTIONS
+                .iter()
+                .map(|(word, _)| format!("`{word}`"))
+                .collect();
+            return Err(self
+                .unexpected(&names.join(", "))
+                .note("these are the functions of `math`"));
         }
 
         let stands = self.claims == Claims::All;
-        Ok(CLAIMS.into_iter().find(|(word, _)| stands && self.eat_keyword(word)).map(|(_, function)| function))
+        Ok(CLAIMS
+            .into_iter()
+            .find(|(word, _)| stands && self.eat_keyword(word))
+            .map(|(_, function)| function))
     }
 
     // A built-in function with its arguments.
-    pub(super) fn call(&mut self, function: Function, arguments: &[usize], span: &Span) -> Result<ExpressionKind, Diagnostic> {
+    pub(super) fn call(
+        &mut self,
+        function: Function,
+        arguments: &[usize],
+        span: &Span,
+    ) -> Result<ExpressionKind, Diagnostic> {
         let takes = match function {
-            Function::Min | Function::Max | Function::DivideUp | Function::DivideDown | Function::DivideNearest => 2,
+            Function::Min
+            | Function::Max
+            | Function::DivideUp
+            | Function::DivideDown
+            | Function::DivideNearest => 2,
             Function::Clamp | Function::Wrap => 3,
             _ => 1,
         };
@@ -213,30 +319,76 @@ impl Parser<'_> {
             _ => None,
         };
         match (function, divide, arguments) {
-            (_, Some(arithmetic), &[a, b]) => return Ok(ExpressionKind::Arithmetic(arithmetic, a, b)),
-            (Function::Abs, _, &[value]) => return Ok(ExpressionKind::Arithmetic(Arithmetic::Abs, value, number(0))),
+            (_, Some(arithmetic), &[a, b]) => {
+                return Ok(ExpressionKind::Arithmetic(arithmetic, a, b));
+            }
+            (Function::Abs, _, &[value]) => {
+                return Ok(ExpressionKind::Arithmetic(
+                    Arithmetic::Abs,
+                    value,
+                    number(0),
+                ));
+            }
             // The sign is the value kept between -1 and 1.
-            (Function::Sign, _, &[value]) => return Ok(ExpressionKind::Clamp(Bounded::Clamp, [value, number(-1), number(1)])),
-            (Function::Wrap, _, &[value, low, high]) => return Ok(ExpressionKind::Clamp(Bounded::Wrap, [value, low, high])),
+            (Function::Sign, _, &[value]) => {
+                return Ok(ExpressionKind::Clamp(
+                    Bounded::Clamp,
+                    [value, number(-1), number(1)],
+                ));
+            }
+            (Function::Wrap, _, &[value, low, high]) => {
+                return Ok(ExpressionKind::Clamp(Bounded::Wrap, [value, low, high]));
+            }
             _ => {}
         }
 
-        let wrong = |note: &str| Err(Diagnostic::error(format!("this function takes {takes} argument(s), got {}", arguments.len()), span.clone(), "wrong number of arguments").note(note));
-        let word = MATH_FUNCTIONS.iter().find(|(_, known)| *known == function).map_or("", |(word, _)| *word);
+        let wrong = |note: &str| {
+            Err(Diagnostic::error(
+                format!(
+                    "this function takes {takes} argument(s), got {}",
+                    arguments.len()
+                ),
+                span.clone(),
+                "wrong number of arguments",
+            )
+            .note(note))
+        };
+        let word = MATH_FUNCTIONS
+            .iter()
+            .find(|(_, known)| *known == function)
+            .map_or("", |(word, _)| *word);
         let argument = match (function, arguments) {
-            (Function::Min, &[a, b]) => return Ok(ExpressionKind::Arithmetic(Arithmetic::Min, a, b)),
-            (Function::Max, &[a, b]) => return Ok(ExpressionKind::Arithmetic(Arithmetic::Max, a, b)),
-            (Function::Clamp, &[value, low, high]) => return Ok(ExpressionKind::Clamp(Bounded::Clamp, [value, low, high])),
-            (Function::Min | Function::Max, _) => return wrong(&format!("write `math.{word}(a, b)`; for one value per constant, write `fold.{word}(T x, a[x])`")),
+            (Function::Min, &[a, b]) => {
+                return Ok(ExpressionKind::Arithmetic(Arithmetic::Min, a, b));
+            }
+            (Function::Max, &[a, b]) => {
+                return Ok(ExpressionKind::Arithmetic(Arithmetic::Max, a, b));
+            }
+            (Function::Clamp, &[value, low, high]) => {
+                return Ok(ExpressionKind::Clamp(Bounded::Clamp, [value, low, high]));
+            }
+            (Function::Min | Function::Max, _) => {
+                return wrong(&format!(
+                    "write `math.{word}(a, b)`; for one value per constant, write `fold.{word}(T x, a[x])`"
+                ));
+            }
             (Function::Clamp, _) => return wrong("write `math.clamp(value, low, high)`"),
             (Function::Wrap, _) => return wrong("write `math.wrap(value, low, high)`"),
-            (Function::DivideUp | Function::DivideDown | Function::DivideNearest, _) => return wrong(&format!("write `math.{word}(a, b)`")),
+            (Function::DivideUp | Function::DivideDown | Function::DivideNearest, _) => {
+                return wrong(&format!("write `math.{word}(a, b)`"));
+            }
             (Function::Abs | Function::Sign, _) => return wrong("it takes one number"),
             (Function::Fires, &[rule, condition]) => (rule, Some(condition)),
             (Function::Fires, &[rule]) => (rule, None),
             (Function::Fires, _) => {
-                let error = Diagnostic::error(format!("`fires` takes 1 or 2 arguments, got {}", arguments.len()), span.clone(), "wrong number of arguments");
-                return Err(error.note("write `fires(rule)`, or `fires(rule, claim)` for where its firing leads"));
+                let error = Diagnostic::error(
+                    format!("`fires` takes 1 or 2 arguments, got {}", arguments.len()),
+                    span.clone(),
+                    "wrong number of arguments",
+                );
+                return Err(error.note(
+                    "write `fires(rule)`, or `fires(rule, claim)` for where its firing leads",
+                ));
             }
             (_, &[argument]) => (argument, None),
             _ => return wrong("it takes one condition or one name"),
@@ -244,11 +396,23 @@ impl Parser<'_> {
         let (argument, then) = argument;
 
         let inside = &self.tree.expressions[argument];
-        if let ExpressionKind::Name(Reference { arguments, brackets, .. }) = &inside.kind {
+        if let ExpressionKind::Name(Reference {
+            arguments,
+            brackets,
+            ..
+        }) = &inside.kind
+        {
             let wrong = match (function, brackets) {
-                (Function::Ends, Brackets::Round | Brackets::Square) => Some(("an ending takes no arguments", "drop the brackets")),
-                (Function::Fires, Brackets::Round) => Some(("a rule is not called: one instance of it is written with `[ ]`", "not `( )`")),
-                (Function::Fires, Brackets::Square) if arguments.is_empty() => Some(("empty `[ ]`", "drop the `[ ]`")),
+                (Function::Ends, Brackets::Round | Brackets::Square) => {
+                    Some(("an ending takes no arguments", "drop the brackets"))
+                }
+                (Function::Fires, Brackets::Round) => Some((
+                    "a rule is not called: one instance of it is written with `[ ]`",
+                    "not `( )`",
+                )),
+                (Function::Fires, Brackets::Square) if arguments.is_empty() => {
+                    Some(("empty `[ ]`", "drop the `[ ]`"))
+                }
                 _ => None,
             };
             if let Some((message, label)) = wrong {
@@ -260,11 +424,23 @@ impl Parser<'_> {
             (Function::Invariably, _) => ExpressionKind::Invariably(argument),
             (Function::Possibly, _) => ExpressionKind::Possibly(argument),
             (Function::Inevitably, _) => ExpressionKind::Inevitably(argument),
-            (Function::Ends, ExpressionKind::Name(reference)) => ExpressionKind::Ends(Some(reference.clone())),
-            (Function::Fires, ExpressionKind::Name(reference)) => ExpressionKind::Fires(reference.clone(), then),
+            (Function::Ends, ExpressionKind::Name(reference)) => {
+                ExpressionKind::Ends(Some(reference.clone()))
+            }
+            (Function::Fires, ExpressionKind::Name(reference)) => {
+                ExpressionKind::Fires(reference.clone(), then)
+            }
             _ => {
-                let wanted = if function == Function::Ends { "an ending" } else { "a rule" };
-                return Err(Diagnostic::error(format!("expected the name of {wanted}"), inside.span.clone(), "not a name"));
+                let wanted = if function == Function::Ends {
+                    "an ending"
+                } else {
+                    "a rule"
+                };
+                return Err(Diagnostic::error(
+                    format!("expected the name of {wanted}"),
+                    inside.span.clone(),
+                    "not a name",
+                ));
             }
         })
     }
@@ -287,16 +463,27 @@ impl Parser<'_> {
 
         let (left, grows) = operands.pop().expect("an infix follows an operand");
         // `a == b == c` would compare a bool with `c`, which is seldom what is meant.
-        let compares = |side: usize, grows: bool| grows && matches!(self.tree.expressions[side].kind, ExpressionKind::Compare(..));
+        let compares = |side: usize, grows: bool| {
+            grows
+                && matches!(
+                    self.tree.expressions[side].kind,
+                    ExpressionKind::Compare(..)
+                )
+        };
         if let Infix::Compare(_) = infix
             && (compares(left, grows) || compares(right, right_grows))
         {
             let span = self.tree.expressions[left].span.start..end;
-            self.errors.push(Diagnostic::error("comparisons do not chain", span, "two comparisons in a row").note("write `a <= b && b <= c`, or put one of them in `( )`"));
+            self.errors.push(
+                Diagnostic::error("comparisons do not chain", span, "two comparisons in a row")
+                    .note("write `a <= b && b <= c`, or put one of them in `( )`"),
+            );
         }
 
         let whole = &mut self.tree.expressions[left];
-        if let (true, Infix::And, ExpressionKind::And(parts)) | (true, Infix::Or, ExpressionKind::Or(parts)) = (grows, infix, &mut whole.kind) {
+        if let (true, Infix::And, ExpressionKind::And(parts))
+        | (true, Infix::Or, ExpressionKind::Or(parts)) = (grows, infix, &mut whole.kind)
+        {
             parts.push(right);
             whole.span.end = end;
             return operands.push((left, true));

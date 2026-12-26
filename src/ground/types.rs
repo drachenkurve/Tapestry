@@ -6,20 +6,43 @@ impl<'a> Grounder<'a> {
         let tree = self.tree;
         Some(match &tree.expressions[expression].kind {
             ExpressionKind::Name(reference) => self.find(reference, bindings)?.kind(),
-            ExpressionKind::Integer(_) | ExpressionKind::Negate(_) | ExpressionKind::Arithmetic(..) | ExpressionKind::Clamp(..) => ValueKind::Int,
-            ExpressionKind::Fold(Fold::Count | Fold::Sum | Fold::Min | Fold::Max, ..) => ValueKind::Int,
+            ExpressionKind::Integer(_)
+            | ExpressionKind::Negate(_)
+            | ExpressionKind::Arithmetic(..)
+            | ExpressionKind::Clamp(..) => ValueKind::Int,
+            ExpressionKind::Fold(Fold::Count | Fold::Sum | Fold::Min | Fold::Max, ..) => {
+                ValueKind::Int
+            }
             _ => ValueKind::Bool,
         })
     }
 
-    pub(super) fn wrong_type(&mut self, found: ValueKind, wanted: ValueKind, expression: usize) -> Diagnostic {
-        let name = self.name_of(expression).map(|name| name.path.name.text.as_str());
+    pub(super) fn wrong_type(
+        &mut self,
+        found: ValueKind,
+        wanted: ValueKind,
+        expression: usize,
+    ) -> Diagnostic {
+        let name = self
+            .name_of(expression)
+            .map(|name| name.path.name.text.as_str());
         let subject = name.map_or_else(|| "this expression".to_string(), |n| format!("`{n}`"));
         let span = self.tree.expressions[expression].span.clone();
-        let mut error = Diagnostic::error(format!("{subject} is {}, not {}", self.describe(found), self.describe(wanted)), span, "wrong type");
+        let mut error = Diagnostic::error(
+            format!(
+                "{subject} is {}, not {}",
+                self.describe(found),
+                self.describe(wanted)
+            ),
+            span,
+            "wrong type",
+        );
         if let (ValueKind::Bool, Some(name)) = (wanted, name) {
             let example = match found {
-                ValueKind::Enum(enumeration) => format!("{name} == {}", self.constants[self.enumerations[enumeration].constants[0]].name),
+                ValueKind::Enum(enumeration) => format!(
+                    "{name} == {}",
+                    self.constants[self.enumerations[enumeration].constants[0]].name
+                ),
                 _ => format!("{name} >= 1"),
             };
 
@@ -30,33 +53,67 @@ impl<'a> Grounder<'a> {
     }
 
     // The bindings with the parameter bound, once per constant of its enum; none when that is too many.
-    pub(super) fn each(&mut self, parameter: &'a Parameter, bindings: &Bindings<'a>) -> Vec<Bindings<'a>> {
+    pub(super) fn each(
+        &mut self,
+        parameter: &'a Parameter,
+        bindings: &Bindings<'a>,
+    ) -> Vec<Bindings<'a>> {
         if bindings.get(&parameter.name.text).is_some() {
             self.errors.push(duplicate("name", &parameter.name));
         }
 
-        let Some(&[enumeration]) = self.enum_types(std::slice::from_ref(parameter)).as_deref() else {
+        let Some(&[enumeration]) = self.enum_types(std::slice::from_ref(parameter)).as_deref()
+        else {
             return Vec::new();
         };
 
-        if !self.grow(self.enumerations[enumeration].constants.len().saturating_mul(STEP)) {
+        if !self.grow(
+            self.enumerations[enumeration]
+                .constants
+                .len()
+                .saturating_mul(STEP),
+        ) {
             return Vec::new();
         }
 
-        self.enumerations[enumeration].constants.iter().map(|&constant| bindings.clone().with(&parameter.name.text, Bound::Constant(constant))).collect()
+        self.enumerations[enumeration]
+            .constants
+            .iter()
+            .map(|&constant| {
+                bindings
+                    .clone()
+                    .with(&parameter.name.text, Bound::Constant(constant))
+            })
+            .collect()
     }
 
     pub(super) fn condition(&mut self, expression: usize, bindings: &Bindings<'a>) -> Code {
-        self.code(self.span(expression), vec![Task::Condition(expression, bindings.clone(), false)])
+        self.code(
+            self.span(expression),
+            vec![Task::Condition(expression, bindings.clone(), false)],
+        )
     }
 
     // An expression of this type as a number; a bool is 0 or 1: how many of this one condition hold.
-    pub(super) fn value(&mut self, expression: usize, kind: ValueKind, bindings: &Bindings<'a>) -> Code {
-        self.code(self.span(expression), value_tasks(expression, kind, bindings))
+    pub(super) fn value(
+        &mut self,
+        expression: usize,
+        kind: ValueKind,
+        bindings: &Bindings<'a>,
+    ) -> Code {
+        self.code(
+            self.span(expression),
+            value_tasks(expression, kind, bindings),
+        )
     }
 
     // The same if the type is what is wanted; the mistake is reported otherwise.
-    pub(super) fn typed(&mut self, expression: usize, wanted: ValueKind, bindings: &Bindings<'a>) -> Option<Code> {
+    pub(super) fn typed(
+        &mut self,
+        expression: usize,
+        wanted: ValueKind,
+        bindings: &Bindings<'a>,
+    ) -> Option<Code> {
         let found = self.kind(expression, bindings)?;
         if found != wanted {
             self.mismatch(found, wanted, expression);
@@ -70,7 +127,12 @@ impl<'a> Grounder<'a> {
     // Reports an expression of another type than the one that is wanted.
     // Checks the types all through an expression without compiling it, so a nested call is not compiled again for each level.
     // The parts wait in a list, not in calls, so any depth fits.
-    pub(super) fn check_types(&mut self, expression: usize, wanted: ValueKind, bindings: &Bindings<'a>) {
+    pub(super) fn check_types(
+        &mut self,
+        expression: usize,
+        wanted: ValueKind,
+        bindings: &Bindings<'a>,
+    ) {
         let tree = self.tree;
         let mut left = vec![(expression, Some(wanted), bindings.clone())];
         while let Some((expression, wanted, bindings)) = left.pop() {
@@ -85,11 +147,18 @@ impl<'a> Grounder<'a> {
                     ValueKind::Int
                 }
                 ExpressionKind::Arithmetic(_, a, b) => {
-                    left.extend([(*a, Some(ValueKind::Int), bindings.clone()), (*b, Some(ValueKind::Int), bindings.clone())]);
+                    left.extend([
+                        (*a, Some(ValueKind::Int), bindings.clone()),
+                        (*b, Some(ValueKind::Int), bindings.clone()),
+                    ]);
                     ValueKind::Int
                 }
                 ExpressionKind::Clamp(_, parts) => {
-                    left.extend(parts.iter().map(|&part| (part, Some(ValueKind::Int), bindings.clone())));
+                    left.extend(
+                        parts
+                            .iter()
+                            .map(|&part| (part, Some(ValueKind::Int), bindings.clone())),
+                    );
                     ValueKind::Int
                 }
                 ExpressionKind::Not(inner) => {
@@ -97,7 +166,11 @@ impl<'a> Grounder<'a> {
                     ValueKind::Bool
                 }
                 ExpressionKind::And(parts) | ExpressionKind::Or(parts) => {
-                    left.extend(parts.iter().map(|&part| (part, Some(ValueKind::Bool), bindings.clone())));
+                    left.extend(
+                        parts
+                            .iter()
+                            .map(|&part| (part, Some(ValueKind::Bool), bindings.clone())),
+                    );
                     ValueKind::Bool
                 }
                 ExpressionKind::Compare(operator, a, b) => {
@@ -105,7 +178,10 @@ impl<'a> Grounder<'a> {
                     if tree.stage_test(*operator, *a, *b).is_none()
                         && let Some(side) = self.kind(*a, &bindings)
                     {
-                        left.extend([(*a, None, bindings.clone()), (*b, Some(side), bindings.clone())]);
+                        left.extend([
+                            (*a, None, bindings.clone()),
+                            (*b, Some(side), bindings.clone()),
+                        ]);
                     }
 
                     ValueKind::Bool
@@ -123,7 +199,11 @@ impl<'a> Grounder<'a> {
 
                     gives
                 }
-                ExpressionKind::Invariably(_) | ExpressionKind::Possibly(_) | ExpressionKind::Inevitably(_) | ExpressionKind::Ends(_) | ExpressionKind::Fires(..) => ValueKind::Bool,
+                ExpressionKind::Invariably(_)
+                | ExpressionKind::Possibly(_)
+                | ExpressionKind::Inevitably(_)
+                | ExpressionKind::Ends(_)
+                | ExpressionKind::Fires(..) => ValueKind::Bool,
             };
 
             if let Some(wanted) = wanted
@@ -150,7 +230,9 @@ impl<'a> Grounder<'a> {
 
     pub(super) fn mismatch(&mut self, found: ValueKind, wanted: ValueKind, expression: usize) {
         let error = match (found, wanted, self.name_of(expression)) {
-            (ValueKind::Enum(_), ValueKind::Enum(enumeration), Some(name)) => self.not_a(&name.path.name.text, &name.span, enumeration),
+            (ValueKind::Enum(_), ValueKind::Enum(enumeration), Some(name)) => {
+                self.not_a(&name.path.name.text, &name.span, enumeration)
+            }
             _ => self.wrong_type(found, wanted, expression),
         };
         self.errors.push(error);

@@ -19,7 +19,11 @@ pub struct Folder(pub PathBuf);
 impl Folder {
     pub fn new() -> Self {
         static MADE: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!("tapestry-test-{}-{}", std::process::id(), MADE.fetch_add(1, Ordering::Relaxed)));
+        let path = std::env::temp_dir().join(format!(
+            "tapestry-test-{}-{}",
+            std::process::id(),
+            MADE.fetch_add(1, Ordering::Relaxed)
+        ));
         // An older process with the same number may have left one.
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
@@ -43,7 +47,11 @@ impl std::ops::Deref for Folder {
 
 // A story that uses `fold` gets its `import` at the end, so that no line or column moves.
 fn with_fold(text: &str) -> String {
-    if text.contains("fold.") && !text.contains("import fold;") { format!("{text}\nimport fold;") } else { text.to_string() }
+    if text.contains("fold.") && !text.contains("import fold;") {
+        format!("{text}\nimport fold;")
+    } else {
+        text.to_string()
+    }
 }
 
 fn model(source: &str) -> (SourceMap, Result<Model, Vec<Diagnostic>>) {
@@ -51,7 +59,8 @@ fn model(source: &str) -> (SourceMap, Result<Model, Vec<Diagnostic>>) {
     let path = directory.join("main.tap");
     std::fs::write(&path, with_fold(source)).unwrap();
     let mut map = SourceMap::default();
-    let model = load(&path, &mut map).and_then(|model| model.ok_or_else(|| vec![Diagnostic::error("no `start`", 0..0, "")]));
+    let model = load(&path, &mut map)
+        .and_then(|model| model.ok_or_else(|| vec![Diagnostic::error("no `start`", 0..0, "")]));
     (map, model)
 }
 
@@ -62,9 +71,22 @@ fn run(source: &str) -> (Vec<Diagnostic>, Option<check::Summary>) {
 
             // Every test also checks that the abstraction changes nothing but the number of states searched.
             let (plain, plain_summary) = check::check_unmasked(&model);
-            let headline = |list: &[Diagnostic]| list.iter().filter(|d| !d.message.starts_with("rule counters multiply")).map(|d| (d.level, d.message.clone())).collect::<Vec<_>>();
-            assert_eq!(headline(&diagnostics), headline(&plain), "abstraction changed the diagnostics");
-            assert_eq!((&summary.reached, &summary.end_states), (&plain_summary.reached, &plain_summary.end_states), "abstraction changed the endings");
+            let headline = |list: &[Diagnostic]| {
+                list.iter()
+                    .filter(|d| !d.message.starts_with("rule counters multiply"))
+                    .map(|d| (d.level, d.message.clone()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                headline(&diagnostics),
+                headline(&plain),
+                "abstraction changed the diagnostics"
+            );
+            assert_eq!(
+                (&summary.reached, &summary.end_states),
+                (&plain_summary.reached, &plain_summary.end_states),
+                "abstraction changed the endings"
+            );
             (diagnostics, Some(summary))
         }
         Err(diagnostics) => (diagnostics, None),
@@ -81,7 +103,10 @@ fn has(messages: &[String], wanted: &str) -> bool {
 
 fn dead_end_trace(source: &str) -> String {
     let (diagnostics, _) = run(source);
-    let dead = diagnostics.iter().find(|d| d.message.starts_with("dead end")).expect("dead end not reported");
+    let dead = diagnostics
+        .iter()
+        .find(|d| d.message.starts_with("dead end"))
+        .expect("dead end not reported");
     dead.notes[0].clone()
 }
 
@@ -101,7 +126,11 @@ fn load_files(files: &[(&str, &str)]) -> (SourceMap, Result<Option<Model>, Vec<D
 
 fn file_messages(files: &[(&str, &str)]) -> Vec<String> {
     match load_files(files).1 {
-        Ok(Some(model)) => check::check(&model, 4, search::STATE_LIMIT, false).0.iter().map(|d| d.message.clone()).collect(),
+        Ok(Some(model)) => check::check(&model, 4, search::STATE_LIMIT, false)
+            .0
+            .iter()
+            .map(|d| d.message.clone())
+            .collect(),
         Ok(None) => vec!["no start".to_string()],
         Err(errors) => errors.iter().map(|d| d.message.clone()).collect(),
     }
@@ -122,7 +151,10 @@ fn holds(condition: &str) -> bool {
         fallback ending 거짓;"
     );
     let (diagnostics, summary) = run(&source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.level == Level::Error && !d.message.contains("unreachable")).collect();
+    let errors: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.level == Level::Error && !d.message.contains("unreachable"))
+        .collect();
     assert!(errors.is_empty(), "{condition}: {errors:?}");
     summary.unwrap().reached == ["참"]
 }
@@ -143,13 +175,19 @@ fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
             10 if pick(3) == 0 => format!("{} / b < 3", pick(9)),
             11 => format!("math.{}(a, b) > {}", ["min", "max"][pick(2)], pick(3)),
             13 => format!("k(a - {}) > {} || over(b)", pick(3), pick(3)),
-            6 => format!("part({}) - a > {} || odd()", ["p", "q", "r"][pick(3)], pick(3)),
+            6 => format!(
+                "part({}) - a > {} || odd()",
+                ["p", "q", "r"][pick(3)],
+                pick(3)
+            ),
             12 => format!("math.clamp(a - b, -1, {}) != {}", pick(3), pick(2)),
             _ => format!("a + b <= {}", pick(5) + 1),
         }
     };
 
-    let mut out = String::from("import math;\nenum 상점 { p, q, r }\nint[0, 4] a = 0;\nclamp int[0, 4] b = 0;\nbool f = false;\nint k(int n) { return n * 2 - b; }\nbool over(int n) { return n > a + 1; }\nint part(상점 x) { if (x == p || b == 0) { return a; } const int left = 6 / b; foreach (상점 y) { if (y != x && left > a) { return left - 1; } } return left * 2; }\nbool odd() { if (f) { return b >= 1; } else if (a % 2 == 1) { return true; } return part(q) > 3; }\nstart s0;\n");
+    let mut out = String::from(
+        "import math;\nenum 상점 { p, q, r }\nint[0, 4] a = 0;\nclamp int[0, 4] b = 0;\nbool f = false;\nint k(int n) { return n * 2 - b; }\nbool over(int n) { return n > a + 1; }\nint part(상점 x) { if (x == p || b == 0) { return a; } const int left = 6 / b; foreach (상점 y) { if (y != x && left > a) { return left - 1; } } return left * 2; }\nbool odd() { if (f) { return b >= 1; } else if (a % 2 == 1) { return true; } return part(q) > 3; }\nstart s0;\n",
+    );
     let mut names = Vec::new();
     for stage in 0..2 {
         out += &format!("stage s{stage} {{\n");
@@ -163,7 +201,10 @@ fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
 
             let parameter = kind.is_empty() && pick(5) == 0;
             let limit = kind != "optional " && pick(2) == 0;
-            let mut head = format!("    {kind}rule {name}{}", if parameter { "[상점 x]" } else { "" });
+            let mut head = format!(
+                "    {kind}rule {name}{}",
+                if parameter { "[상점 x]" } else { "" }
+            );
             if limit {
                 head += &format!(" limit({})", pick(3) + 1);
             }
@@ -202,14 +243,21 @@ fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
         out += "checkpoint c { a = 2; stage = s1; }\n";
     }
 
-    out += &format!("ending e1 when({}) {{ print($\"{{a}} {{f}}\"); if (f) {{ print($\"{{b * 2}}\"); }} }}\nending e2 when({});\n", condition(&mut pick), condition(&mut pick));
+    out += &format!(
+        "ending e1 when({}) {{ print($\"{{a}} {{f}}\"); if (f) {{ print($\"{{b * 2}}\"); }} }}\nending e2 when({});\n",
+        condition(&mut pick),
+        condition(&mut pick)
+    );
     if pick(2) == 0 {
         out += "ending e3;\n";
     }
 
     out += &format!("assert x1 invariably({});\n", condition(&mut pick));
     out += &format!("assert x2 possibly({});\n", condition(&mut pick));
-    out += &format!("assert x3 possibly(fires({})) || !possibly(ends(e1));\n", names[pick(names.len() as u64)]);
+    out += &format!(
+        "assert x3 possibly(fires({})) || !possibly(ends(e1));\n",
+        names[pick(names.len() as u64)]
+    );
     out
 }
 

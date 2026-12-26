@@ -42,8 +42,12 @@ impl Source {
     fn new(path: &Path, text: String, base: usize) -> Self {
         // A line ends at `\n`, at `\r\n` or at a `\r` alone, as the Language Server Protocol has it.
         let bytes = text.as_bytes();
-        let breaks = bytes.iter().enumerate().filter(|&(i, &byte)| byte == b'\n' || (byte == b'\r' && bytes.get(i + 1) != Some(&b'\n')));
-        let lines = std::iter::once(0).chain(breaks.map(|(i, _)| i + 1)).collect();
+        let breaks = bytes.iter().enumerate().filter(|&(i, &byte)| {
+            byte == b'\n' || (byte == b'\r' && bytes.get(i + 1) != Some(&b'\n'))
+        });
+        let lines = std::iter::once(0)
+            .chain(breaks.map(|(i, _)| i + 1))
+            .collect();
         let mut marks = Vec::with_capacity(text.len() / MARK + 1);
         let (mut characters, mut units) = (0, 0);
         for (i, c) in text.char_indices() {
@@ -55,7 +59,13 @@ impl Source {
             units += c.len_utf16();
         }
 
-        Source { path: path.to_path_buf(), text, base, lines, marks }
+        Source {
+            path: path.to_path_buf(),
+            text,
+            base,
+            lines,
+            marks,
+        }
     }
 
     // The zero-based line at a place in the text, and where that line starts.
@@ -74,17 +84,33 @@ impl Source {
             return self.text.len();
         };
 
-        if next >= 2 && &self.text.as_bytes()[next - 2..next] == b"\r\n" { next - 2 } else { next - 1 }
+        if next >= 2 && &self.text.as_bytes()[next - 2..next] == b"\r\n" {
+            next - 2
+        } else {
+            next - 1
+        }
     }
 
     // The characters and the UTF-16 units before a place.
     fn counts(&self, local: usize) -> (usize, usize) {
-        let Some(&(at, characters, units)) = self.marks.partition_point(|&(at, ..)| at <= local).checked_sub(1).and_then(|mark| self.marks.get(mark)) else {
+        let Some(&(at, characters, units)) = self
+            .marks
+            .partition_point(|&(at, ..)| at <= local)
+            .checked_sub(1)
+            .and_then(|mark| self.marks.get(mark))
+        else {
             return (0, 0);
         };
 
         let between = &self.text[at..local];
-        if between.is_ascii() { (characters + between.len(), units + between.len()) } else { (characters + between.chars().count(), units + between.encode_utf16().count()) }
+        if between.is_ascii() {
+            (characters + between.len(), units + between.len())
+        } else {
+            (
+                characters + between.chars().count(),
+                units + between.encode_utf16().count(),
+            )
+        }
     }
 
     // The characters and the UTF-16 units between two places.
@@ -102,13 +128,18 @@ pub struct SourceMap {
 
 impl SourceMap {
     pub fn add(&mut self, path: &Path, text: impl Into<String>) -> usize {
-        let base = self.files.last().map_or(0, |file| file.base + file.text.len() + 1);
+        let base = self
+            .files
+            .last()
+            .map_or(0, |file| file.base + file.text.len() + 1);
         self.files.push(Source::new(path, text.into(), base));
         base
     }
 
     pub fn file_of(&self, offset: usize) -> Option<usize> {
-        self.files.partition_point(|file| file.base <= offset).checked_sub(1)
+        self.files
+            .partition_point(|file| file.base <= offset)
+            .checked_sub(1)
     }
 
     fn locate(&self, offset: usize) -> Option<&Source> {
@@ -127,10 +158,17 @@ impl SourceMap {
     // Inverse of `position`; past the end of a line it clamps to the line end.
     pub fn offset(&self, file: usize, line: u32, character: u32) -> usize {
         let source = &self.files[file];
-        let (line_start, line_end) = (source.line_start(line as usize), source.line_end(line as usize));
+        let (line_start, line_end) = (
+            source.line_start(line as usize),
+            source.line_end(line as usize),
+        );
         // From the last mark inside the line before the place, or from the start of the line.
         let wanted = source.counts(line_start).1 + character as usize;
-        let mark = source.marks.partition_point(|&(_, _, units)| units <= wanted).checked_sub(1).map(|mark| source.marks[mark]);
+        let mark = source
+            .marks
+            .partition_point(|&(_, _, units)| units <= wanted)
+            .checked_sub(1)
+            .map(|mark| source.marks[mark]);
         let (mut local, mut units) = match mark {
             Some((at, _, units)) if at > line_start && at <= line_end => (at, units),
             _ => (line_start, source.counts(line_start).1),
@@ -149,19 +187,38 @@ impl SourceMap {
 }
 
 impl Diagnostic {
-    fn new(level: Level, message: impl Into<String>, span: Range<usize>, label: impl Into<String>) -> Self {
-        Self { level, message: message.into(), span, label: label.into(), notes: Vec::new() }
+    fn new(
+        level: Level,
+        message: impl Into<String>,
+        span: Range<usize>,
+        label: impl Into<String>,
+    ) -> Self {
+        Self {
+            level,
+            message: message.into(),
+            span,
+            label: label.into(),
+            notes: Vec::new(),
+        }
     }
 
     pub fn error(message: impl Into<String>, span: Range<usize>, label: impl Into<String>) -> Self {
         Self::new(Level::Error, message, span, label)
     }
 
-    pub fn warning(message: impl Into<String>, span: Range<usize>, label: impl Into<String>) -> Self {
+    pub fn warning(
+        message: impl Into<String>,
+        span: Range<usize>,
+        label: impl Into<String>,
+    ) -> Self {
         Self::new(Level::Warning, message, span, label)
     }
 
-    pub fn information(message: impl Into<String>, span: Range<usize>, label: impl Into<String>) -> Self {
+    pub fn information(
+        message: impl Into<String>,
+        span: Range<usize>,
+        label: impl Into<String>,
+    ) -> Self {
         Self::new(Level::Information, message, span, label)
     }
 
@@ -197,21 +254,41 @@ impl Diagnostic {
         let line_end = file.line_end(line_index);
         // A place on the line break of a line is shown at its end.
         let start = start.min(line_end);
-        let end = self.span.end.saturating_sub(file.base).min(line_end).max(start);
+        let end = self
+            .span
+            .end
+            .saturating_sub(file.base)
+            .min(line_end)
+            .max(start);
         let line_number = line_index + 1;
         let column = file.columns(line_start, start).0 + 1;
         // A long line is shown around the span, so a story written on one line does not print all of it for every message.
         let shown_start = chars_before(text, line_start, start, AROUND);
         let end = chars_after(text, start, end, 2 * AROUND);
         let shown_end = chars_after(text, end, line_end, AROUND);
-        let (opening, closing) = (if shown_start > line_start { "..." } else { "" }, if shown_end < line_end { "..." } else { "" });
+        let (opening, closing) = (
+            if shown_start > line_start { "..." } else { "" },
+            if shown_end < line_end { "..." } else { "" },
+        );
         let padding = opening.len() + display_width(&text[shown_start..start]);
         let carets = display_width(&text[start..end]).max(1);
         let gutter = " ".repeat(line_number.to_string().len());
 
-        let mut out = format!("{level}: {}\n{gutter}--> {}:{line_number}:{column}\n{gutter} |\n", self.message, file.path.display());
-        out += &format!("{line_number} | {opening}{}{closing}\n", text[shown_start..shown_end].replace('\t', "    "));
-        out += &format!("{gutter} | {}{} {}\n", " ".repeat(padding), "^".repeat(carets), self.label);
+        let mut out = format!(
+            "{level}: {}\n{gutter}--> {}:{line_number}:{column}\n{gutter} |\n",
+            self.message,
+            file.path.display()
+        );
+        out += &format!(
+            "{line_number} | {opening}{}{closing}\n",
+            text[shown_start..shown_end].replace('\t', "    ")
+        );
+        out += &format!(
+            "{gutter} | {}{} {}\n",
+            " ".repeat(padding),
+            "^".repeat(carets),
+            self.label
+        );
         for note in &self.notes {
             out += &format!("{gutter} = {note}\n");
         }
@@ -225,15 +302,24 @@ const AROUND: usize = 80;
 
 // Where the last `count` characters of `text[from..to]` start.
 fn chars_before(text: &str, from: usize, to: usize, count: usize) -> usize {
-    text[from..to].char_indices().rev().nth(count.saturating_sub(1)).map_or(from, |(at, _)| from + at)
+    text[from..to]
+        .char_indices()
+        .rev()
+        .nth(count.saturating_sub(1))
+        .map_or(from, |(at, _)| from + at)
 }
 
 // Where the first `count` characters of `text[from..to]` end.
 fn chars_after(text: &str, from: usize, to: usize, count: usize) -> usize {
-    text[from..to].char_indices().nth(count).map_or(to, |(at, _)| from + at)
+    text[from..to]
+        .char_indices()
+        .nth(count)
+        .map_or(to, |(at, _)| from + at)
 }
 
 // Terminal columns, so carets line up under wide Hangul characters.
 fn display_width(text: &str) -> usize {
-    text.chars().map(|c| if c == '\t' { 4 } else { c.width().unwrap_or(0) }).sum()
+    text.chars()
+        .map(|c| if c == '\t' { 4 } else { c.width().unwrap_or(0) })
+        .sum()
 }
