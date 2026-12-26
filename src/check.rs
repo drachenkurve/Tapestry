@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::diagnostic::Diagnostic;
 use crate::memory;
-use crate::model::{Assert, Change, Check, Code, Fault, Fired, Claim, Reason, Model, Op, Part, Rule, State, StepBuffers, ValueKind};
+use crate::model::{Assert, Change, Check, Code, Fault, Fired, Claim, Memo, Reason, Model, Op, Part, ReadSets, Rule, State, StepBuffers, ValueKind};
 use crate::profile::{self, Judged};
 use crate::report::Report;
 use crate::search::{Choices, Graph, Search, Stop, Visit, explore, forget, on_threads, real_state};
@@ -333,8 +333,13 @@ struct Findings<'a> {
     missed: Vec<Option<(Vec<usize>, bool)>>,
     // For each claim that is an `inevitably`, the states that get there, for what is shown when an assert breaks it inside `invariably`.
     labels: Vec<Vec<u8>>,
-    // For each claim with a condition, the first state where working out the condition failed, and why.
-    claim_faults: Vec<Option<(usize, Box<Fault>)>>,
+    // For each claim whose condition failed somewhere, a state for each state: one a play from there gets to where the condition failed, which is why the claim failed there.
+    claim_failed: Vec<Option<Vec<u32>>>,
+    // For each claim about firing, and for each set of firings, the states where working out which instance is picked failed.
+    picks_failed: Vec<Vec<usize>>,
+    firings_failed: Vec<Vec<usize>>,
+    // What the calls of the codes run on a state gave, kept between states so its memory is reused.
+    memo: Memo,
 }
 
 impl<'a> Findings<'a> {
@@ -354,6 +359,7 @@ impl<'a> Findings<'a> {
                 let place = *places.entry(fired).or_insert_with(|| {
                     findings.firing_rules.push(fired);
                     findings.firings.push(Vec::new());
+                    findings.firings_failed.push(Vec::new());
                     findings.firing_rules.len() - 1
                 });
                 findings.firings_of[claim] = place;
@@ -381,35 +387,43 @@ impl<'a> Findings<'a> {
             applied: vec![None; model.schemas.len()],
             terminal: Vec::new(),
             unsure: HashSet::new(),
-            later: [&model.invariably, &model.possibly].map(|codes| codes.iter().map(|code| code.reads().any(|place| place >= model.variables.len())).collect()),
+            later: [&model.invariably, &model.possibly].map(|codes| codes.iter().map(|code| code.own_reads().iter().any(|&place| place >= model.variables.len())).collect()),
             from_start: 0,
             holds_at: vec![Vec::new(); model.claims.len()],
             fires: model.claims.iter().enumerate().filter_map(|(claim, asked)| if let Claim::Fires(fired) = *asked { Some((claim, fired)) } else { None }).collect(),
             firing_rules: Vec::new(),
             firings: Vec::new(),
+            firings_failed: Vec::new(),
             firings_of: vec![usize::MAX; model.claims.len()],
             ends_from_start: Vec::new(),
             missed: vec![None; model.claims.len()],
             labels: Vec::new(),
-            claim_faults: vec![None; model.claims.len()],
+            claim_failed: vec![None; model.claims.len()],
+            picks_failed: vec![Vec::new(); model.claims.len()],
+            memo: Memo::default(),
         }
     }
 
     // Whether a choice is a firing of the rule a claim names, in this state: one that indexes following the state pick is picked here.
-    fn named(&mut self, fired: Fired, at: usize, state: &State) -> impl Fn(usize) -> bool + use<'a> {
+    // The flag says that working out which one is picked failed here; that is shown only where the claim is read.
+    fn named(&self, fired: Fired, state: &State, memo: &mut Memo) -> (impl Fn(usize) -> bool + use<'a>, bool) {
         let model = self.model;
-        let picked = match fired {
-            Fired::Picked(pick) => self.judge(at, model.picks[pick].code.value(state)).and_then(|place| usize::try_from(place).ok()).and_then(|place| model.picks[pick].rules.get(place).copied()),
-            _ => None,
+        let (picked, failed) = match fired {
+            Fired::Picked(pick) => match model.picks[pick].code.value_in(state, memo) {
+                Ok(place) => (usize::try_from(place).ok().and_then(|place| model.picks[pick].rules.get(place).copied()), false),
+                Err(_) => (None, true),
+            },
+            _ => (None, false),
         };
-        move |rule: usize| {
+        let named = move |rule: usize| {
             !model.rules[rule].declines
                 && match fired {
                     Fired::Schema(schema) => schema == model.rules[rule].schema,
                     Fired::Instance(instance) => instance == rule,
                     Fired::Picked(_) => picked == Some(rule),
                 }
-        }
+        };
+        (named, failed)
     }
 
     // The answer, or None after keeping why there is none.
@@ -447,14 +461,17 @@ impl Visit for Findings<'_> {
             self.unsure.extend(choices.iter().filter(|(_, sure, _)| !sure).map(|(rule, ..)| *rule));
         }
 
+        // The codes below all run on this state, so a function they call is worked out once.
+        let mut memo = std::mem::take(&mut self.memo);
+        memo.clear();
         for (i, condition) in model.invariably.iter().enumerate() {
-            if from_start && !self.later[0][i] && self.invariably_broken[i].is_none() && self.judge_condition(0, i, at, condition.holds(state)) == Some(false) {
+            if from_start && !self.later[0][i] && self.invariably_broken[i].is_none() && self.judge_condition(0, i, at, condition.holds_in(state, &mut memo)) == Some(false) {
                 self.invariably_broken[i] = Some(at);
             }
         }
 
         for (i, condition) in model.possibly.iter().enumerate() {
-            if from_start && !self.later[1][i] && self.possibly_at[i].is_none() && self.judge_condition(1, i, at, condition.holds(state)) == Some(true) {
+            if from_start && !self.later[1][i] && self.possibly_at[i].is_none() && self.judge_condition(1, i, at, condition.holds_in(state, &mut memo)) == Some(true) {
                 self.possibly_at[i] = Some(at);
             }
         }
@@ -464,18 +481,30 @@ impl Visit for Findings<'_> {
         if from_start {
             for i in 0..self.fires.len() {
                 let (claim, fired) = self.fires[i];
-                let named = self.named(fired, at, state);
+                let (named, failed) = self.named(fired, state, &mut memo);
+                if failed {
+                    self.picks_failed[claim].push(at);
+                    continue;
+                }
+
+                // A choice whose change goes out of range does not fire: that is reported on its own.
                 let sure = choices.iter().filter(|(rule, _, next)| next.is_ok() && named(*rule)).map(|(_, sure, _)| *sure).reduce(|a, b| a || b);
                 self.holds_at[claim].extend(sure.map(|sure| (at, sure)));
             }
 
             for i in 0..self.firing_rules.len() {
-                let named = self.named(self.firing_rules[i], at, state);
+                let (named, failed) = self.named(self.firing_rules[i], state, &mut memo);
+                if failed {
+                    self.firings_failed[i].push(at);
+                    continue;
+                }
+
                 let firings: Vec<(usize, usize, bool)> = choices.iter().filter(|(rule, ..)| named(*rule)).filter_map(|(_, sure, next)| next.as_ref().ok().map(|&next| (at, next, *sure))).collect();
                 self.firings[i].extend(firings);
             }
         }
 
+        self.memo = memo;
         for (rule, _, next) in choices {
             let schema = model.rules[*rule].schema;
             if from_start && !model.rules[*rule].declines {
@@ -597,7 +626,7 @@ fn trace_and(model: &Model, graph: &Graph, at: usize, last: Option<usize>) -> St
 
 // Where `invariably` breaks because an `inevitably` inside it does not hold, how a play goes on from there without it.
 fn missed_after(model: &Model, search: &Search, graph: &Graph, findings: &Findings, condition: usize, at: usize) -> Vec<String> {
-    let reads: HashSet<usize> = model.invariably[condition].reads().collect();
+    let reads: HashSet<usize> = model.invariably[condition].own_reads().into_iter().collect();
     let mut notes = Vec::new();
     for (claim, inevitable) in findings.labels.iter().enumerate().filter(|(claim, _)| matches!(model.claims[*claim], Claim::Inevitably(_))) {
         if !reads.contains(&(model.variables.len() + claim)) || inevitable[at] == YES {
@@ -721,13 +750,14 @@ pub fn check_unmasked(model: &Model) -> (Vec<Diagnostic>, Summary) {
 // Endings and asserts can look at any state, so what they read is never forgotten.
 fn forgotten_from(model: &Model) -> Vec<Bits> {
     let mut everywhere = Bits::new(model.variables.len());
-    mark(model, judging(model), &mut everywhere);
+    let mut sets = ReadSets::default();
+    mark(model, &mut sets, judging(model), &mut everywhere);
     let mut read = vec![everywhere; model.stages.len()];
     let mut next = vec![Vec::new(); model.stages.len()];
     for (at, stage) in model.stages.iter().enumerate() {
         for &rule in stage.rules.iter().chain(&stage.fallback) {
             let rule = &model.rules[rule];
-            mark(model, rule_codes(rule, false), &mut read[at]);
+            mark(model, &mut sets, rule_codes(rule, false), &mut read[at]);
             if let Some((counter, _)) = rule.limit {
                 read[at].insert(counter);
             }
@@ -856,6 +886,16 @@ fn judge_claims(model: &Model, graph: &Graph, findings: &mut Findings, search: &
                 there.iter().for_each(|&(at, _)| may[at] = YES);
                 let mut sure = vec![NO; states];
                 there.iter().filter(|(_, sure)| *sure).for_each(|&(at, _)| sure[at] = YES);
+                // Where the instance could not be picked the claim fails, and why is the pick itself.
+                if !findings.picks_failed[claim].is_empty() {
+                    let mut failed = vec![NONE; states];
+                    for &at in &findings.picks_failed[claim] {
+                        (may[at], sure[at], failed[at]) = (FAILED, FAILED, PICKED);
+                    }
+
+                    findings.claim_failed[claim] = Some(failed);
+                }
+
                 (may, sure)
             }
             Claim::FiresThen(_, condition) => {
@@ -863,8 +903,20 @@ fn judge_claims(model: &Model, graph: &Graph, findings: &mut Findings, search: &
                 let mut wanted = vec![false; states];
                 let firings = &findings.firings[findings.firings_of[claim]];
                 firings.iter().for_each(|&(_, to, _)| wanted[to] = true);
-                let (holds, failed) = holding(graph, &model.nested[condition], &claims, threads, &wanted);
-                findings.claim_faults[claim] = failed;
+                let holds = holding(graph, &model.nested[condition], &claims, threads, &wanted);
+                let picks_failed = &findings.firings_failed[findings.firings_of[claim]];
+                if holds.contains(&FAILED) || !picks_failed.is_empty() {
+                    let mut failed = vec![NONE; states];
+                    for &(from, to, _) in &findings.firings[findings.firings_of[claim]] {
+                        if holds[to] == FAILED && failed[from] == NONE {
+                            failed[from] = to as u32;
+                        }
+                    }
+
+                    picks_failed.iter().for_each(|&at| failed[at] = PICKED);
+                    findings.claim_failed[claim] = Some(failed);
+                }
+
                 let mut may = vec![NO; states];
                 let mut sure = vec![NO; states];
                 for &(from, to, certain) in &findings.firings[findings.firings_of[claim]] {
@@ -874,12 +926,17 @@ fn judge_claims(model: &Model, graph: &Graph, findings: &mut Findings, search: &
                     }
                 }
 
+                // Where the instance could not be picked the claim fails.
+                for &at in picks_failed {
+                    (may[at], sure[at]) = (FAILED, FAILED);
+                }
+
                 (may, sure)
             }
             Claim::Possibly(condition) | Claim::Invariably(condition) => {
                 let invariably = matches!(asked, Claim::Invariably(_));
-                let (holds, failed) = holding(graph, &model.nested[condition], &claims, threads, &from_start);
-                findings.claim_faults[claim] = failed;
+                let holds = holding(graph, &model.nested[condition], &claims, threads, &from_start);
+                findings.claim_failed[claim] = failed_from(&findings.edges, &holds, &back, search.stop);
                 // `invariably(c)` is `!possibly(!c)`.
                 let target: Vec<u8> = if invariably { holds.into_iter().map(negated).collect() } else { holds };
                 let may = reach(&findings.edges, &target, false, &back, search.stop);
@@ -893,8 +950,8 @@ fn judge_claims(model: &Model, graph: &Graph, findings: &mut Findings, search: &
                     return Err(Unsure::States(unsure_from(&findings.edges, 0..count)));
                 }
 
-                let (holds, failed) = holding(graph, &model.nested[condition], &claims, threads, &from_start);
-                findings.claim_faults[claim] = failed;
+                let holds = holding(graph, &model.nested[condition], &claims, threads, &from_start);
+                findings.claim_failed[claim] = failed_from(&findings.edges, &holds, &back, search.stop);
                 let yes = findings.edges.inevitable(&holds.iter().map(|&label| label == YES).collect::<Vec<bool>>(), &back, search.stop);
                 let inevitable = if holds.contains(&FAILED) {
                     let maybe = findings.edges.inevitable(&holds.iter().map(|&label| label != NO).collect::<Vec<bool>>(), &back, search.stop);
@@ -927,7 +984,7 @@ fn judge_claims(model: &Model, graph: &Graph, findings: &mut Findings, search: &
         }
 
         if count > 0 && claims[claim][0] == FAILED
-            && let Some((at, fault)) = findings.claim_faults[claim].clone()
+            && let Some((at, fault)) = claim_fault(model, graph, &claims, &findings.claim_failed, claim, 0)
         {
             findings.judging_faults.entry(fault.place()).or_insert((at, fault));
         }
@@ -1006,25 +1063,93 @@ fn reach(edges: &Edges, labels: &[u8], only_sure: bool, back: &Back, stop: &Stop
 }
 
 // The fault behind one that reads a claim whose condition failed, through every claim on the way, with the state where it came up.
-fn behind(model: &Model, findings: &Findings, mut at: usize, mut fault: Box<Fault>) -> (usize, Box<Fault>) {
+// Each claim is followed from the state where it was read, to a state a play from there gets to where its condition failed.
+fn behind(model: &Model, graph: &Graph, findings: &Findings, mut at: usize, mut fault: Box<Fault>) -> (usize, Box<Fault>) {
     for _ in 0..model.claims.len() {
         let Reason::Claim(place) = fault.reason else {
             break;
         };
 
-        let Some((inner_at, inner)) = (place as usize).checked_sub(model.variables.len()).and_then(|claim| findings.claim_faults.get(claim).cloned().flatten()) else {
+        let Some(inner) = (place as usize).checked_sub(model.variables.len()).and_then(|claim| claim_fault(model, graph, &findings.labels, &findings.claim_failed, claim, at)) else {
             break;
         };
 
-        (at, fault) = (inner_at, inner);
+        (at, fault) = inner;
     }
 
     (at, fault)
 }
 
+// No state, and in place of one, that working out which instance a claim about firing picks failed in the state itself.
+const NONE: u32 = u32::MAX;
+const PICKED: u32 = u32::MAX - 1;
+
+// For each state, a state a play from it gets to where the condition failed; None where it failed nowhere.
+fn failed_from(edges: &Edges, holds: &[u8], back: &Back, stop: &Stop) -> Option<Vec<u32>> {
+    if !holds.contains(&FAILED) {
+        return None;
+    }
+
+    let mut found: Vec<u32> = (0..holds.len()).map(|at| if holds[at] == FAILED { at as u32 } else { NONE }).collect();
+    // Most edges lead to a state found later, so one pass from the back finds nearly all; the rest goes back along the edges, from a list.
+    for state in (0..holds.len()).rev() {
+        if found[state] == NONE
+            && let Some(to) = edges.of(state).iter().map(|&to| (to & !SURE) as usize).find(|&to| found[to] != NONE)
+        {
+            found[state] = found[to];
+        }
+    }
+
+    let Some((start, before)) = back.get(edges, holds.len(), false, stop) else {
+        return Some(found);
+    };
+
+    let mut queue: Vec<usize> = (0..holds.len()).filter(|&at| found[at] != NONE).collect();
+    while let Some(state) = queue.pop() {
+        for &previous in &before[start[state]..start[state + 1]] {
+            if found[previous as usize] == NONE {
+                found[previous as usize] = found[state];
+                queue.push(previous as usize);
+            }
+        }
+    }
+
+    Some(found)
+}
+
+// Why a claim failed where it was read: the fault of its condition in the state that explains it, worked out again there.
+fn claim_fault(model: &Model, graph: &Graph, labels: &[Vec<u8>], failed: &[Option<Vec<u32>>], claim: usize, at: usize) -> Option<(usize, Box<Fault>)> {
+    let there = *failed.get(claim)?.as_ref()?.get(at)?;
+    if there == NONE {
+        return None;
+    }
+
+    if there == PICKED {
+        let (Claim::Fires(Fired::Picked(pick)) | Claim::FiresThen(Fired::Picked(pick), _)) = model.claims[claim] else {
+            return None;
+        };
+
+        let mut state = vec![0; graph.states.width()];
+        graph.states.read_front(at, &mut state);
+        return model.picks[pick].code.value(&state).err().map(|fault| (at, fault));
+    }
+
+    let condition = match model.claims[claim] {
+        Claim::Possibly(condition) | Claim::Invariably(condition) | Claim::Inevitably(condition) | Claim::FiresThen(_, condition) => condition,
+        Claim::Ends(_) | Claim::Fires(_) => return None,
+    };
+    let code = &model.nested[condition];
+    let variables = graph.states.width() - 1;
+    let read = claims_read(code, variables);
+    let mut state = vec![0; variables + 1 + read.last().map_or(0, |&claim| claim + 1)];
+    graph.states.read_front(there as usize, &mut state);
+    read.iter().for_each(|&claim| state[variables + 1 + claim] = labels.get(claim).map_or(0, |labels| i64::from(labels[there as usize])));
+    code.holds(&state).err().map(|fault| (there as usize, fault))
+}
+
 // The places among the claims of those a code reads.
 fn claims_read(code: &Code, variables: usize) -> Vec<usize> {
-    let mut read: Vec<usize> = code.reads().filter_map(|place| place.checked_sub(variables)).collect();
+    let mut read: Vec<usize> = code.own_reads().into_iter().filter_map(|place| place.checked_sub(variables)).collect();
     read.sort_unstable();
     read.dedup();
     read
@@ -1072,21 +1197,19 @@ fn unsure_from(edges: &Edges, from: impl Iterator<Item = usize>) -> Vec<usize> {
 
 // The states where a condition holds, with the claims worked out before it behind the variables.
 // Where it fails it does not hold; the first fault of each place is kept, of those in states where its answer matters.
-fn holding(graph: &Graph, code: &Code, claims: &[Vec<u8>], threads: usize, wanted: &[bool]) -> (Vec<u8>, Option<(usize, Box<Fault>)>) {
+fn holding(graph: &Graph, code: &Code, claims: &[Vec<u8>], threads: usize, wanted: &[bool]) -> Vec<u8> {
     // The claims it reads, by their place among the claims: only those are put behind the variables.
     let variables = graph.states.width() - 1;
     let read = claims_read(code, variables);
     struct Slice {
         range: std::ops::Range<usize>,
         holds: Vec<u8>,
-        // The first fault in the slice.
-        first: Option<(usize, Box<Fault>)>,
     }
 
     let states = graph.states.len();
     // A slice is worth a thread of its own only with a block of states in it.
     let each = states.div_ceil(threads.max(1)).max(BLOCK);
-    let mut parts: Vec<Slice> = (0..states.div_ceil(each)).map(|i| Slice { range: i * each..((i + 1) * each).min(states), holds: Vec::new(), first: None }).collect();
+    let mut parts: Vec<Slice> = (0..states.div_ceil(each)).map(|i| Slice { range: i * each..((i + 1) * each).min(states), holds: Vec::new() }).collect();
     // Long enough for the last claim it reads, and no longer: there can be many claims.
     let width = variables + 1 + read.last().map_or(0, |&claim| claim + 1);
     on_threads(&mut parts, |_, part| {
@@ -1102,24 +1225,18 @@ fn holding(graph: &Graph, code: &Code, claims: &[Vec<u8>], threads: usize, wante
             read.iter().for_each(|&claim| state[variables + 1 + claim] = i64::from(claims[claim][at]));
             let label = match code.holds(&state) {
                 Ok(holds) => u8::from(holds),
-                Err(fault) => {
-                    part.first.get_or_insert((at, fault));
-                    FAILED
-                }
+                Err(_) => FAILED,
             };
             part.holds.push(label);
         }
     });
 
-    // The slices come in the order of their states, so the first fault is the same whatever the number of threads.
     let mut holds = Vec::with_capacity(states);
-    let mut first = None;
     for part in parts {
         holds.extend(part.holds);
-        first = first.or(part.first);
     }
 
-    (holds, first)
+    holds
 }
 
 // The first state where each condition comes out so that it decides, and what failed on the way.
@@ -1193,7 +1310,7 @@ fn witness(model: &Model, graph: &Graph, mask: &[bool], owners: &[Option<usize>]
 fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<usize>]) -> Result<(Vec<Diagnostic>, Summary), Vec<usize>> {
     let mask = search.mask;
     let mut ending_reads = Bits::new(model.variables.len());
-    mark(model, model.endings.iter().map(|e| &e.condition), &mut ending_reads);
+    mark(model, &mut ReadSets::default(), model.endings.iter().map(|e| &e.condition), &mut ending_reads);
     let told_apart: Vec<usize> = ending_reads.iter().collect();
     let (mut graph, mut findings) = explore(model, search, || Findings::new(model, &told_apart));
     // What comes after the search takes long in a large one too, so it asks between its parts whether to go on.
@@ -1356,7 +1473,7 @@ fn check_masked(whole: &Model, model: &Model, search: &Search, owners: &[Option<
     // A fault in reading a claim is shown as the fault inside it, once however many read it.
     let mut shown = BTreeMap::new();
     for (at, fault) in findings.judging_faults.values() {
-        let (at, fault) = behind(model, &findings, *at, fault.clone());
+        let (at, fault) = behind(model, &graph, &findings, *at, fault.clone());
         let kept = shown.entry(fault.place()).or_insert((at, fault.clone()));
         if at < kept.0 {
             *kept = (at, fault);
@@ -1563,8 +1680,8 @@ fn counter_cost(model: &Model, graph: &Graph, threads: usize, stop: &Stop) -> Op
 }
 
 // Marks every variable the codes look at; the places after the variables are local consts.
-fn mark<'a>(model: &Model, codes: impl Iterator<Item = &'a Code>, read: &mut Bits) {
-    codes.flat_map(Code::reads).filter(|&variable| variable < model.variables.len()).for_each(|variable| read.insert(variable));
+fn mark<'a>(model: &Model, sets: &mut ReadSets, codes: impl Iterator<Item = &'a Code>, read: &mut Bits) {
+    codes.flat_map(|code| sets.of(code)).filter(|&variable| variable < model.variables.len()).for_each(|variable| read.insert(variable));
 }
 
 // The condition of a rule, and every number and condition in its effects.
@@ -1594,7 +1711,7 @@ fn judging(model: &Model) -> impl Iterator<Item = &Code> {
 // Variables that nothing reads: no condition, effect amount, ending, assert or `print` looks at them.
 fn unread(model: &Model) -> Vec<Diagnostic> {
     let mut read = Bits::new(model.variables.len());
-    mark(model, model.rules.iter().flat_map(|rule| rule_codes(rule, true)).chain(judging(model)), &mut read);
+    mark(model, &mut ReadSets::default(), model.rules.iter().flat_map(|rule| rule_codes(rule, true)).chain(judging(model)), &mut read);
 
     // An indexed declaration counts as read if any of its instances is.
     let mut read_declarations = HashSet::new();

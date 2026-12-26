@@ -1006,7 +1006,8 @@ impl Server {
             let offset = analysis.map.offset(file, position.position.line, position.position.character);
             let (tokens, _) = lexer::tokenize(&source.text, source.base);
             let is_inner = |symbol: &Symbol| matches!(symbol.kind, SymbolKind::Parameter | SymbolKind::Local);
-            let inner = index.names.symbols.iter().filter(|s| s.module == file && is_inner(s) && reaches(&tokens, s, offset));
+            let scope = Scope::new(&tokens, offset);
+            let inner = index.names.symbols.iter().filter(|s| s.module == file && is_inner(s) && scope.reaches(s));
             let mut seen = HashSet::new();
             for declared in inner.chain(index.names.visible(file).filter(|s| !is_inner(s))) {
                 if seen.insert(declared.name.clone()) {
@@ -1058,39 +1059,74 @@ impl Server {
     }
 }
 
-// Whether a parameter or a `const` in a block can be used at this offset.
-fn reaches(tokens: &[Token], declared: &Symbol, offset: usize) -> bool {
-    let Some(at) = tokens.iter().position(|token| token.span == declared.span).filter(|_| declared.span.end <= offset) else {
-        return false;
-    };
+// Which parameters and local consts are in scope at a place, worked out with one walk over the tokens before it.
+// A parameter of `fold.all(T x, ...)` lasts for its brackets, another parameter up to the end of the block behind it, and a local const up to the end of its block.
+pub(crate) struct Scope<'t> {
+    tokens: &'t [Token],
+    offset: usize,
+    // The depth of the brackets after each token before the place, and the least of it from each token on.
+    depth: Vec<i64>,
+    least_depth: Vec<i64>,
+    // The same for twice the depth, one less at a `}` or `;`: where a parameter's block or declaration ends.
+    least_end: Vec<i64>,
+    // The innermost bracket open before each token, by its place.
+    opener: Vec<Option<usize>>,
+}
 
-    // The parameter of `fold.all(T x, ...)` lasts for its expression, any other one up to the end of the block behind it.
-    let is_parameter = declared.kind == SymbolKind::Parameter;
-    let is_word = |token: &Token, words: &[&str]| matches!(&token.kind, TokenKind::Word(word) if words.contains(&word.as_str()));
-    let opening = tokens[..at].iter().rposition(|token| token.kind == TokenKind::Symbol("(")).unwrap_or(0);
-    let folds = is_parameter && opening > 0 && is_word(&tokens[opening - 1], &["all", "any", "count", "sum", "min", "max"]);
-    let mut depth = i32::from(is_parameter);
-    for token in tokens[at + 1..].iter().take_while(|token| token.span.start < offset) {
-        let TokenKind::Symbol(symbol) = token.kind else {
-            continue;
-        };
+impl<'t> Scope<'t> {
+    pub(crate) fn new(tokens: &'t [Token], offset: usize) -> Self {
+        let before = tokens.partition_point(|token| token.span.start < offset);
+        let (mut depth, mut opener, mut open) = (Vec::with_capacity(before), Vec::with_capacity(before), Vec::new());
+        let mut level = 0i64;
+        for (at, token) in tokens[..before].iter().enumerate() {
+            opener.push(open.last().copied());
+            match token.kind {
+                TokenKind::Symbol("(" | "[" | "{") => {
+                    level += 1;
+                    open.push(at);
+                }
+                TokenKind::Symbol(")" | "]" | "}") => {
+                    level -= 1;
+                    open.pop();
+                }
+                _ => {}
+            }
 
-        if folds && depth == 0 && symbol == "{" {
-            return false;
+            depth.push(level);
         }
 
-        depth += match symbol {
-            "(" | "[" | "{" => 1,
-            ")" | "]" | "}" => -1,
-            _ => 0,
-        };
-
-        if depth < 0 || (is_parameter && depth == 0 && matches!(symbol, "}" | ";")) {
-            return false;
+        let ends = |at: usize| matches!(tokens[at].kind, TokenKind::Symbol("}" | ";"));
+        let (mut least_depth, mut least_end) = (vec![i64::MAX; before + 1], vec![i64::MAX; before + 1]);
+        for at in (0..before).rev() {
+            least_depth[at] = least_depth[at + 1].min(depth[at]);
+            least_end[at] = least_end[at + 1].min(2 * depth[at] + i64::from(!ends(at)));
         }
+
+        Scope { tokens, offset, depth, least_depth, least_end, opener }
     }
 
-    true
+    pub(crate) fn reaches(&self, declared: &Symbol) -> bool {
+        if declared.span.end > self.offset {
+            return false;
+        }
+
+        let at = self.tokens.partition_point(|token| token.span.start < declared.span.start);
+        if at >= self.depth.len() || self.tokens[at].span != declared.span {
+            return false;
+        }
+
+        let is_word = |token: &Token, words: &[&str]| matches!(&token.kind, TokenKind::Word(word) if words.contains(&word.as_str()));
+        let folds = declared.kind == SymbolKind::Parameter
+            && self.opener[at].is_some_and(|open| self.tokens[open].kind == TokenKind::Symbol("(") && open > 0 && is_word(&self.tokens[open - 1], &["all", "any", "count", "sum", "min", "max"]));
+        if declared.kind != SymbolKind::Parameter || folds {
+            // Its block, or the brackets of its fold, stays open.
+            return self.least_depth[at + 1] >= self.depth[at];
+        }
+
+        // Outside its brackets, its block never closes and no declaration ends.
+        let outside = self.depth[at] - 1;
+        self.least_end[at + 1] > 2 * outside
+    }
 }
 
 // What the editor shows when a panic ended the work: the same story crashes again, so it stands until the story changes.
@@ -1447,7 +1483,10 @@ mod tests {
         let index = Index::new(&load::load(Path::new("main.tap"), &mut SourceMap::default(), &Only(source)).unwrap());
         let offered = |before: &str| -> Vec<&str> {
             let offset = source.find(before).unwrap() + before.len();
-            index.names.symbols.iter().filter(|s| matches!(s.kind, SymbolKind::Parameter | SymbolKind::Local) && reaches(&tokens, s, offset)).map(|s| s.name.as_str()).collect()
+            {
+                let scope = Scope::new(&tokens, offset);
+                index.names.symbols.iter().filter(|s| matches!(s.kind, SymbolKind::Parameter | SymbolKind::Local) && scope.reaches(s)).map(|s| s.name.as_str()).collect()
+            }
         };
         assert_eq!(offered(", 떠남["), ["누구", "모두"]);
         assert_eq!(offered("{ const"), ["누구"]);

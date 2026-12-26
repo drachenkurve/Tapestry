@@ -329,7 +329,7 @@ Inside a claim, a condition can also ask:
 | | holds in a state where |
 | --- | --- |
 | `ends(e)` | the play has ended, in the ending `e`; `ends` alone, in any ending |
-| `fires(r)` | the rule `r` can fire; with `[ ]`, that one instance, also one an index picks by the state |
+| `fires(r)` | the rule `r` can fire without an error; with `[ ]`, that one instance, also one an index picks by the state |
 | `fires(r, c)` | some firing of `r` leads to a state where `c` holds |
 
 Claims nest freely. In a story with an ending `peace` and a last stage `finale`:
@@ -355,7 +355,7 @@ assert loan_is_repaid invariably(!loan_taken || inevitably(loan_paid));
 ```
 
 - Each claim joined by `&&` is about plays of its own: `possibly(ends(both_done)) && possibly(fires(shoot_tenpenny))` holds when one play reaches the ending and another fires the rule. `fires(r, c)` asks about one play.
-- `fires(r)` says the rule is a choice in that state. `inevitably(fires(r))` is therefore not "every play fires it": a play can come where it could fire and choose something else. To ask that, have the rule set a flag and ask `inevitably(flag)`.
+- `fires(r)` says the rule is a choice in that state that fires without an error; one whose change goes out of range is reported as that error. `inevitably(fires(r))` is therefore not "every play fires it": a play can come where it could fire and choose something else. To ask that, have the rule set a flag and ask `inevitably(flag)`.
 - There is some play that never loses a condition: `!inevitably(!c)`.
 - A fault inside a claim, such as a division by zero, is shown only where a condition reads that claim: `invariably(true || possibly(1 / n > 0))` reports nothing. Where some play gets to a state where it holds, it holds, whatever fails elsewhere.
 - The claims of an assert, and the "unreachable" and "never fires" diagnostics, look only at plays from `start`.

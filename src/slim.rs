@@ -1,7 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::model::{Change, Code, Model, Op, Part, Rule};
+use crate::model::{Change, Code, Model, Op, Part, ReadSets, Rule};
 
 const NEVER: [Op; 1] = [Op::Constant(false)];
 const ALWAYS: [Op; 1] = [Op::Constant(true)];
@@ -13,44 +14,43 @@ pub fn slim(model: &Model) -> Model {
     let count = model.variables.len();
     let mut writes = vec![0usize; count];
     let mut readers = vec![Vec::new(); count];
+    let mut sets = ReadSets::default();
     for (index, rule) in model.rules.iter().enumerate() {
         written(rule).for_each(|variable| writes[variable] += 1);
-        rule_codes(rule).flat_map(Code::reads).filter(|&variable| variable < count).for_each(|variable| readers[variable].push(index));
+        let mut read: Vec<usize> = rule_codes(rule).flat_map(|code| sets.of(code)).filter(|&variable| variable < count).collect();
+        read.sort_unstable();
+        read.dedup();
+        read.into_iter().for_each(|variable| readers[variable].push(index));
     }
 
-    let mut fixed: Vec<Option<i64>> = vec![None; count];
     let starts_fixed: Vec<bool> =
         model.variables.iter().enumerate().map(|(v, variable)| model.checkpoints.iter().all(|checkpoint| checkpoint.state[v + 1] == variable.initial)).collect();
-    let mut unwritten: Vec<usize> = (0..count).filter(|&v| writes[v] == 0).collect();
-    let mut changed: Vec<usize> = (0..model.rules.len()).collect();
+    let mut fixed: Vec<Option<i64>> = (0..count).map(|v| (writes[v] == 0 && starts_fixed[v]).then_some(model.variables[v].initial)).collect();
     // A rule that never applies writes nothing, which can fix more variables, which can settle more rules.
-    while !changed.is_empty() {
-        for variable in unwritten.drain(..).filter(|&v| starts_fixed[v]) {
-            fixed[variable] = Some(model.variables[variable].initial);
-        }
+    // Rules wait by their size, smallest first: a large rule that reads many variables settled one after another is settled once after them, not again for each.
+    let size = |rule: &Rule| rule_codes(rule).map(|code| code.steps.len()).sum::<usize>();
+    let mut waiting: BinaryHeap<Reverse<(usize, usize)>> = model.rules.iter().enumerate().map(|(index, rule)| Reverse((size(rule), index))).collect();
+    let mut queued = vec![true; model.rules.len()];
+    while let Some(Reverse((_, index))) = waiting.pop() {
+        queued[index] = false;
+        let rule = &mut model.rules[index];
+        let before: Vec<usize> = written(rule).collect();
+        settle_rule(rule, &fixed);
+        written(rule).for_each(|variable| writes[variable] += 1);
+        for variable in before {
+            writes[variable] -= 1;
+            if writes[variable] > 0 || !starts_fixed[variable] || fixed[variable].is_some() {
+                continue;
+            }
 
-        let mut lost = Vec::new();
-        for index in changed.drain(..) {
-            let rule = &mut model.rules[index];
-            let before: Vec<usize> = written(rule).collect();
-            settle_rule(rule, &fixed);
-            written(rule).for_each(|variable| writes[variable] += 1);
-            for variable in before {
-                writes[variable] -= 1;
-                if writes[variable] == 0 {
-                    lost.push(variable);
+            fixed[variable] = Some(model.variables[variable].initial);
+            for reader in std::mem::take(&mut readers[variable]) {
+                if !queued[reader] {
+                    queued[reader] = true;
+                    waiting.push(Reverse((size(&model.rules[reader]), reader)));
                 }
             }
         }
-
-        unwritten = lost;
-        changed = unwritten.iter().filter(|&&v| starts_fixed[v]).flat_map(|&v| std::mem::take(&mut readers[v])).collect();
-        changed.sort_unstable();
-        changed.dedup();
-    }
-
-    for variable in unwritten.into_iter().filter(|&v| starts_fixed[v]) {
-        fixed[variable] = Some(model.variables[variable].initial);
     }
 
     model.invariably.iter_mut().chain(&mut model.possibly).chain(&mut model.nested).for_each(|condition| settle_condition(condition, &fixed));
@@ -69,7 +69,8 @@ pub fn slim(model: &Model) -> Model {
 fn drop_unused(model: &mut Model, writes: &[usize]) {
     let count = writes.len();
     let mut used: Vec<bool> = writes.iter().map(|&writes| writes > 0).collect();
-    codes(model).into_iter().flat_map(|code| code.reads()).filter(|&v| v < count).for_each(|v| used[v] = true);
+    let mut sets = ReadSets::default();
+    codes(model).into_iter().flat_map(|code| sets.of(code)).filter(|&v| v < count).for_each(|v| used[v] = true);
     for (v, used) in used.iter_mut().enumerate() {
         *used |= model.checkpoints.iter().any(|checkpoint| checkpoint.state[v + 1] != model.variables[v].initial);
     }

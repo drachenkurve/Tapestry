@@ -223,10 +223,10 @@ fn complain(text: &str) {
     let _ = std::io::stderr().write_all(text.as_bytes());
 }
 
+// Written at once: the errors have no buffer, so one write for each would wait on a slow reader every time.
 fn report(diagnostics: &[Diagnostic], map: &SourceMap) {
-    for diagnostic in diagnostics {
-        complain(&diagnostic.render(map));
-    }
+    let text: String = diagnostics.iter().map(|diagnostic| diagnostic.render(map)).collect();
+    complain(&text);
 }
 
 // The search needs the other half of the memory.

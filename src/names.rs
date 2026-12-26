@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 use crate::diagnostic::Diagnostic;
 use crate::load::Loaded;
@@ -75,36 +76,58 @@ impl SymbolKind {
 }
 
 // The known name that a misspelled one most likely stands for: one wrong character in three is still the same word.
-fn closest<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+// The first of the nearest ones is taken; each one after is only worked out as far as it could still be nearer.
+fn closest<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Option<(usize, &'a str)> {
     let written: Vec<char> = name.chars().collect();
-    let most = (written.len() / 3).max(1);
-    let near = known.filter(|other| *other != name).map(|other| (distance(&written, other), other));
-    near.filter(|(distance, _)| *distance <= most && *distance < written.len()).min_by_key(|(distance, _)| *distance).map(|(_, other)| other)
-}
+    let most = (written.len() / 3).max(1).min(written.len().saturating_sub(1));
+    let mut best: Option<(usize, &str)> = None;
+    for other in known.filter(|other| *other != name) {
+        let Some(bound) = best.map_or(Some(most), |(distance, _)| distance.checked_sub(1)) else {
+            break;
+        };
 
-// How many characters have to be added, dropped or changed to make one name of the other.
-fn distance(written: &[char], other: &str) -> usize {
-    let other: Vec<char> = other.chars().collect();
-    let mut row: Vec<usize> = (0..=other.len()).collect();
-    for (i, a) in written.iter().enumerate() {
-        let mut before = std::mem::replace(&mut row[0], i + 1);
-        for (j, b) in other.iter().enumerate() {
-            let changed = before + usize::from(a != b);
-            before = row[j + 1];
-            row[j + 1] = changed.min(row[j] + 1).min(before + 1);
+        if let Some(distance) = distance_within(&written, other, bound) {
+            best = Some((distance, other));
         }
     }
 
-    row[other.len()]
+    best
 }
 
-fn suggestion(error: Diagnostic, name: &str, known: impl Iterator<Item = impl AsRef<str>>) -> Diagnostic {
-    let known: Vec<_> = known.collect();
-    match closest(name, known.iter().map(AsRef::as_ref)) {
+// How many characters have to be added, dropped or changed to make one name of the other, if that is at most `bound`.
+fn distance_within(written: &[char], other: &str, bound: usize) -> Option<usize> {
+    let length = other.chars().count();
+    if written.len().abs_diff(length) > bound {
+        return None;
+    }
+
+    let mut row: Vec<usize> = (0..=length).collect();
+    for (i, a) in written.iter().enumerate() {
+        let mut before = std::mem::replace(&mut row[0], i + 1);
+        for (j, b) in other.chars().enumerate() {
+            let changed = before + usize::from(*a != b);
+            before = row[j + 1];
+            row[j + 1] = changed.min(row[j] + 1).min(before + 1);
+        }
+
+        // A row never gets smaller further down, so one past the bound everywhere stays past it.
+        if row.iter().all(|&distance| distance > bound) {
+            return None;
+        }
+    }
+
+    Some(row[length]).filter(|&distance| distance <= bound)
+}
+
+fn suggestion(error: Diagnostic, other: Option<&str>) -> Diagnostic {
+    match other {
         Some(other) => error.note(format!("did you mean `{other}`?")),
         None => error,
     }
 }
+
+// What a misspelled name was found nearest to among the names a module sees, by the name, the module, and the kinds asked for or None for rules.
+type Suggested = HashMap<(String, usize, Option<Vec<Space>>), Option<(usize, String)>>;
 
 impl Space {
     fn word(self) -> &'static str {
@@ -157,6 +180,8 @@ pub struct Names {
     rules: HashMap<(usize, String), usize>,
     // How many modules declare each name, in all and by the name of the module.
     shared: HashMap<(Space, String), (usize, HashMap<String, usize>)>,
+    // A name misspelled in many places is looked up among all the others once.
+    suggested: Mutex<Suggested>,
 }
 
 pub fn duplicate(what: &str, name: &Name) -> Diagnostic {
@@ -165,7 +190,7 @@ pub fn duplicate(what: &str, name: &Name) -> Diagnostic {
 
 impl Names {
     pub fn new(loaded: &Loaded) -> Names {
-        let mut names = Names { symbols: Vec::new(), errors: Vec::new(), modules: Vec::new(), at: HashMap::new(), rules: HashMap::new(), shared: HashMap::new() };
+        let mut names = Names { symbols: Vec::new(), errors: Vec::new(), modules: Vec::new(), at: HashMap::new(), rules: HashMap::new(), shared: HashMap::new(), suggested: Mutex::default() };
         for (i, module) in loaded.modules.iter().enumerate() {
             let text = |path: &Path| path.around.iter().chain([&path.name]).map(|name| name.text.clone()).collect();
             let uses = module.uses.iter().map(|(path, used)| (text(path), *used)).collect();
@@ -340,6 +365,21 @@ impl Names {
         self.look(path, spaces)?.ok_or_else(|| self.unknown(path, spaces, what))
     }
 
+    // The nearest name to a misspelled one, worked out once for each name, module and kinds.
+    fn nearest(&self, name: &str, from: usize, spaces: Option<&[Space]>, work_out: impl FnOnce() -> Option<(usize, String)>) -> Option<(usize, String)> {
+        let key = (name.to_string(), from, spaces.map(<[Space]>::to_vec));
+        if let Some(found) = self.suggested.lock().ok().and_then(|suggested| suggested.get(&key).cloned()) {
+            return found;
+        }
+
+        let found = work_out();
+        if let Ok(mut suggested) = self.suggested.lock() {
+            suggested.insert(key, found.clone());
+        }
+
+        found
+    }
+
     // Why a name means nothing here, with a hint if another module has it.
     pub fn unknown(&self, path: &Path, spaces: &[Space], what: &str) -> Diagnostic {
         self.unknown_beside(path, spaces, what, &[])
@@ -357,8 +397,18 @@ impl Names {
                 return error;
             }
 
-            let declared = self.visible(from).filter(|symbol| symbol.kind.space().is_some_and(|space| spaces.contains(&space))).map(|symbol| symbol.name.as_str());
-            return suggestion(error, &name.text, beside.iter().copied().chain(declared));
+            let declared = self.nearest(&name.text, from, Some(spaces), || {
+                let declared = self.visible(from).filter(|symbol| symbol.kind.space().is_some_and(|space| spaces.contains(&space))).map(|symbol| symbol.name.as_str());
+                closest(&name.text, declared).map(|(distance, other)| (distance, other.to_string()))
+            });
+            // Those in scope beside the declared ones come first when they are as near.
+            let other = match (closest(&name.text, beside.iter().copied()), &declared) {
+                (Some((near, other)), Some((far, _))) if near <= *far => Some(other),
+                (Some((_, other)), None) => Some(other),
+                (_, Some((_, other))) => Some(other.as_str()),
+                (None, None) => None,
+            };
+            return suggestion(error, other);
         };
 
         let module = self.symbols[symbol].module;
@@ -378,8 +428,11 @@ impl Names {
         let (n, from) = (&path.name.text, self.module_at(path.name.span.start));
         let unknown = || {
             let error = Diagnostic::error(format!("unknown rule `{n}`"), path.name.span.clone(), "not declared");
-            let seen = std::iter::once(from).chain(self.modules[from].uses.iter().map(|(_, used)| *used));
-            suggestion(error, n, seen.flat_map(|module| self.modules[module].rules.keys()))
+            let other = self.nearest(n, from, None, || {
+                let seen = std::iter::once(from).chain(self.modules[from].uses.iter().map(|(_, used)| *used));
+                closest(n, seen.flat_map(|module| self.modules[module].rules.keys()).map(String::as_str)).map(|(distance, other)| (distance, other.to_string()))
+            });
+            suggestion(error, other.as_ref().map(|(_, other)| other.as_str()))
         };
         let mut modules = vec![from];
         if let Some((stage, around)) = path.around.split_last() {

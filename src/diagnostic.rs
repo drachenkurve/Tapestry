@@ -69,7 +69,8 @@ impl SourceMap {
         let file = &self.files[index];
         let local = offset.saturating_sub(file.base).min(file.text.len());
         let (line, line_start) = file.line_at(local);
-        let column = file.text[line_start..local].encode_utf16().count();
+        let before = &file.text[line_start..local];
+        let column = if before.is_ascii() { before.len() } else { before.encode_utf16().count() };
         Some((index, line as u32, column as u32))
     }
 
@@ -143,13 +144,20 @@ impl Diagnostic {
         let line = text[line_start..line_end].trim_end_matches('\r');
         let end = self.span.end.saturating_sub(file.base).min(line_start + line.len()).max(start);
         let line_number = line_index + 1;
-        let column = text[line_start..start].chars().count() + 1;
-        let padding = display_width(&text[line_start..start]);
+        let before = &text[line_start..start];
+        let column = if before.is_ascii() { before.len() } else { before.chars().count() } + 1;
+        // A long line is shown around the span, so a story written on one line does not print all of it for every message.
+        let line_end = line_start + line.len();
+        let shown_start = chars_before(text, line_start, start, AROUND);
+        let end = chars_after(text, start, end, 2 * AROUND);
+        let shown_end = chars_after(text, end, line_end, AROUND);
+        let (opening, closing) = (if shown_start > line_start { "..." } else { "" }, if shown_end < line_end { "..." } else { "" });
+        let padding = opening.len() + display_width(&text[shown_start..start]);
         let carets = display_width(&text[start..end]).max(1);
         let gutter = " ".repeat(line_number.to_string().len());
 
         let mut out = format!("{level}: {}\n{gutter}--> {}:{line_number}:{column}\n{gutter} |\n", self.message, file.path.display());
-        out += &format!("{line_number} | {}\n", line.replace('\t', "    "));
+        out += &format!("{line_number} | {opening}{}{closing}\n", text[shown_start..shown_end].replace('\t', "    "));
         out += &format!("{gutter} | {}{} {}\n", " ".repeat(padding), "^".repeat(carets), self.label);
         for note in &self.notes {
             out += &format!("{gutter} = {note}\n");
@@ -157,6 +165,19 @@ impl Diagnostic {
 
         out + "\n"
     }
+}
+
+// How many characters of a long line are shown on each side of a span, and of the span itself twice as many.
+const AROUND: usize = 80;
+
+// Where the last `count` characters of `text[from..to]` start.
+fn chars_before(text: &str, from: usize, to: usize, count: usize) -> usize {
+    text[from..to].char_indices().rev().nth(count.saturating_sub(1)).map_or(from, |(at, _)| from + at)
+}
+
+// Where the first `count` characters of `text[from..to]` end.
+fn chars_after(text: &str, from: usize, to: usize, count: usize) -> usize {
+    text[from..to].char_indices().nth(count).map_or(to, |(at, _)| from + at)
 }
 
 // Terminal columns, so carets line up under wide Hangul characters.

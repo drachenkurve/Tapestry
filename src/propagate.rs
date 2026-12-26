@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::model::{Code, Links, Op, Places, bound, combine, run};
@@ -7,22 +8,18 @@ use crate::syntax::Span;
 // The steps that have a place of their own, each with where it is written.
 pub type Placed = Vec<(usize, Span)>;
 
-// What is known where steps are worked out: the running number, the answer, the numbers put aside and the kept values.
+// What is known where steps are worked out: the running number, the answer and the numbers put aside.
+// A skip copies it, so the numbers put aside are shared until one way changes them; the kept values are told apart by a `Mark`.
 #[derive(Clone)]
 struct Known {
     number: Option<i64>,
     answer: Option<bool>,
-    saved: Vec<Option<i64>>,
-    kept: HashMap<u32, i64>,
+    saved: Saved,
 }
 
 impl Known {
     // What two ways into one step both know; None if they put aside different counts, which written steps never do.
     fn meet(mut self, other: &Known) -> Option<Known> {
-        if self.saved.len() != other.saved.len() {
-            return None;
-        }
-
         if self.number != other.number {
             self.number = None;
         }
@@ -31,14 +28,168 @@ impl Known {
             self.answer = None;
         }
 
-        for (mine, theirs) in self.saved.iter_mut().zip(&other.saved) {
-            if mine != theirs {
-                *mine = None;
-            }
+        self.saved = self.saved.meet(&other.saved)?;
+        Some(self)
+    }
+}
+
+// The kept values known on the way being worked out, with every change to them in order.
+// A way that left before is told by how many changes there were then, so a skip copies nothing and a meeting looks only at what changed since.
+#[derive(Default)]
+struct Kept {
+    values: HashMap<u32, i64>,
+    // Each change: the place and what it held before.
+    changes: Vec<(u32, Option<i64>)>,
+    // Where the changes of each place are, in order.
+    changed_at: HashMap<u32, Vec<usize>>,
+}
+
+// The kept values of a way that left: those known after the first `at` changes, less the places in `unknown`.
+#[derive(Default)]
+struct Mark {
+    at: usize,
+    unknown: HashSet<u32>,
+}
+
+impl Kept {
+    fn get(&self, place: u32) -> Option<i64> {
+        self.values.get(&place).copied()
+    }
+
+    // What a kept place holds from now on, known or not.
+    fn know(&mut self, place: u32, value: Option<i64>) {
+        let before = self.get(place);
+        if before == value {
+            return;
         }
 
-        self.kept.retain(|place, value| other.kept.get(place) == Some(value));
-        Some(self)
+        self.changed_at.entry(place).or_default().push(self.changes.len());
+        self.changes.push((place, before));
+        match value {
+            Some(value) => self.values.insert(place, value),
+            None => self.values.remove(&place),
+        };
+    }
+
+    fn mark(&self) -> Mark {
+        Mark { at: self.changes.len(), unknown: HashSet::new() }
+    }
+
+    // What a place held after the first `at` changes.
+    fn held(&self, place: u32, at: usize) -> Option<i64> {
+        let changed = self.changed_at.get(&place).and_then(|changed| changed.get(changed.partition_point(|&change| change < at)));
+        match changed {
+            Some(&change) => self.changes[change].1,
+            None => self.get(place),
+        }
+    }
+
+    // The places that held other values after the first `from` changes than after the first `to`.
+    fn differ(&self, from: usize, to: usize) -> Vec<u32> {
+        self.changes[from..to].iter().map(|&(place, _)| place).filter(|&place| self.held(place, from) != self.held(place, to)).collect()
+    }
+
+    // The way being worked out meets a way that left: what they hold differently is unknown from here on.
+    fn meet(&mut self, mark: &Mark) {
+        for place in self.differ(mark.at, self.changes.len()) {
+            self.know(place, None);
+        }
+
+        for &place in &mark.unknown {
+            self.know(place, None);
+        }
+    }
+
+    // The way being worked out goes on as a way that left.
+    fn restore(&mut self, mark: &Mark) {
+        let back: Vec<(u32, Option<i64>)> = self.changes[mark.at..].iter().map(|&(place, _)| (place, self.held(place, mark.at))).collect();
+        for (place, value) in back {
+            self.know(place, value);
+        }
+
+        for &place in &mark.unknown {
+            self.know(place, None);
+        }
+    }
+
+    // What two ways that left both know, as the later one less what changed between them.
+    // The places unknown go into the larger set, so many ways to one step cost as many as their changes.
+    fn join(&self, first: Mark, second: Mark) -> Mark {
+        let (earlier, later) = if first.at <= second.at { (first, second) } else { (second, first) };
+        let (mut unknown, other) = if earlier.unknown.len() >= later.unknown.len() { (earlier.unknown, later.unknown) } else { (later.unknown, earlier.unknown) };
+        unknown.extend(other);
+        unknown.extend(self.differ(earlier.at, later.at));
+        Mark { at: later.at, unknown }
+    }
+}
+
+// The numbers put aside, the last one first; the ones below are shared by every way that put the same ones aside.
+#[derive(Clone, Default)]
+struct Saved(Option<Rc<Put>>);
+
+struct Put {
+    value: Option<i64>,
+    count: usize,
+    below: Saved,
+}
+
+impl Saved {
+    fn count(&self) -> usize {
+        self.0.as_ref().map_or(0, |put| put.count)
+    }
+
+    fn push(&mut self, value: Option<i64>) {
+        let count = self.count() + 1;
+        let below = std::mem::take(self);
+        *self = Saved(Some(Rc::new(Put { value, count, below })));
+    }
+
+    fn pop(&mut self) -> Option<Option<i64>> {
+        let put = self.0.take()?;
+        let (value, below) = match Rc::try_unwrap(put) {
+            Ok(mut put) => (put.value, std::mem::take(&mut put.below)),
+            Err(shared) => (shared.value, shared.below.clone()),
+        };
+        *self = below;
+        Some(value)
+    }
+
+    // What two ways both put aside: the same down to where they share it, and unknown where they differ above that.
+    fn meet(&self, other: &Saved) -> Option<Saved> {
+        if self.count() != other.count() {
+            return None;
+        }
+
+        let (mut mine, mut theirs) = (self.clone(), other.clone());
+        let mut above = Vec::new();
+        while let (Some(a), Some(b)) = (&mine.0, &theirs.0) {
+            if Rc::ptr_eq(a, b) {
+                break;
+            }
+
+            above.push(if a.value == b.value { a.value } else { None });
+            let (next_mine, next_theirs) = (a.below.clone(), b.below.clone());
+            (mine, theirs) = (next_mine, next_theirs);
+        }
+
+        for value in above.into_iter().rev() {
+            mine.push(value);
+        }
+
+        Some(mine)
+    }
+}
+
+// A long row of numbers put aside is taken apart from a list, not by one drop inside another.
+impl Drop for Saved {
+    fn drop(&mut self) {
+        let mut left = self.0.take();
+        while let Some(put) = left {
+            left = match Rc::try_unwrap(put) {
+                Ok(mut put) => put.below.0.take(),
+                Err(_) => None,
+            };
+        }
     }
 }
 
@@ -57,7 +208,7 @@ struct Frame {
     at: usize,
     // Where each step and the end went, and what waits for each step a skip goes to.
     moved: Vec<usize>,
-    waiting: HashMap<usize, Known>,
+    waiting: HashMap<usize, (Known, Mark)>,
     // The skips written out for it, which go to steps of its own.
     skips: Vec<usize>,
     // Its kept values are this many places further on.
@@ -66,7 +217,7 @@ struct Frame {
     back: Option<Back>,
 }
 
-// What was there before a function was written in: the call, its known values, where the steps and places ended, and what was known.
+// What was there before a function was written in: the call, its known values, where the steps and places ended, what was known and how many kept values had changed.
 struct Back {
     call: Op,
     given: Vec<Option<i64>>,
@@ -74,6 +225,7 @@ struct Back {
     places: usize,
     body: usize,
     known: Known,
+    kept: usize,
 }
 
 // The steps of a code with what is known put in: a kept value read as its number, a call of a function that reads nothing of the state with known values as what it gives,
@@ -90,14 +242,22 @@ pub fn propagate(code: &Code, calls: &mut Vec<Arc<Code>>, tables: &mut Vec<Arc<[
     let mut larger: HashSet<(usize, Vec<Option<i64>>)> = HashSet::new();
     let mut free = slots(&code.steps);
     let mut frames = vec![Frame { function: None, at: 0, moved: Vec::with_capacity(code.steps.len() + 1), waiting: HashMap::new(), skips: Vec::new(), offset: 0, back: None }];
-    let mut known = Some(Known { number: Some(0), answer: Some(true), saved: Vec::new(), kept: HashMap::new() });
+    let mut known = Some(Known { number: Some(0), answer: Some(true), saved: Saved::default() });
+    let mut kept = Kept::default();
     let mut changed = false;
     while let Some(frame) = frames.last_mut() {
         let steps: &[Op] = frame.function.as_ref().map_or(&code.steps, |function| &function.steps);
         let at = frame.at;
         known = match (known, frame.waiting.remove(&at)) {
-            (Some(here), Some(there)) => Some(here.meet(&there)?),
-            (here, there) => here.or(there),
+            (Some(here), Some((there, mark))) => {
+                kept.meet(&mark);
+                Some(here.meet(&there)?)
+            }
+            (None, Some((there, mark))) => {
+                kept.restore(&mark);
+                Some(there)
+            }
+            (here, None) => here,
         };
         frame.moved.push(out.len());
         let Some(&op) = steps.get(at) else {
@@ -117,6 +277,7 @@ pub fn propagate(code: &Code, calls: &mut Vec<Arc<Code>>, tables: &mut Vec<Arc<[
                     placed.truncate(back.places);
                     larger.insert((Arc::as_ptr(function) as usize, back.given));
                     out.push(back.call);
+                    kept.restore(&Mark { at: back.kept, unknown: HashSet::new() });
                     let mut now = back.known;
                     now.answer = None;
                     now.number = None;
@@ -208,8 +369,8 @@ pub fn propagate(code: &Code, calls: &mut Vec<Arc<Code>>, tables: &mut Vec<Arc<[
                     let mut there = now.clone();
                     there.number = number;
                     let met = match frame.waiting.remove(&(to as usize)) {
-                        Some(waits) => waits.meet(&there)?,
-                        None => there,
+                        Some((waits, mark)) => (waits.meet(&there)?, kept.join(mark, kept.mark())),
+                        None => (there, kept.mark()),
                     };
                     frame.waiting.insert(to as usize, met);
                 }
@@ -250,13 +411,10 @@ pub fn propagate(code: &Code, calls: &mut Vec<Arc<Code>>, tables: &mut Vec<Arc<[
             }
             Op::Store(place) => {
                 out.push(op);
-                match number {
-                    Some(number) => now.kept.insert(place, number),
-                    None => now.kept.remove(&place),
-                };
+                kept.know(place, number);
                 after_number = Some(0);
             }
-            Op::Load(times, place) => match now.kept.get(&place).and_then(|&value| value.checked_mul(times)) {
+            Op::Load(times, place) => match kept.get(place).and_then(|value| value.checked_mul(times)) {
                 Some(more) => {
                     out.push(Op::AddConstant(more));
                     after_number = number.and_then(|number| number.checked_add(more));
@@ -266,7 +424,7 @@ pub fn propagate(code: &Code, calls: &mut Vec<Arc<Code>>, tables: &mut Vec<Arc<[
             },
             Op::Call(function, first, count) => {
                 let callee = calls[function as usize].clone();
-                let given: Vec<Option<i64>> = (first..first + count).map(|place| now.kept.get(&place).copied()).collect();
+                let given: Vec<Option<i64>> = (first..first + count).map(|place| kept.get(place)).collect();
                 let all: Option<Vec<i64>> = given.iter().copied().collect();
                 if let Some((value, holds)) = all.filter(|_| !reads(&callee)).and_then(|all| called(&callee, &all)) {
                     if value != 0 {
@@ -283,7 +441,7 @@ pub fn propagate(code: &Code, calls: &mut Vec<Arc<Code>>, tables: &mut Vec<Arc<[
                 // A function that gets a known value goes on in a frame of its own, as if it were written here.
                 let some = given.iter().any(Option::is_some);
                 if some && !larger.contains(&(Arc::as_ptr(&callee) as usize, given.clone())) {
-                    let mut back = Back { call: op, given: given.clone(), steps: out.len(), places: placed.len(), body: 0, known: now.clone() };
+                    let mut back = Back { call: op, given: given.clone(), steps: out.len(), places: placed.len(), body: 0, known: now.clone(), kept: kept.changes.len() };
                     back.known.number = number;
                     let offset = free;
                     free += slots(&callee.steps).max(count);
@@ -293,11 +451,11 @@ pub fn propagate(code: &Code, calls: &mut Vec<Arc<Code>>, tables: &mut Vec<Arc<[
                         match value {
                             Some(value) => {
                                 out.extend([Op::Save, Op::AddConstant(*value), Op::Store(place), Op::Join(0)]);
-                                now.kept.insert(place, *value);
+                                kept.know(place, Some(*value));
                             }
                             None => {
                                 out.extend([Op::Save, Op::Load(1, from), Op::Store(place), Op::Join(0)]);
-                                now.kept.remove(&place);
+                                kept.know(place, None);
                             }
                         }
                     }
@@ -451,38 +609,62 @@ fn clean(out: &mut Vec<Op>, placed: &mut Vec<(usize, Span)>, from: usize, read_a
 // Which `Store`s keep a value that nothing reads, from `from` on; a kept place below `read_after` may be read after the end.
 // Found from the end back: a skip only goes forward, so what the steps after need is known when a step is met.
 fn unread_stores(tail: &[Op], from: usize, read_after: u32) -> Vec<bool> {
-    let mut landing = vec![false; tail.len() + 1];
+    let places = tail.iter().map(|op| match *op {
+        Op::Load(_, place) | Op::Store(place) => place as usize + 1,
+        Op::Call(_, first, count) => (first + count) as usize,
+        _ => 0,
+    });
+    let words = places.max().unwrap_or(0).div_ceil(64);
+    // How many skips still to be met go to each step: what is read where one lands is kept until the last of them takes it.
+    let mut waiting = vec![0u32; tail.len() + 1];
     for op in tail {
         if let Op::SkipIf(_, to) = op
             && let Some(to) = (*to as usize).checked_sub(from)
         {
-            landing[to.min(tail.len())] = true;
+            waiting[to.min(tail.len())] += 1;
         }
     }
 
-    // The kept places read before they are kept again, where a skip lands and after each step.
-    let mut read: HashSet<u32> = HashSet::new();
-    let mut at_landing: HashMap<usize, HashSet<u32>> = HashMap::new();
+    // The kept places read before they are kept again, one bit for each, after each step and where a skip lands.
+    let mut read = vec![0u64; words];
+    let mut at_landing: HashMap<usize, Vec<u64>> = HashMap::new();
     let mut unread = vec![false; tail.len()];
+    let bit = |place: u32| (place as usize / 64, 1u64 << (place % 64));
     for at in (0..tail.len()).rev() {
         match tail[at] {
             Op::Load(_, place) => {
-                read.insert(place);
+                let (word, mask) = bit(place);
+                read[word] |= mask;
             }
-            Op::Call(_, first, count) => read.extend(first..first + count),
+            Op::Call(_, first, count) => {
+                for place in first..first + count {
+                    let (word, mask) = bit(place);
+                    read[word] |= mask;
+                }
+            }
             Op::Store(place) => {
-                unread[at] = place >= read_after && !read.contains(&place);
-                read.remove(&place);
+                let (word, mask) = bit(place);
+                unread[at] = place >= read_after && read[word] & mask == 0;
+                read[word] &= !mask;
             }
             Op::SkipIf(_, to) => {
-                if let Some(there) = (to as usize).checked_sub(from).and_then(|to| at_landing.get(&to)) {
-                    read.extend(there.iter().copied());
+                if let Some(to) = (to as usize).checked_sub(from) {
+                    if let Some(there) = at_landing.get(&to) {
+                        read.iter_mut().zip(there).for_each(|(mine, theirs)| *mine |= theirs);
+                    }
+
+                    if let Some(left) = waiting.get_mut(to) {
+                        *left -= 1;
+                        if *left == 0 {
+                            at_landing.remove(&to);
+                        }
+                    }
                 }
             }
             _ => {}
         }
 
-        if landing[at] {
+        if waiting[at] > 0 {
             at_landing.insert(at, read.clone());
         }
     }
@@ -499,6 +681,16 @@ struct Open {
     sum_from: Option<usize>,
     crossed: bool,
     farthest: usize,
+}
+
+// Takes back the innermost sum that is open: the one around it gets the skips that left it.
+fn close_sum(open: &mut Vec<Open>) -> Option<Open> {
+    let closed = open.pop()?;
+    if let Some(around) = open.last_mut() {
+        around.farthest = around.farthest.max(closed.farthest);
+    }
+
+    Some(closed)
 }
 
 // Folds the numbers from `from` on, in one loop that follows where the number is surely 0:
@@ -537,7 +729,8 @@ fn fold_numbers(out: &mut Vec<Op>, placed: &mut Vec<(usize, Span)>, from: usize,
         if let Some(first) = first_from[at] {
             zero &= zero_where.remove(&at).unwrap_or(true);
             sum_from = zero.then_some(done.len());
-            open.iter_mut().filter(|open| first < open.written).for_each(|open| open.crossed = true);
+            // The sums opened after where the skip comes from are the last ones on the stack.
+            open.iter_mut().rev().take_while(|open| first < open.written).for_each(|open| open.crossed = true);
         }
 
         moved.push(done.len());
@@ -553,7 +746,7 @@ fn fold_numbers(out: &mut Vec<Op>, placed: &mut Vec<(usize, Span)>, from: usize,
                 zero = false;
             }
             Op::Join(times) => {
-                let Some(started) = open.pop() else {
+                let Some(started) = close_sum(&mut open) else {
                     push(&mut done, &mut gone, &mut origin, at, op);
                     zero = false;
                     sum_from = None;
@@ -590,7 +783,7 @@ fn fold_numbers(out: &mut Vec<Op>, placed: &mut Vec<(usize, Span)>, from: usize,
                     }
                 }
             }
-            Op::Count(0) => match open.pop() {
+            Op::Count(0) => match close_sum(&mut open) {
                 Some(started) if !started.crossed && started.farthest <= at && started.zero && zero => gone[started.at] = true,
                 started => {
                     push(&mut done, &mut gone, &mut origin, at, op);
@@ -599,13 +792,14 @@ fn fold_numbers(out: &mut Vec<Op>, placed: &mut Vec<(usize, Span)>, from: usize,
                 }
             },
             Op::Count(_) | Op::Combine(_) => {
-                open.pop();
+                close_sum(&mut open);
                 push(&mut done, &mut gone, &mut origin, at, op);
                 zero = false;
                 sum_from = None;
             }
             Op::Clamp(_) => {
-                open.truncate(open.len().saturating_sub(2));
+                close_sum(&mut open);
+                close_sum(&mut open);
                 push(&mut done, &mut gone, &mut origin, at, op);
                 zero = false;
                 sum_from = None;
@@ -654,7 +848,11 @@ fn fold_numbers(out: &mut Vec<Op>, placed: &mut Vec<(usize, Span)>, from: usize,
                 let to = (to as usize).saturating_sub(from);
                 let there = zero_where.entry(to).or_insert(true);
                 *there &= zero;
-                open.iter_mut().for_each(|open| open.farthest = open.farthest.max(to));
+                // Only the innermost sum takes it now; the ones around it take it when it closes.
+                if let Some(top) = open.last_mut() {
+                    top.farthest = top.farthest.max(to);
+                }
+
                 sum_from = zero.then_some(done.len());
             }
             // An answer leaves the number as it is; where that is 0, a sum starts after it.

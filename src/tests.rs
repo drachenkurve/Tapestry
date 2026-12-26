@@ -1944,6 +1944,28 @@ fn declining_an_offer_is_not_firing_it() {
 }
 
 #[test]
+fn a_claim_cannot_pick_the_instance_of_fires() {
+    let story = |selector: &str| format!("enum 동료 {{ 도그미트, 포크스 }} 동료 고름(bool x) {{ if (x) {{ return 도그미트; }} return 포크스; }} start 메가톤; stage 메가톤 {{ rule 영입[동료 x] limit(1) {{ }} }} ending 끝; assert 확인 possibly(fires(영입[{selector}]));");
+    assert_eq!(messages(&story("고름(ends)")), ["a claim cannot pick the instance of `fires`"]);
+    assert_eq!(messages(&story("고름(fires(영입[고름(ends)]))")), ["a claim cannot pick the instance of `fires`"]);
+}
+
+#[test]
+fn a_pick_that_fails_is_reported_where_its_claim_is_read() {
+    let story = |claim: &str| format!("enum 동료 {{ 도그미트, 포크스 }} int[0, 1] 캡 = 0; 동료 고름(int x) {{ if (x == 0) {{ return 도그미트; }} return 포크스; }} start 메가톤; stage 메가톤 {{ rule 영입[동료 x] limit(1) {{ 캡 = 1; }} }} ending 끝; assert 안전 invariably({claim});");
+    assert_eq!(messages(&story("true || fires(영입[고름(1 / 캡)])")), Vec::<String>::new());
+    assert_eq!(messages(&story("fires(영입[고름(1 / 캡)]) || 캡 == 1")), ["division by zero"]);
+}
+
+#[test]
+fn a_claim_that_fails_is_traced_to_where_its_condition_fails() {
+    let source = "int[0, 2] 캡 = 0; start 메가톤; stage 메가톤 { rule 모으기 when(캡 < 2) { 캡 += 1; } } ending 끝; assert 확인 invariably(캡 != 2 || possibly((캡 == 0 && 1 / 캡 > 0) || (캡 == 2 && 1 / (캡 - 2) > 0)));";
+    let (diagnostics, _) = run(source);
+    assert_eq!(diagnostics.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["division by zero"]);
+    assert!(diagnostics[0].notes.iter().any(|note| note.contains("모으기 x2")), "{:?}", diagnostics[0].notes);
+}
+
+#[test]
 fn a_parameter_hides_outer_names() {
     let story = |rule: &str| format!("enum 동료 {{ 도그미트, 포크스 }} int[0, 3] x = 0; bool 떠남 = false; bool 개인가(동료 x) {{ return x == 도그미트; }} start 메가톤; stage 메가톤 {{ {rule} }} ending 끝 when(떠남); ending 남음 when(x == 0 && !떠남);");
     for rule in ["rule 이별[동료 x] limit(1) when(x == 도그미트) { 떠남 = true; }", "rule 이별 limit(1) when(fold.any(동료 x, x == 도그미트) && x == 0) { 떠남 = true; }", "rule 이별 limit(1) when(개인가(도그미트)) { 떠남 = true; }"] {
@@ -2155,7 +2177,7 @@ fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
 
             let parameter = kind.is_empty() && pick(5) == 0;
             let limit = kind != "optional " && pick(2) == 0;
-            let mut head = format!("    {kind}rule {name}{}", if parameter { "(상점 x)" } else { "" });
+            let mut head = format!("    {kind}rule {name}{}", if parameter { "[상점 x]" } else { "" });
             if limit {
                 head += &format!(" limit({})", pick(3) + 1);
             }
@@ -2201,7 +2223,7 @@ fn random_story(random: &mut impl FnMut(u64) -> u64) -> String {
 
     out += &format!("assert x1 invariably({});\n", condition(&mut pick));
     out += &format!("assert x2 possibly({});\n", condition(&mut pick));
-    out += &format!("assert x3 fires({}) || !possibly(ends(e1));\n", names[pick(names.len() as u64)]);
+    out += &format!("assert x3 possibly(fires({})) || !possibly(ends(e1));\n", names[pick(names.len() as u64)]);
     out
 }
 
@@ -2289,11 +2311,20 @@ fn extreme_stories_give_errors_not_crashes() {
         story(&calls("!떠남", "!"), "", &format!("c{}()", n - 1)),
         // Each function calls the one before twice: it is compiled once, and works out each call once in a state.
         story(&twice, "", &format!("c{}()", n - 1)),
+        // Calls nested in sums, indexes and folds nested in calls: arguments are checked from a list, and each call once.
+        story("int 그대로(int x) { return x; }", "", &format!("떠남 && {}0{} >= 0", "그대로(1 + ".repeat(n), ")".repeat(n))),
+        story("enum 동료 { 가, 나 } 동료 고름(동료 x, int k) { return x; } int[0, 3] 값[동료] = 0;", "", &format!("떠남 && {}0{} >= 0", "값[고름(가, 1 + ".repeat(n), ")]".repeat(n))),
+        story("enum 상점 { 고물상 } int 그대로(int x) { return x; }", "", &format!("떠남 && {}0{} >= 0", (0..n).map(|i| format!("그대로(fold.sum(상점 x{i}, ")).collect::<String>(), "))".repeat(n))),
         story(&backward("true"), "", &format!("떠남 && !c{}", n - 1)),
         story(&format!("bool 깊음() {{ {} return 떠남; }}", nested("if (떠남) { ", "", "}", n)), "", "깊음()"),
         story(&format!("bool 깊음() {{ if (떠남) {{ return true; }} {} return 떠남; }}", "else if (떠남) { } ".repeat(n)), "", "깊음()"),
         story(&format!("{} int[0, c{}] 캡 = 0;", chain("1", "int"), n - 1), "", "떠남 && 캡 == 0"),
         story(&format!("{} bool 켜짐 = c{};", chain("true", "bool"), n - 1), "", "떠남 && 켜짐"),
+        // A const that names the one before stands for the first, and values kept in a function are not copied at each `if`.
+        story(&format!("int 별칭() {{ {} return c{}; }}", chain("1", "int"), n - 1), "", "떠남 && 별칭() == 1"),
+        story(&format!("int 많음() {{ {} {} return a0; }}", (0..n).map(|i| format!("int a{i} = {i};")).collect::<String>(), (0..n).map(|i| format!("if (떠남) {{ a{i} = a{i} + 1; }}")).collect::<String>()), "", "떠남 && 많음() >= 0"),
+        // Each table reads the one before twice: an entry worked out before is read as its value.
+        story(&format!("enum 상점 {{ 고물상 }} const int t0[상점] = 0; {}", (1..n).map(|i| format!("const int t{i}[상점] = t{}[고물상] + t{}[고물상]; ", i - 1, i - 1)).collect::<String>()), "", &format!("떠남 && t{}[고물상] == 0", n - 1)),
     ] {
         // A binder that hides the one around it is the only mistake.
         let found = messages(&source);
@@ -2313,6 +2344,8 @@ fn extreme_stories_give_errors_not_crashes() {
         story(&many, "", &format!("{}떠남{}", (0..8).map(|i| format!("fold.any(상점 x{i}, ")).collect::<String>(), ")".repeat(8))),
         story(&many, &format!("{}{}", all("foreach ", "{ "), "}".repeat(8)), "떠남"),
         story(&many, "", "떠남").replace("이별 limit", &format!("이별[{parameters}] limit")),
+        // More entries than a number holds.
+        story(&format!("enum 둘 {{ 가, 나 }} 둘 고른 = 가; const int 표[{}] = 1;", ["둘"; 64].join(", ")), "", &format!("떠남 && 표[{}] == 1", ["고른"; 64].join(", "))),
     ] {
         assert_eq!(messages(&source), ["the story is too large"]);
     }
@@ -3107,4 +3140,28 @@ fn a_function_compiled_once_still_finds_overflow() {
     let rounds = (0..40).map(|i| format!("회{i}")).collect::<Vec<_>>().join(", ");
     let source = format!("enum 회차 {{ {rounds} }} int 제곱(int x) {{ int n = x; foreach (회차 r) {{ n *= n; }} return n; }} int[0, 2] 캡 = 2; start 메가톤; stage 메가톤 {{}} ending 끝 when(제곱(캡) == 0);");
     assert!(has(&messages(&source), "number does not fit in 64 bits"), "{:?}", messages(&source));
+}
+
+// Completion offers a parameter inside its function, a local const up to the end of its block, and the name a fold binds only inside its brackets.
+#[test]
+fn completion_offers_what_is_in_scope() {
+    let source = "import fold; enum 동료 { 가 } int 함수(int 인자) { int 지역 = 인자; return 지역; } start 메가톤; stage 메가톤 {} ending 끝 when(fold.all(동료 묶음, true) && true);";
+    let directory = Folder::new();
+    std::fs::write(directory.join("main.tap"), source).unwrap();
+    let mut map = SourceMap::default();
+    let loaded = crate::load::load(&directory.join("main.tap"), &mut map, &crate::load::Disk).ok().unwrap();
+    let index = crate::index::Index::new(&loaded);
+    let base = map.files[0].base;
+    let (tokens, _) = crate::lexer::tokenize(source, base);
+    let seen = |marker: &str| {
+        let offset = base + source.find(marker).unwrap();
+        let scope = crate::lsp::Scope::new(&tokens, offset);
+        let mut names: Vec<&str> = index.names.symbols.iter().filter(|s| matches!(s.kind, crate::names::SymbolKind::Parameter | crate::names::SymbolKind::Local) && scope.reaches(s)).map(|s| s.name.as_str()).collect();
+        names.sort_unstable();
+        names
+    };
+    assert_eq!(seen("return 지역"), ["인자", "지역"]);
+    assert_eq!(seen("start 메가톤"), Vec::<&str>::new());
+    assert_eq!(seen("true) &&"), ["묶음"]);
+    assert_eq!(seen("&& true);"), Vec::<&str>::new());
 }

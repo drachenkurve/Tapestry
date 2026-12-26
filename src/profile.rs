@@ -57,8 +57,9 @@ pub fn describe(model: &Model, search: &Search, graph: &Graph, kept: (usize, usi
             let mut held = Vec::new();
             let started = Instant::now();
             for &i in &tried {
+                let mut memo = crate::model::Memo::default();
                 for &rule in rules {
-                    let holds = model.applies_masked(rule, &states[i], search.mask);
+                    let holds = model.applies_masked(rule, &states[i], search.mask, &mut memo);
                     if holds != Some(false) {
                         held.push((i, rule));
                         main_applies[i] |= holds == Some(true);

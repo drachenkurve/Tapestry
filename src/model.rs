@@ -173,13 +173,14 @@ pub struct Code {
     pub tables: Vec<Arc<[i64]>>,
 }
 
-// A function is compiled once and shared, so the same function is the same code: calls are told apart by their address.
+// A function or a table is made once and shared, so the same one is the same code: calls and tables are told apart by their address.
 // Nothing here goes into the functions it calls, so a long chain of calls takes no more stack.
 impl PartialEq for Code {
     fn eq(&self, other: &Self) -> bool {
         self.steps == other.steps
             && self.places == other.places
-            && self.tables == other.tables
+            && self.tables.len() == other.tables.len()
+            && self.tables.iter().zip(&other.tables).all(|(a, b)| Arc::ptr_eq(a, b))
             && self.calls.len() == other.calls.len()
             && self.calls.iter().zip(&other.calls).all(|(a, b)| Arc::ptr_eq(a, b))
     }
@@ -191,7 +192,7 @@ impl std::hash::Hash for Code {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.steps.hash(state);
         self.places.hash(state);
-        self.tables.hash(state);
+        self.tables.iter().for_each(|table| Arc::as_ptr(table).cast::<i64>().hash(state));
         self.calls.iter().for_each(|callee| Arc::as_ptr(callee).hash(state));
     }
 }
@@ -327,18 +328,37 @@ impl Code {
 }
 
 // What each call gave, by the address of the function and the values it got.
-type GivenBefore<N> = HashMap<(usize, Vec<N>), (i64, bool), BuildHasherDefault<FxHasher>>;
-
-// The functions being worked out below the one that runs, and what each call gave in this run, by the address of the function and the values it got.
 // A function reads the state and changes nothing, so the same call gives the same, and a function that calls another one twice costs once, however long the chain is.
+pub type GivenBefore<N> = HashMap<(usize, Vec<N>), (i64, bool), BuildHasherDefault<FxHasher>>;
+
+// What the calls of the codes run on one state gave, so codes that call the same function there work it out once.
+// It holds for one state only: `clear` it before the codes of another.
+#[derive(Default)]
+pub struct Memo {
+    small: GivenBefore<i64>,
+    large: GivenBefore<i128>,
+}
+
+impl Memo {
+    pub fn clear(&mut self) {
+        if !self.small.is_empty() {
+            self.small.clear();
+        }
+
+        if !self.large.is_empty() {
+            self.large.clear();
+        }
+    }
+}
+
+// The functions being worked out below the one that runs.
 struct Calling<'c, N> {
     below: Vec<Frame<'c, N>>,
-    given_before: GivenBefore<N>,
 }
 
 impl<N> Default for Calling<'_, N> {
     fn default() -> Self {
-        Calling { below: Vec::new(), given_before: HashMap::default() }
+        Calling { below: Vec::new() }
     }
 }
 
@@ -359,7 +379,13 @@ struct Frame<'c, N> {
 // Steps that call no function go without anything for calls, which most steps are once small functions are written in.
 #[inline]
 pub fn run<N: Running>(steps: &[Op], links: Links, from: usize, state: &[i64]) -> Result<(i64, bool), (Reason, Failed)> {
-    let worked = if links.calls.is_empty() { run_in::<N, false>(steps, links, from, state) } else { run_in::<N, true>(steps, links, from, state) };
+    run_with::<N>(steps, links, from, state, &mut GivenBefore::default())
+}
+
+// The same, with what calls gave before on this state.
+#[inline]
+pub fn run_with<N: Running>(steps: &[Op], links: Links, from: usize, state: &[i64], given_before: &mut GivenBefore<N>) -> Result<(i64, bool), (Reason, Failed)> {
+    let worked = if links.calls.is_empty() { run_in::<N, false>(steps, links, from, state, given_before) } else { run_in::<N, true>(steps, links, from, state, given_before) };
     // Inside a function its own places tell where it failed.
     worked.map_err(|(reason, at, places)| match places {
         Some(places) => (reason, Failed::Inside(places.steps.iter().find(|(step, _)| *step == at).map_or(&places.whole, |(_, span)| span).clone())),
@@ -371,7 +397,7 @@ pub fn run<N: Running>(steps: &[Op], links: Links, from: usize, state: &[i64]) -
 type Stopped<'c> = (Reason, usize, Option<&'c Places>);
 
 // A call goes on in the steps of the function, on a stack of frames, so a long chain of calls takes no more stack.
-fn run_in<'c, N: Running, const CALLS: bool>(steps: &'c [Op], links: Links<'c>, from: usize, state: &[i64]) -> Result<(i64, bool), Stopped<'c>> {
+fn run_in<'c, N: Running, const CALLS: bool>(steps: &'c [Op], links: Links<'c>, from: usize, state: &[i64], given_before: &mut GivenBefore<N>) -> Result<(i64, bool), Stopped<'c>> {
     let (mut steps, mut links, mut places): (&[Op], Links, Option<&Places>) = (steps, links, None);
     let (mut number, mut answer, mut at) = (N::default(), true, from);
     let mut saved: Saved<N> = Saved::default();
@@ -398,7 +424,7 @@ fn run_in<'c, N: Running, const CALLS: bool>(steps: &'c [Op], links: Links<'c>, 
             let given = number.finish().map_err(|reason| (reason, steps.len(), places))?;
             let call;
             Frame { steps, links, places, at, number, saved, kept, call } = frame;
-            calls.given_before.insert(call, (given, answer));
+            given_before.insert(call, (given, answer));
             number = add(number, 1, given).map_err(|reason| (reason, at, places))?;
             at += 1;
             continue;
@@ -410,8 +436,7 @@ fn run_in<'c, N: Running, const CALLS: bool>(steps: &'c [Op], links: Links<'c>, 
                 let callee = &links.calls[function as usize];
                 let given: Vec<N> = (first..first + count).map(|place| kept.get(place as usize).copied().unwrap_or_default()).collect();
                 let call = (Arc::as_ptr(callee) as usize, given);
-                let calls = calling.get_or_insert_with(Box::default);
-                if let Some(&(value, given_answer)) = calls.given_before.get(&call) {
+                if let Some(&(value, given_answer)) = given_before.get(&call) {
                     number = add(number, 1, value).map_err(failed)?;
                     answer = given_answer;
                     at += 1;
@@ -419,6 +444,7 @@ fn run_in<'c, N: Running, const CALLS: bool>(steps: &'c [Op], links: Links<'c>, 
                 }
 
                 let given = call.1.clone();
+                let calls = calling.get_or_insert_with(Box::default);
                 calls.below.push(Frame { steps, links, places, at, number, saved: std::mem::take(&mut saved), kept: std::mem::replace(&mut kept, given), call });
                 (steps, links, places) = (&callee.steps, callee.links(), Some(callee.places.as_deref().unwrap_or(&NOWHERE)));
                 (number, answer, at) = (N::default(), true, 0);
@@ -493,20 +519,29 @@ impl Code {
 
     // The value of a number.
     pub fn value(&self, state: &[i64]) -> Result<i64, Box<Fault>> {
-        self.run(state).map(|(number, _)| number)
+        self.value_in(state, &mut Memo::default())
     }
 
     // Whether a condition holds.
     pub fn holds(&self, state: &[i64]) -> Result<bool, Box<Fault>> {
-        self.run(state).map(|(_, answer)| answer)
+        self.holds_in(state, &mut Memo::default())
     }
 
-    fn run(&self, state: &[i64]) -> Result<(i64, bool), Box<Fault>> {
+    // The same, with what calls gave before on this state.
+    pub fn value_in(&self, state: &[i64], memo: &mut Memo) -> Result<i64, Box<Fault>> {
+        self.run(state, memo).map(|(number, _)| number)
+    }
+
+    pub fn holds_in(&self, state: &[i64], memo: &mut Memo) -> Result<bool, Box<Fault>> {
+        self.run(state, memo).map(|(_, answer)| answer)
+    }
+
+    fn run(&self, state: &[i64], memo: &mut Memo) -> Result<(i64, bool), Box<Fault>> {
         let Some(places) = &self.places else {
-            return Ok(run::<i64>(&self.steps, self.links(), 0, state).unwrap_or_default());
+            return Ok(run_with::<i64>(&self.steps, self.links(), 0, state, &mut memo.small).unwrap_or_default());
         };
 
-        run::<i128>(&self.steps, self.links(), 0, state).map_err(|(reason, failed)| {
+        run_with::<i128>(&self.steps, self.links(), 0, state, &mut memo.large).map_err(|(reason, failed)| {
             let span = match failed {
                 Failed::Step(at) => places.steps.iter().find(|(step, _)| *step == at).map_or(&places.whole, |(_, span)| span).clone(),
                 Failed::Inside(span) => span,
@@ -515,25 +550,72 @@ impl Code {
         })
     }
 
-    // The variables it looks at, some of them more than once, also through the functions it calls.
-    pub fn reads(&self) -> impl Iterator<Item = usize> {
+    // The places its own steps look at, some of them more than once; a function reads no claim, so these are all the claims it reads.
+    pub fn own_reads(&self) -> Vec<usize> {
         let mut read = Vec::new();
-        let (mut left, mut seen) = (vec![self], std::collections::HashSet::new());
         // A block read by a position many times is read once.
         let mut blocks = std::collections::HashSet::new();
-        while let Some(code) = left.pop() {
-            for op in &code.steps {
-                match *op {
-                    Op::Add(_, variable) | Op::TestVariable(variable, ..) | Op::Claim(variable) => read.push(variable as usize),
-                    Op::Index(first, count) if blocks.insert(first) => read.extend(first as usize..(first + count) as usize),
-                    _ => {}
-                }
+        for op in &self.steps {
+            match *op {
+                Op::Add(_, variable) | Op::TestVariable(variable, ..) | Op::Claim(variable) => read.push(variable as usize),
+                Op::Index(first, count) if blocks.insert(first) => read.extend(first as usize..(first + count) as usize),
+                _ => {}
             }
-
-            left.extend(code.calls.iter().filter(|callee| seen.insert(Arc::as_ptr(callee))).map(|callee| &**callee));
         }
 
-        read.into_iter()
+        read
+    }
+}
+
+// What each function reads, also through the functions it calls, worked out once for all the codes that call it.
+// A function that reads nothing of its own and calls one function shares what that one reads, so a long chain of calls holds one list.
+#[derive(Default)]
+pub struct ReadSets(HashMap<usize, Arc<[usize]>>);
+
+impl ReadSets {
+    // The variables a code looks at, some of them more than once, also through the functions it calls.
+    pub fn of(&mut self, code: &Code) -> Vec<usize> {
+        let mut read = code.own_reads();
+        for callee in &code.calls {
+            read.extend(self.function(callee).iter());
+        }
+
+        read
+    }
+
+    // What a function reads: the functions it calls are worked out first, on a stack.
+    fn function(&mut self, function: &Code) -> Arc<[usize]> {
+        let key = |code: &Code| std::ptr::from_ref(code) as usize;
+        let mut left: Vec<(&Code, bool)> = vec![(function, false)];
+        while let Some((code, callees_done)) = left.pop() {
+            if self.0.contains_key(&key(code)) {
+                continue;
+            }
+
+            if !callees_done {
+                left.push((code, true));
+                left.extend(code.calls.iter().filter(|callee| !self.0.contains_key(&key(callee))).map(|callee| (&**callee, false)));
+                continue;
+            }
+
+            let own = code.own_reads();
+            let mut lists: Vec<&Arc<[usize]>> = code.calls.iter().map(|callee| &self.0[&key(callee)]).collect();
+            lists.sort_unstable_by_key(|list| Arc::as_ptr(list).cast::<usize>());
+            lists.dedup_by(|a, b| Arc::ptr_eq(a, b));
+            let read = match lists.as_slice() {
+                [only] if own.is_empty() => Arc::clone(only),
+                _ => {
+                    let mut all = own;
+                    lists.iter().for_each(|list| all.extend(list.iter()));
+                    all.sort_unstable();
+                    all.dedup();
+                    all.into()
+                }
+            };
+            self.0.insert(key(code), read);
+        }
+
+        self.0[&key(function)].clone()
     }
 }
 
@@ -743,29 +825,31 @@ pub struct StepBuffers {
     // Rules that may apply, whether each is a main rule, and whether it surely applies.
     held: Vec<(usize, bool, bool)>,
     next: State,
+    memo: Memo,
 }
 
 impl Model {
     // A condition that cannot be worked out counts as one that holds, and taking the rule fails.
-    fn applies(&self, rule: usize, state: &[i64]) -> bool {
+    fn applies(&self, rule: usize, state: &[i64], memo: &mut Memo) -> bool {
         let rule = &self.rules[rule];
-        rule.limit.is_none_or(|(counter, most)| state[counter + 1] < most) && rule.condition.holds(state).unwrap_or(true)
+        rule.limit.is_none_or(|(counter, most)| state[counter + 1] < most) && rule.condition.holds_in(state, memo).unwrap_or(true)
     }
 
     // The same without knowing the masked counters: None when it depends on one.
     // A masked counter is read by nothing but the `limit` of its rule.
-    pub fn applies_masked(&self, rule: usize, state: &[i64], mask: &[bool]) -> Option<bool> {
+    pub fn applies_masked(&self, rule: usize, state: &[i64], mask: &[bool], memo: &mut Memo) -> Option<bool> {
         match self.rules[rule].limit {
-            Some((counter, _)) if mask[counter] => if self.rules[rule].condition.holds(state).unwrap_or(true) { None } else { Some(false) },
-            _ => Some(self.applies(rule, state)),
+            Some((counter, _)) if mask[counter] => if self.rules[rule].condition.holds_in(state, memo).unwrap_or(true) { None } else { Some(false) },
+            _ => Some(self.applies(rule, state, memo)),
         }
     }
 
     // What `rule` does in a real state if it is one of `steps`' choices there; None when it is not.
     pub fn step(&self, state: &State, rule: usize) -> Option<Result<State, Box<Fault>>> {
         let stage = &self.stages[state[0] as usize];
-        let holds = |r: &usize| self.applies(*r, state);
-        let applies = holds(&rule) && (stage.rules.binary_search(&rule).is_ok() || (stage.fallback.binary_search(&rule).is_ok() && !stage.rules.iter().any(holds)));
+        let mut memo = Memo::default();
+        let mut holds = |r: &usize| self.applies(*r, state, &mut memo);
+        let applies = holds(&rule) && (stage.rules.binary_search(&rule).is_ok() || (stage.fallback.binary_search(&rule).is_ok() && !stage.rules.iter().any(&mut holds)));
         applies.then(|| {
             let mut next = state.clone();
             self.take(rule, &mut next).map(|()| next)
@@ -787,11 +871,12 @@ impl Model {
     // Returns true when a real state behind this one may have no choice that stays in range, so may stop, while this one cannot tell.
     pub fn each_step(&self, state: &State, mask: &[bool], masked: &[usize], effects: &[Option<u32>], buffers: &mut StepBuffers, mut emit: impl FnMut(usize, bool, bool, Result<&mut State, Box<Fault>>)) -> bool {
         let stage = &self.stages[state[0] as usize];
-        let StepBuffers { held, next } = buffers;
+        let StepBuffers { held, next, memo } = buffers;
         held.clear();
+        memo.clear();
         let mut judge = |rules: &[usize], main: bool| {
             let before = held.len();
-            held.extend(rules.iter().filter_map(|&rule| match self.applies_masked(rule, state, mask) {
+            held.extend(rules.iter().filter_map(|&rule| match self.applies_masked(rule, state, mask, memo) {
                 Some(false) => None,
                 holds => Some((rule, main, holds == Some(true))),
             }));
@@ -842,10 +927,11 @@ impl Model {
     // Choices from a state: the stage's rules that apply, or its fallback rules when none do.
     pub fn steps(&self, state: &State) -> Vec<Step> {
         let stage = &self.stages[state[0] as usize];
+        let mut memo = Memo::default();
         for group in [&stage.rules, &stage.fallback] {
             let out: Vec<Step> = group
                 .iter()
-                .filter(|&&rule| self.applies(rule, state))
+                .filter(|&&rule| self.applies(rule, state, &mut memo))
                 .map(|&rule| {
                     let mut next = state.clone();
                     Step { rule, next: self.take(rule, &mut next).map(|()| next) }
@@ -961,8 +1047,9 @@ impl Model {
     // Every ending is worked out, so what is found does not depend on their order.
     pub fn ending_and_faults(&self, state: &State) -> (Option<usize>, Vec<Fault>) {
         let (mut matched, mut faults) = (Vec::new(), Vec::new());
+        let mut memo = Memo::default();
         for (i, ending) in self.endings.iter().enumerate().filter(|(_, ending)| !ending.fallback) {
-            match ending.condition.holds(state) {
+            match ending.condition.holds_in(state, &mut memo) {
                 Ok(true) => matched.push(i),
                 Ok(false) => {}
                 Err(fault) => faults.push(*fault),

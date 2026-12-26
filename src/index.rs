@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::load::Loaded;
 use crate::names::{Names, Space, Symbol, SymbolKind};
 use crate::syntax::{Entry, ExpressionKind, ItemKind, Name, Parameter, Path, Piece, Reference, Span, Statement, Tree, TypeName, VariableKind, values_of};
@@ -15,8 +17,9 @@ pub struct Index {
     // By where they start.
     pub occurrences: Vec<Occurrence>,
     pub keywords: Vec<Span>,
-    // Parameters and local consts around the part being looked through.
+    // Parameters and local consts around the part being looked through, and the ones in scope by name, innermost last.
     scope: Vec<usize>,
+    in_scope: HashMap<String, Vec<usize>>,
 }
 
 // A part of the story still to look through.
@@ -31,7 +34,7 @@ enum Visit<'a> {
 
 impl Index {
     pub fn new(loaded: &Loaded) -> Index {
-        let mut index = Index { names: Names::new(loaded), occurrences: Vec::new(), keywords: loaded.keywords.clone(), scope: Vec::new() };
+        let mut index = Index { names: Names::new(loaded), occurrences: Vec::new(), keywords: loaded.keywords.clone(), scope: Vec::new(), in_scope: HashMap::new() };
         let declarations = index.names.symbols.iter().enumerate().filter(|(_, symbol)| symbol.kind != SymbolKind::Module);
         index.occurrences = declarations.map(|(i, symbol)| Occurrence { span: symbol.span.clone(), symbol: i, declaration: true }).collect();
         for item in loaded.items() {
@@ -83,7 +86,7 @@ impl Index {
 
     // A parameter or local const in scope wins over global names, innermost first.
     fn value(&mut self, path: &Path) {
-        let local = path.alone().and_then(|text| self.scope.iter().rev().copied().find(|&symbol| self.names.symbols[symbol].name == text));
+        let local = path.alone().and_then(|text| self.in_scope.get(text)).and_then(|symbols| symbols.last().copied());
         match local {
             Some(symbol) => self.found(&path.name, Some(symbol)),
             None => self.mention(path, &[Space::Value, Space::Constant]),
@@ -154,6 +157,7 @@ impl Index {
         let mut inside: Vec<Visit> = first.into_iter().collect();
         let mut left: Vec<Visit> = Vec::new();
         self.scope.clear();
+        self.in_scope.clear();
         loop {
             left.extend(inside.drain(..).rev());
             let Some(visit) = left.pop() else {
@@ -168,8 +172,15 @@ impl Index {
                     let symbol = self.names.add(Symbol { name: name.text.clone(), kind, span: name.span.clone(), module, exported: false });
                     self.occurrences.push(Occurrence { span: name.span.clone(), symbol, declaration: true });
                     self.scope.push(symbol);
+                    self.in_scope.entry(name.text.clone()).or_default().push(symbol);
                 }
-                Visit::Leave(depth) => self.scope.truncate(depth),
+                Visit::Leave(depth) => {
+                    for symbol in self.scope.drain(depth..) {
+                        if let Some(symbols) = self.in_scope.get_mut(&self.names.symbols[symbol].name) {
+                            symbols.pop();
+                        }
+                    }
+                }
                 Visit::Expression(expression) => match &tree.expressions[expression].kind {
                     ExpressionKind::Integer(_) => {}
                     ExpressionKind::Name(reference) => {
